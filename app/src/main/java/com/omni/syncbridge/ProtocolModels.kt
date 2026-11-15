@@ -514,7 +514,9 @@ sealed interface ControlPacket {
         val streamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO,
         val mediaType: StudioStreamType = streamType,
         val mediaTitle: String? = null,
-        val title: String = mediaTitle.orEmpty()
+        val title: String = mediaTitle.orEmpty(),
+        val isPasswordProtected: Boolean = false,
+        val groupPassword: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -523,7 +525,8 @@ sealed interface ControlPacket {
         val groupId: String,
         val peerDeviceId: String,
         val peerName: String = "",
-        val accepted: Boolean
+        val accepted: Boolean,
+        val enteredPassword: String = ""
     ) : ControlPacket
 
     @Serializable

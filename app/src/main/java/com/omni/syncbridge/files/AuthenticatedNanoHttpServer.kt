@@ -117,8 +117,11 @@ class AuthenticatedNanoHttpServer(
         val file = resolveSafeFile(root, rawPath)
         if (!file.exists() || !file.isFile) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
         val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
+        if (!mime.startsWith("image/") && !mime.startsWith("video/")) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Unsupported media type for thumbnail")
+        }
         val bytes = thumbnailEngine.getThumbnailBytes(file, mime)
-            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Thumbnail unavailable")
+            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Thumbnail unavailable")
         return newFixedLengthResponse(Response.Status.OK, "image/webp", ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
             addHeader("Cache-Control", "max-age=86400")
         }

@@ -254,7 +254,7 @@ class HybridTransportService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("SyncBridge Hybrid Transport ($peerCount)")
             .setContentText(statusText)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_syncbridge)
             .setContentIntent(contentPendingIntent)
             .setOngoing(true)
             .addAction(0, "Stop", stopPendingIntent)

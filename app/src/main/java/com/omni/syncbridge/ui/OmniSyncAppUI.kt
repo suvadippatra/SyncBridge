@@ -210,6 +210,15 @@ fun OmniSyncAppUI(
         viewModel.refreshSystemStatus()
     }
 
+    val liveMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            AudioCaptureForegroundService.start(context)
+            viewModel.startLiveMicCapture()
+        }
+    }
+
     if (currentTab != PrimaryTab.DEVICES) {
         BackHandler {
             currentTab = PrimaryTab.DEVICES
@@ -254,7 +263,7 @@ fun OmniSyncAppUI(
                         UltraSlimTopAppBar(
                             currentTabTitle = stringResource(currentTab.titleRes),
                             activeTransport = activeTransport,
-                            localNode = uiState.localNode,
+                            defaultPeerId = uiState.defaultPeerId,
                             peers = connectedPeers,
                             backpackScopeMode = uiState.backpackScopeMode,
                             onOpenPeerQuickSheet = { showPeerQuickSheet = true },
@@ -370,6 +379,10 @@ fun OmniSyncAppUI(
                                     selected = currentTab == tab,
                                     onClick = {
                                         when (tab) {
+                                            PrimaryTab.DEVICES -> {
+                                                viewModel.closeDeviceWorkspace()
+                                                currentTab = tab
+                                            }
                                             PrimaryTab.COMMS -> viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
                                                 currentTab = tab
                                                 viewModel.ensureDefaultWorkspacePeerSelected()
@@ -633,7 +646,16 @@ fun OmniSyncAppUI(
                                     if (uiState.audioEngine.isLiveMicCapturing) {
                                         viewModel.stopLiveMicCapture()
                                     } else {
-                                        viewModel.startLiveMicCapture()
+                                        val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                        if (hasMicPerm) {
+                                            AudioCaptureForegroundService.start(context)
+                                            viewModel.startLiveMicCapture()
+                                        } else {
+                                            liveMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
                                     }
                                 },
                                 onToggleReceiver = { viewModel.toggleSecondaryReceiver() },
@@ -650,8 +672,19 @@ fun OmniSyncAppUI(
                                         targetPeerIds = peerIds
                                     )
                                 },
+                                onCreatePasswordBroadcastGroup = { streamType, peerIds, isLocked, password ->
+                                    viewModel.createStudioBroadcastGroup(
+                                        streamType = streamType,
+                                        targetPeerIds = peerIds,
+                                        isPasswordProtected = isLocked,
+                                        groupPassword = password
+                                    )
+                                },
                                 onRespondToGroupInvite = { accepted ->
                                     viewModel.respondToStudioGroupInvite(accepted)
+                                },
+                                onRespondToGroupInviteWithPassword = { accepted, password ->
+                                    viewModel.respondToStudioGroupInvite(accepted, password)
                                 },
                                 onToggleSpeakerMember = { peerId, enabled ->
                                     viewModel.toggleGroupMemberAudio(peerId, enabled)
@@ -659,6 +692,9 @@ fun OmniSyncAppUI(
                                 onDispatchMediaAction = { viewModel.dispatchMediaSyncAction(it) },
                                 onSeekToPositionMs = { viewModel.seekToPositionMs(it) },
                                 onSeekDeltaMs = { viewModel.seekLocalMediaDelta(it) },
+                                onToggleAudioTrack = { viewModel.cycleAudioTrack() },
+                                onToggleSubtitles = { viewModel.toggleSubtitles() },
+                                onCloseMediaPlayer = { viewModel.closeMediaPlayer() },
                                 onSetActionDelayMs = { viewModel.setActionDelayMs(it) },
                                 onSetSpeakerDelayMs = { viewModel.setMasterSpeakerDelayMs(it) },
                                 onSetPeerSpeakerDelayMs = { peerId, delayMs ->
@@ -890,13 +926,18 @@ fun OmniSyncAppUI(
 private fun UltraSlimTopAppBar(
     currentTabTitle: String,
     activeTransport: TransportType,
-    localNode: PeerDeviceState,
+    defaultPeerId: String,
     peers: List<PeerDeviceState>,
     backpackScopeMode: BackpackScopeMode,
     onOpenPeerQuickSheet: () -> Unit,
     onQuickBackpackToggle: () -> Unit
 ) {
-    val primaryPeer = peers.firstOrNull()
+    // Only show a single peer's battery/temperature in the top bar when 1 device is connected
+    // or a specific default peer is selected. Never show local host battery %.
+    val singleOrDefaultPeer: PeerDeviceState? = remember(peers, defaultPeerId) {
+        peers.singleOrNull()
+            ?: peers.find { it.deviceId == defaultPeerId || it.isDefaultPeer }
+    }
     val statusDotColor = when {
         peers.isNotEmpty() && (
             activeTransport == TransportType.HOTSPOT_AP ||
@@ -939,8 +980,16 @@ private fun UltraSlimTopAppBar(
             }
         },
         actions = {
-            if (primaryPeer != null) {
-                val isTablet = primaryPeer.isTablet
+            if (singleOrDefaultPeer != null) {
+                val isTablet = singleOrDefaultPeer.isTablet
+                val displayName = singleOrDefaultPeer.customAliasName?.takeIf { it.isNotBlank() }
+                    ?: singleOrDefaultPeer.deviceName
+                val signalPct = when {
+                    singleOrDefaultPeer.wifiSignalPercent > 0 -> singleOrDefaultPeer.wifiSignalPercent
+                    singleOrDefaultPeer.btSignalPercent > 0 -> singleOrDefaultPeer.btSignalPercent
+                    else -> 0
+                }
+                val signalSuffix = if (signalPct > 0) " · 📶$signalPct%" else ""
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
@@ -962,12 +1011,42 @@ private fun UltraSlimTopAppBar(
                             tint = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                         Text(
-                            text = "${primaryPeer.deviceName} · ${primaryPeer.batteryPct}%",
+                            text = "$displayName · ${singleOrDefaultPeer.batteryPct}% · ${String.format(Locale.US, "%.0f°C", singleOrDefaultPeer.tempCelsius)}$signalSuffix",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else if (peers.size > 1) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onOpenPeerQuickSheet() }
+                        .testTag("connected_peer_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Hub,
+                            contentDescription = "Multiple Devices",
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "${peers.size} Devices Linked",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1
                         )
                     }
                 }
@@ -987,15 +1066,15 @@ private fun UltraSlimTopAppBar(
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.BatteryChargingFull,
+                            imageVector = Icons.Default.Hub,
                             contentDescription = null,
                             modifier = Modifier.size(14.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "${localNode.batteryPct}%",
+                            text = "Standby",
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -1008,7 +1087,7 @@ private fun UltraSlimTopAppBar(
             ) {
                 Icon(
                     imageVector = Icons.Default.Backpack,
-                    contentDescription = "Backpack Mode",
+                    contentDescription = "Backpack Mode (Pocket & Bag Screen Guard)",
                     tint = if (backpackScopeMode != BackpackScopeMode.OFF) {
                         MaterialTheme.colorScheme.primary
                     } else {

@@ -121,6 +121,10 @@ class OmniSyncAppUITest {
         composeRule.onNodeWithTag("settings_lazy_column")
             .performScrollToNode(hasTestTag("help_section_toggle"))
         composeRule.onNodeWithTag("help_section_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("visual_help_guide_modal").assertIsDisplayed()
+        composeRule.onNodeWithTag("close_visual_help_button").performClick()
+        composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("nav_connect").performClick()
         composeRule.onNodeWithTag("overview_screen_list")

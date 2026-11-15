@@ -9,6 +9,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -18,6 +19,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Message
 import androidx.compose.material.icons.filled.BluetoothAudio
@@ -61,9 +64,9 @@ import com.omni.syncbridge.BridgeModuleKeys
 import com.omni.syncbridge.HeadphoneHandoffState
 import com.omni.syncbridge.HeadphoneRoutingMode
 import com.omni.syncbridge.PowerSavingModules
+import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.data.ConnectionPriority
 import com.omni.syncbridge.data.DeviceFormFactor
-import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
 import kotlin.math.roundToLong
@@ -86,12 +89,12 @@ fun ConnectionAndRoleCategoryCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("settings_category_connection"),
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -99,46 +102,34 @@ fun ConnectionAndRoleCategoryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "CONNECTION & TOPOLOGY MODE",
+                    text = "CONNECTION & ROLE",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
                 )
                 AssistChip(
                     onClick = {},
-                    label = { Text("Detected: ${formFactor.label}", maxLines = 1) },
+                    shape = RoundedCornerShape(999.dp),
+                    label = { Text(formFactor.label, maxLines = 1) },
                     modifier = Modifier.testTag("form_factor_chip")
                 )
             }
 
             Text(
-                text = "Topology Mode",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
+                text = "Device Role",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
             )
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val modes = listOf(
-                    Triple(
-                        TopologyMode.SIMULTANEOUS,
-                        "Simultaneous Peer Mesh (Recommended)",
-                        "All connected devices are bidirectional equals (Simultaneous Host + Receiver)"
-                    ),
-                    Triple(
-                        TopologyMode.HOST,
-                        "Primary Hub (SIM / Media Sender)",
-                        "Hosts cellular calls, SMS relay, file server, and audio broadcast"
-                    ),
-                    Triple(
-                        TopologyMode.RECEIVER,
-                        "Secondary Companion",
-                        "Places remote calls, reads OTPs, browses files, and receives audio"
-                    )
+                    Pair(TopologyMode.SIMULTANEOUS, "Simultaneous Mesh (Host + Receiver)"),
+                    Pair(TopologyMode.HOST, "Primary Hub (SIM & Media Host)"),
+                    Pair(TopologyMode.RECEIVER, "Secondary Companion")
                 )
-                modes.forEach { (mode, title, subtitle) ->
-                    PreferenceRadioRow(
+                modes.forEach { (mode, title) ->
+                    MinimalistRadioRow(
                         title = title,
-                        subtitle = subtitle,
                         selected = topologyMode == mode,
                         onClick = { onTopologyModeChange(mode) },
                         modifier = Modifier.testTag("topology_mode_${mode.name.lowercase()}")
@@ -146,36 +137,23 @@ fun ConnectionAndRoleCategoryCard(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             Text(
-                text = "Preferred Transport Priority",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
+                text = "Transport Priority",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
             )
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val priorities = listOf(
-                    Triple(
-                        ConnectionPriority.WIFI_HOTSPOT_FIRST,
-                        "Wi-Fi / Hotspot (Fastest)",
-                        "Uses local Wi-Fi or wakes Hotspot via Bluetooth when needed"
-                    ),
-                    Triple(
-                        ConnectionPriority.WIFI_DIRECT_FIRST,
-                        "Wi-Fi Direct P2P",
-                        "Creates a direct peer-to-peer group without router or hotspot SSID"
-                    ),
-                    Triple(
-                        ConnectionPriority.BLUETOOTH_LOW_POWER,
-                        "Bluetooth Only (Max Battery Saver)",
-                        "Runs exclusively over BT RFCOMM for lowest background battery draw"
-                    )
+                    Pair(ConnectionPriority.WIFI_HOTSPOT_FIRST, "Wi-Fi / Hotspot First (Fastest)"),
+                    Pair(ConnectionPriority.WIFI_DIRECT_FIRST, "Wi-Fi Direct P2P"),
+                    Pair(ConnectionPriority.BLUETOOTH_LOW_POWER, "Bluetooth Only (Battery Saver)")
                 )
-                priorities.forEach { (priority, title, subtitle) ->
-                    PreferenceRadioRow(
+                priorities.forEach { (priority, title) ->
+                    MinimalistRadioRow(
                         title = title,
-                        subtitle = subtitle,
                         selected = connectionPriority == priority,
                         onClick = { onConnectionPriorityChange(priority) },
                         modifier = Modifier.testTag("connection_priority_${priority.name.lowercase()}")
@@ -183,125 +161,31 @@ fun ConnectionAndRoleCategoryCard(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable { onHotspotAutoWakeChange(!hotspotAutoWakeEnabled) },
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.WifiTethering,
-                    contentDescription = "Hotspot Auto-Wake",
-                    tint = if (hotspotAutoWakeEnabled) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Hotspot Auto-Wake via Bluetooth",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Remotely start Host Wi-Fi Hotspot over Bluetooth on demand.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Switch(
-                    checked = hotspotAutoWakeEnabled,
-                    onCheckedChange = onHotspotAutoWakeChange,
-                    modifier = Modifier.testTag("hotspot_auto_wake_switch")
-                )
-            }
+            MinimalistSwitchRow(
+                icon = Icons.Default.WifiTethering,
+                title = "Hotspot Auto-Wake via Bluetooth",
+                checked = hotspotAutoWakeEnabled,
+                onCheckedChange = onHotspotAutoWakeChange,
+                switchTestTag = "hotspot_auto_wake_switch"
+            )
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            MinimalistSwitchRow(
+                icon = Icons.Default.Shield,
+                title = "Share Hotspot Password with Paired Devices",
+                checked = allowHotspotPasswordSharing,
+                onCheckedChange = onAllowHotspotPasswordSharingChange,
+                switchTestTag = "allow_hotspot_password_sharing_switch"
+            )
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable { onAllowHotspotPasswordSharingChange(!allowHotspotPasswordSharing) },
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Shield,
-                    contentDescription = "Allow Hotspot Password Sharing",
-                    tint = if (allowHotspotPasswordSharing) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Allow Hotspot Password Sharing",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Permit paired companion devices to receive Hotspot credentials.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Switch(
-                    checked = allowHotspotPasswordSharing,
-                    onCheckedChange = onAllowHotspotPasswordSharingChange,
-                    modifier = Modifier.testTag("allow_hotspot_password_sharing_switch")
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable { onPauseForBankingAppsChange(!pauseForBankingAppsEnabled) },
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Shield,
-                    contentDescription = "Banking & UPI Capture Guard",
-                    tint = if (pauseForBankingAppsEnabled) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Pause Capture in Banking & UPI Apps",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Pauses scraping and audio capture while banking or UPI apps are open.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Switch(
-                    checked = pauseForBankingAppsEnabled,
-                    onCheckedChange = onPauseForBankingAppsChange,
-                    modifier = Modifier.testTag("pause_for_banking_apps_switch")
-                )
-            }
+            MinimalistSwitchRow(
+                icon = Icons.Default.Shield,
+                title = "Pause Capture in Banking & UPI Apps",
+                checked = pauseForBankingAppsEnabled,
+                onCheckedChange = onPauseForBankingAppsChange,
+                switchTestTag = "pause_for_banking_apps_switch"
+            )
         }
     }
 }
@@ -309,7 +193,6 @@ fun ConnectionAndRoleCategoryCard(
 private data class HeadphoneRoutingOption(
     val mode: HeadphoneRoutingMode,
     val title: String,
-    val description: String,
     val icon: ImageVector
 )
 
@@ -326,12 +209,12 @@ fun HeadphoneRoutingCategoryCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("headphone_mode_card"),
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -339,7 +222,7 @@ fun HeadphoneRoutingCategoryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "BLUETOOTH HEADPHONE & CALL ROUTING",
+                    text = "HEADPHONE & CALL ROUTING",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
@@ -355,36 +238,33 @@ fun HeadphoneRoutingCategoryCard(
             val routingModes = listOf(
                 HeadphoneRoutingOption(
                     mode = HeadphoneRoutingMode.MULTIPOINT,
-                    title = "Multipoint Dual-Pairing (Default)",
-                    description = "Both devices stay connected to your headphones; handheld device auto-pauses media on incoming calls.",
+                    title = "Multipoint Dual-Pairing",
                     icon = Icons.Default.BluetoothAudio
                 ),
                 HeadphoneRoutingOption(
                     mode = HeadphoneRoutingMode.SINGLE_POINT_BYPASS,
-                    title = "Single-Connection Auto-Handover Bypass",
-                    description = "Automatically moves non-multipoint headphones to the SIM host when a call rings.",
+                    title = "Single-Point Auto-Handover Bypass",
                     icon = Icons.Default.Headset
                 ),
                 HeadphoneRoutingOption(
                     mode = HeadphoneRoutingMode.DISABLED,
                     title = "Disabled",
-                    description = "Leaves Bluetooth headset profile connections untouched during calls.",
                     icon = Icons.Default.HeadsetOff
                 )
             )
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                routingModes.forEach { (mode, title, description, icon) ->
+                routingModes.forEach { (mode, title, icon) ->
                     val selected = handoffState.routingMode == mode
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(MaterialTheme.shapes.medium)
+                            .clip(RoundedCornerShape(20.dp))
                             .clickable { onRoutingModeChange(mode) }
                             .testTag("headphone_mode_${mode.name.lowercase()}"),
-                        shape = MaterialTheme.shapes.medium,
+                        shape = RoundedCornerShape(20.dp),
                         color = if (selected) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
                         } else {
                             MaterialTheme.colorScheme.surfaceContainer
                         },
@@ -393,7 +273,7 @@ fun HeadphoneRoutingCategoryCard(
                             color = if (selected) {
                                 MaterialTheme.colorScheme.primary
                             } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                             }
                         )
                     ) {
@@ -418,18 +298,12 @@ fun HeadphoneRoutingCategoryCard(
                                 },
                                 modifier = Modifier.size(20.dp)
                             )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
                 }
@@ -441,7 +315,7 @@ fun HeadphoneRoutingCategoryCard(
                 exit = shrinkVertically() + fadeOut()
             ) {
                 Surface(
-                    shape = MaterialTheme.shapes.medium,
+                    shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -470,7 +344,7 @@ fun HeadphoneRoutingCategoryCard(
 
                         if (handoffState.bondedAudioDevices.isEmpty()) {
                             Text(
-                                text = "No bonded Bluetooth audio devices detected. Pair a headset in Android Bluetooth settings, then tap Refresh.",
+                                text = "No bonded Bluetooth audio devices detected.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -480,7 +354,7 @@ fun HeadphoneRoutingCategoryCard(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(MaterialTheme.shapes.small)
+                                        .clip(RoundedCornerShape(14.dp))
                                         .clickable { onSelectHeadphone(dev.macAddress, dev.name) }
                                         .padding(vertical = 4.dp, horizontal = 4.dp)
                                         .testTag("bonded_headphone_${dev.macAddress}"),
@@ -513,45 +387,15 @@ fun HeadphoneRoutingCategoryCard(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable { onBackpackFirewallChange(!backpackSpeakerFirewallEnabled) },
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Shield,
-                    contentDescription = "Backpack Mode Loudspeaker Firewall",
-                    tint = if (backpackSpeakerFirewallEnabled) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Backpack Mode Loudspeaker Firewall",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Mute built-in speakers in bag unless headphones connect.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Switch(
-                    checked = backpackSpeakerFirewallEnabled,
-                    onCheckedChange = onBackpackFirewallChange,
-                    modifier = Modifier.testTag("backpack_speaker_firewall_switch")
-                )
-            }
+            MinimalistSwitchRow(
+                icon = Icons.Default.Shield,
+                title = "Backpack Mode Loudspeaker Guard",
+                checked = backpackSpeakerFirewallEnabled,
+                onCheckedChange = onBackpackFirewallChange,
+                switchTestTag = "backpack_speaker_firewall_switch"
+            )
         }
     }
 }
@@ -559,7 +403,6 @@ fun HeadphoneRoutingCategoryCard(
 private data class SettingsModuleMeta(
     val key: String,
     val title: String,
-    val batterySubtitle: String,
     val icon: ImageVector
 )
 
@@ -567,31 +410,26 @@ private val PowerModuleItems = listOf(
     SettingsModuleMeta(
         key = BridgeModuleKeys.AUDIO_ENGINE,
         title = "Multi-Speaker Audio Engine",
-        batterySubtitle = "High battery impact · Real-time PCM capture, NTP clock sync & multi-device playback",
         icon = Icons.Outlined.GraphicEq
     ),
     SettingsModuleMeta(
         key = BridgeModuleKeys.FILE_SERVER,
-        title = "Wireless File Server (HTTP 206)",
-        batterySubtitle = "Moderate battery impact · Local HTTP range server for wireless file & video streaming",
+        title = "Wireless File Server",
         icon = Icons.Outlined.FolderOpen
     ),
     SettingsModuleMeta(
         key = BridgeModuleKeys.TRUECALLER_SCRAPER,
-        title = "Truecaller Live Caller ID Scraper",
-        batterySubtitle = "Low battery impact · Reads incoming caller ID banners via Accessibility Service",
+        title = "Truecaller Caller ID Reader",
         icon = Icons.Outlined.Call
     ),
     SettingsModuleMeta(
         key = BridgeModuleKeys.SMS_SYNC,
-        title = "Real-Time SMS & OTP Sync",
-        batterySubtitle = "Low battery impact · Syncs SMS threads & pushes live verification code alerts",
+        title = "Real-Time SMS & OTP Relay",
         icon = Icons.AutoMirrored.Outlined.Message
     ),
     SettingsModuleMeta(
         key = BridgeModuleKeys.HEARTBEAT_AUTO_HEAL,
         title = "Background Heartbeat Auto-Heal",
-        batterySubtitle = "Low-moderate impact · Watchdog automatically reconnects dropped Bluetooth & Wi-Fi links",
         icon = Icons.Outlined.Autorenew
     )
 )
@@ -614,15 +452,15 @@ fun PowerModulesCategoryCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("settings_category_power_modules"),
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "MODULAR BATTERY-SAVING SWITCHES",
+                text = "MODULAR BATTERY SWITCHES",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
@@ -630,14 +468,15 @@ fun PowerModulesCategoryCard(
             PowerModuleItems.forEachIndexed { index, item ->
                 val enabled = moduleStateForKey(modules, item.key)
                 if (index > 0) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
                 }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 52.dp)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(16.dp))
                         .clickable { onToggleModule(item.key, !enabled) }
-                        .padding(vertical = 4.dp)
+                        .padding(vertical = 2.dp)
                         .testTag("module_card_${item.key}"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -651,20 +490,14 @@ fun PowerModulesCategoryCard(
                             MaterialTheme.colorScheme.onSurfaceVariant
                         }
                     )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = item.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = item.batterySubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
                     Switch(
                         checked = enabled,
                         onCheckedChange = { checked -> onToggleModule(item.key, checked) },
@@ -694,7 +527,7 @@ fun AppearanceAndAudioCategoryCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("settings_category_appearance"),
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
@@ -702,7 +535,7 @@ fun AppearanceAndAudioCategoryCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "APPEARANCE & AUDIO DEFAULTS",
+                text = "APPEARANCE & TYPOGRAPHY",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
@@ -711,7 +544,7 @@ fun AppearanceAndAudioCategoryCard(
             Text(
                 text = "Theme Mode",
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.Bold
             )
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 val modes = AppThemeMode.entries
@@ -731,18 +564,17 @@ fun AppearanceAndAudioCategoryCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .clickable { onDynamicColorChange(!dynamicColor) },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Material You Dynamic Color", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = "Adapts palette from device wallpaper on Android 12+",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    "Material You Dynamic Wallpaper Colors",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
                 Spacer(modifier = Modifier.width(12.dp))
                 Switch(
                     checked = dynamicColor,
@@ -751,12 +583,12 @@ fun AppearanceAndAudioCategoryCard(
                 )
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             Text(
                 text = "Typography Style",
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.Bold
             )
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 val presets = AppFontPreset.entries
@@ -772,12 +604,12 @@ fun AppearanceAndAudioCategoryCard(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             Text(
-                text = "Default Studio Sync Calibration",
+                text = "Studio Sync Timing",
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.Bold
             )
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -802,24 +634,23 @@ fun AppearanceAndAudioCategoryCard(
                 modifier = Modifier.testTag("settings_master_delay_slider")
             )
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
                     .clickable { onDismissPreFlightChange(!dismissedPreFlightBanner) },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Setup Reminder Card on Devices Tab", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = "Shows remaining permission shortcuts at bottom of Devices",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    "Show Setup Reminder on Devices Tab",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
                 Spacer(modifier = Modifier.width(12.dp))
                 Switch(
                     checked = !dismissedPreFlightBanner,
@@ -849,57 +680,58 @@ fun ExpandableCategoryRowCard(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 64.dp)
-                    .clip(MaterialTheme.shapes.large)
+                    .heightIn(min = 60.dp)
+                    .clip(RoundedCornerShape(28.dp))
                     .clickable { onToggleExpand() }
                     .padding(horizontal = 18.dp, vertical = 14.dp)
                     .testTag(rowTestTag),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = title,
-                    tint = if (expanded) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                Surface(
+                    shape = CircleShape,
+                    color = if (expanded) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = title,
+                            tint = if (expanded) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 if (!badgeText.isNullOrBlank()) {
                     Surface(
-                        shape = MaterialTheme.shapes.small,
+                        shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer
                     ) {
                         Text(
                             text = badgeText,
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -922,7 +754,7 @@ fun ExpandableCategoryRowCard(
                         .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                     content()
                 }
             }
@@ -931,9 +763,8 @@ fun ExpandableCategoryRowCard(
 }
 
 @Composable
-private fun PreferenceRadioRow(
+private fun MinimalistRadioRow(
     title: String,
-    subtitle: String,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -942,9 +773,9 @@ private fun PreferenceRadioRow(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clip(MaterialTheme.shapes.medium)
+            .clip(RoundedCornerShape(16.dp))
             .clickable { onClick() }
-            .padding(horizontal = 4.dp, vertical = 4.dp),
+            .padding(horizontal = 4.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -952,17 +783,54 @@ private fun PreferenceRadioRow(
             selected = selected,
             onClick = onClick
         )
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun MinimalistSwitchRow(
+    icon: ImageVector,
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    switchTestTag: String
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = title,
+            tint = if (checked) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(switchTestTag)
+        )
     }
 }

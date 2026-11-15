@@ -73,7 +73,7 @@ class AudioCaptureForegroundService : Service() {
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("SyncBridge Audio Capture")
             .setContentText("48kHz stereo AudioPlaybackCapture active")
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_syncbridge)
             .setOngoing(true)
             .build()
 

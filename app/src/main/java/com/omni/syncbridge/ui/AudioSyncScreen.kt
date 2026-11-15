@@ -1,16 +1,8 @@
 package com.omni.syncbridge.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -30,65 +22,53 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SpeakerGroup
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TabletMac
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.exoplayer.ExoPlayer
 import com.omni.syncbridge.AudioEngineState
-import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.MediaSyncAction
 import com.omni.syncbridge.MultiSpeakerAudioEngine
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.StudioStreamType
-import androidx.compose.material3.FilterChip
 import kotlin.math.roundToInt
 
 @Composable
@@ -110,7 +90,13 @@ fun AudioSyncScreen(
     onCreateBroadcastGroupWithPeers: (StudioStreamType, Set<String>) -> Unit = { type, _ ->
         onCreateBroadcastGroup(type)
     },
+    onCreatePasswordBroadcastGroup: (StudioStreamType, Set<String>, Boolean, String) -> Unit = { type, peerIds, _, _ ->
+        onCreateBroadcastGroupWithPeers(type, peerIds)
+    },
     onRespondToGroupInvite: (Boolean) -> Unit = {},
+    onRespondToGroupInviteWithPassword: (Boolean, String) -> Unit = { accepted, _ ->
+        onRespondToGroupInvite(accepted)
+    },
     onToggleSpeakerMember: (String, Boolean) -> Unit = { _, _ -> },
     onDispatchMediaAction: (MediaSyncAction) -> Unit,
     onSeekToPositionMs: (Long) -> Unit = { pos ->
@@ -121,6 +107,9 @@ fun AudioSyncScreen(
         if (delta >= 0L) onDispatchMediaAction(MediaSyncAction.SKIP_FORWARD_10S)
         else onDispatchMediaAction(MediaSyncAction.SKIP_BACKWARD_10S)
     },
+    onToggleAudioTrack: () -> Unit = {},
+    onToggleSubtitles: () -> Unit = {},
+    onCloseMediaPlayer: () -> Unit = { onDispatchMediaAction(MediaSyncAction.STOP) },
     onSetActionDelayMs: (Long) -> Unit,
     onSetSpeakerDelayMs: (Long) -> Unit,
     onSetPeerSpeakerDelayMs: (String, Long) -> Unit
@@ -132,6 +121,12 @@ fun AudioSyncScreen(
     var selectedPeerIds by remember(peers) {
         mutableStateOf(peers.take(2).map { it.deviceId }.toSet())
     }
+    var usePasswordGroup by remember(audioState.isGroupPasswordProtected) {
+        mutableStateOf(audioState.isGroupPasswordProtected)
+    }
+    var groupPasswordDraft by remember(audioState.groupPassword) {
+        mutableStateOf(audioState.groupPassword)
+    }
     var dismissedStatusMessage by remember(audioState.statusMessage) { mutableStateOf(false) }
 
     LazyColumn(
@@ -141,19 +136,20 @@ fun AudioSyncScreen(
         contentPadding = PaddingValues(horizontal = if (isExpanded) 24.dp else 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 0A. System / MediaProjection / Live Mic Status & Error Banner
+        // 0. Status Banner (only when informative or error)
         val statusMsg = audioState.statusMessage
-        if (!statusMsg.isNullOrBlank() && !dismissedStatusMessage) {
+        if (!statusMsg.isNullOrBlank() && statusMsg != "Ready" && !dismissedStatusMessage) {
             val isExpiredToken = statusMsg.contains("expired", ignoreCase = true) ||
                 statusMsg.contains("single-use", ignoreCase = true) ||
-                statusMsg.contains("consent", ignoreCase = true)
+                statusMsg.contains("consent", ignoreCase = true) ||
+                statusMsg.contains("incorrect", ignoreCase = true)
             val isBankingPause = audioState.isPausedByBankingGuard
             item {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("audio_status_message_banner"),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(18.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = if (isExpiredToken) {
                             MaterialTheme.colorScheme.errorContainer
@@ -181,7 +177,7 @@ fun AudioSyncScreen(
                             } else {
                                 MaterialTheme.colorScheme.primary
                             },
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -196,10 +192,11 @@ fun AudioSyncScreen(
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
                             )
-                            if (isExpiredToken) {
+                            if (isExpiredToken && statusMsg.contains("consent", ignoreCase = true)) {
                                 Spacer(modifier = Modifier.height(6.dp))
                                 FilledTonalButton(
                                     onClick = onRequestMediaProjection,
+                                    shape = RoundedCornerShape(999.dp),
                                     modifier = Modifier.height(30.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                                 ) {
@@ -223,14 +220,14 @@ fun AudioSyncScreen(
             }
         }
 
-        // 0. Incoming Studio Broadcast Group Invite Banner (Receiver Side)
+        // 1. Incoming Studio Broadcast Group Invite Banner (Visible on all connected secondary devices)
         val pendingInvite = audioState.incomingGroupInvite
         if (pendingInvite != null) {
             item {
                 IncomingStudioInviteBanner(
                     invite = pendingInvite,
-                    onAccept = { onRespondToGroupInvite(true) },
-                    onDecline = { onRespondToGroupInvite(false) }
+                    onAccept = { enteredPw -> onRespondToGroupInviteWithPassword(true, enteredPw) },
+                    onDecline = { onRespondToGroupInviteWithPassword(false, "") }
                 )
             }
         } else if (audioState.isReceiving || (!isHubRole && audioState.activeGroupId != null)) {
@@ -242,12 +239,84 @@ fun AudioSyncScreen(
             }
         }
 
-        // 1. Host Broadcast Group & 4-Source Studio Selector Card
+        // 2. Top Synchronized Movie & Music Player Tile (Hidden until a media file or stream is active!)
+        if (audioState.hasActiveMediaOrStream) {
+            item {
+                SynchronizedTopMediaPlayerDeck(
+                    audioState = audioState,
+                    exoPlayer = exoPlayer,
+                    onDispatchMediaAction = onDispatchMediaAction,
+                    onSeekToPositionMs = onSeekToPositionMs,
+                    onSeekDeltaMs = onSeekDeltaMs,
+                    onToggleAudioTrack = onToggleAudioTrack,
+                    onToggleSubtitles = onToggleSubtitles,
+                    onStopAndClose = {
+                        when {
+                            audioState.isLiveMicCapturing -> onToggleLiveMic()
+                            audioState.isCapturing -> onStopCapture()
+                            audioState.isReceiving -> onToggleReceiver()
+                            else -> onCloseMediaPlayer()
+                        }
+                    }
+                )
+            }
+        }
+
+        // 3. The 4 Fundamental Studio Source Cards:
+        //    (1) Stream Audio / Video File, (2) Live Mic Broadcast, (3) Capture System/App Audio
+        item {
+            VisualSourceSelectorRow(
+                audioState = audioState,
+                onStartOrStopLiveCapture = {
+                    if (audioState.isCapturing && !audioState.isLiveMicCapturing) {
+                        onStopCapture()
+                    } else {
+                        selectedBroadcastMode = StudioStreamType.SYSTEM_AUDIO
+                        onCreatePasswordBroadcastGroup(
+                            StudioStreamType.SYSTEM_AUDIO,
+                            selectedPeerIds,
+                            usePasswordGroup,
+                            groupPasswordDraft
+                        )
+                        onRequestMediaProjection()
+                    }
+                },
+                onPickLocalMedia = {
+                    if (selectedBroadcastMode != StudioStreamType.LOCAL_VIDEO) {
+                        selectedBroadcastMode = StudioStreamType.LOCAL_AUDIO
+                    }
+                    onCreatePasswordBroadcastGroup(
+                        selectedBroadcastMode,
+                        selectedPeerIds,
+                        usePasswordGroup,
+                        groupPasswordDraft
+                    )
+                    onPickLocalMedia()
+                },
+                onToggleLiveMic = {
+                    if (!audioState.isLiveMicCapturing) {
+                        selectedBroadcastMode = StudioStreamType.LIVE_MIC
+                        onCreatePasswordBroadcastGroup(
+                            StudioStreamType.LIVE_MIC,
+                            selectedPeerIds,
+                            usePasswordGroup,
+                            groupPasswordDraft
+                        )
+                    }
+                    onToggleLiveMic()
+                }
+            )
+        }
+
+        // 4. Fundamental Card #4: Create Broadcast Group (Stream to All Secondary Devices OR Password-Protected Group)
         item {
             HostBroadcastGroupStudioCard(
                 peers = peers.take(2),
                 selectedPeerIds = selectedPeerIds,
                 selectedMode = selectedBroadcastMode,
+                usePasswordGroup = usePasswordGroup,
+                groupPasswordDraft = groupPasswordDraft,
+                isReceiving = audioState.isReceiving,
                 onTogglePeerSelection = { peerId ->
                     selectedPeerIds = if (selectedPeerIds.contains(peerId)) {
                         selectedPeerIds - peerId
@@ -257,16 +326,22 @@ fun AudioSyncScreen(
                         selectedPeerIds
                     }
                 },
-                onSelectMode = { mode ->
-                    selectedBroadcastMode = mode
-                },
+                onSelectMode = { mode -> selectedBroadcastMode = mode },
+                onTogglePasswordMode = { usePasswordGroup = it },
+                onPasswordDraftChange = { groupPasswordDraft = it },
+                onToggleReceiver = onToggleReceiver,
                 onCreateGroupAndInvite = {
                     val targetPeers = if (selectedPeerIds.isEmpty()) {
                         peers.take(2).map { it.deviceId }.toSet()
                     } else {
                         selectedPeerIds
                     }
-                    onCreateBroadcastGroupWithPeers(selectedBroadcastMode, targetPeers)
+                    onCreatePasswordBroadcastGroup(
+                        selectedBroadcastMode,
+                        targetPeers,
+                        usePasswordGroup,
+                        groupPasswordDraft
+                    )
                     when (selectedBroadcastMode) {
                         StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> {
                             if (audioState.currentMediaTitle.isNullOrBlank()) {
@@ -288,58 +363,7 @@ fun AudioSyncScreen(
             )
         }
 
-        // 1b. Quick Source Action Cards (System Audio, Local Audio/Video, Live Mic)
-        item {
-            VisualSourceSelectorRow(
-                audioState = audioState,
-                onStartOrStopLiveCapture = {
-                    if (audioState.isCapturing && !audioState.isLiveMicCapturing) {
-                        onStopCapture()
-                    } else {
-                        selectedBroadcastMode = StudioStreamType.SYSTEM_AUDIO
-                        onCreateBroadcastGroup(StudioStreamType.SYSTEM_AUDIO)
-                        onRequestMediaProjection()
-                    }
-                },
-                onPickLocalMedia = {
-                    if (selectedBroadcastMode != StudioStreamType.LOCAL_VIDEO) {
-                        selectedBroadcastMode = StudioStreamType.LOCAL_AUDIO
-                    }
-                    onCreateBroadcastGroup(selectedBroadcastMode)
-                    onPickLocalMedia()
-                },
-                onToggleLiveMic = {
-                    if (!audioState.isLiveMicCapturing) {
-                        selectedBroadcastMode = StudioStreamType.LIVE_MIC
-                        onCreateBroadcastGroup(StudioStreamType.LIVE_MIC)
-                    }
-                    onToggleLiveMic()
-                }
-            )
-        }
-
-        // 2. Center Now-Playing Deck (Large artwork/video/visualizer, track title, live seek bar, tactile transport buttons)
-        item {
-            NowPlayingStudioDeck(
-                audioState = audioState,
-                exoPlayer = exoPlayer,
-                onDispatchMediaAction = onDispatchMediaAction,
-                onSeekToPositionMs = onSeekToPositionMs,
-                onSeekDeltaMs = onSeekDeltaMs,
-                onStop = {
-                    when {
-                        audioState.isLiveMicCapturing -> onToggleLiveMic()
-                        audioState.isCapturing -> onStopCapture()
-                        audioState.isReceiving -> onToggleReceiver()
-                        else -> onDispatchMediaAction(MediaSyncAction.STOP)
-                    }
-                },
-                onPickLocalMedia = onPickLocalMedia,
-                onToggleReceiver = onToggleReceiver
-            )
-        }
-
-        // 3. Connected Speakers Group (Spotify Connect / Apple AirPlay style with Host Group Invite & Live Mute Toggles)
+        // 5. Connected Speakers Group (Per-Speaker Mute Toggles)
         item {
             ConnectedSpeakersGroupCard(
                 localDeviceId = localDeviceId,
@@ -347,7 +371,12 @@ fun AudioSyncScreen(
                 peers = peers,
                 audioState = audioState,
                 onInvitePeersToGroup = {
-                    onCreateBroadcastGroupWithPeers(selectedBroadcastMode, selectedPeerIds)
+                    onCreatePasswordBroadcastGroup(
+                        selectedBroadcastMode,
+                        selectedPeerIds,
+                        usePasswordGroup,
+                        groupPasswordDraft
+                    )
                 },
                 onToggleSpeaker = { id, enabled ->
                     onToggleSpeakerMember(id, enabled)
@@ -355,7 +384,7 @@ fun AudioSyncScreen(
             )
         }
 
-        // 4. Collapsible 'Acoustic Sync & Delay Calibration' Accordion Card
+        // 6. Clean Low-Latency Room & Speaker Sync Calibration Card
         item {
             AcousticCalibrationAccordionCard(
                 audioState = audioState,
@@ -376,15 +405,21 @@ private fun HostBroadcastGroupStudioCard(
     peers: List<PeerDeviceState>,
     selectedPeerIds: Set<String>,
     selectedMode: StudioStreamType,
+    usePasswordGroup: Boolean,
+    groupPasswordDraft: String,
+    isReceiving: Boolean,
     onTogglePeerSelection: (String) -> Unit,
     onSelectMode: (StudioStreamType) -> Unit,
+    onTogglePasswordMode: (Boolean) -> Unit,
+    onPasswordDraftChange: (String) -> Unit,
+    onToggleReceiver: () -> Unit,
     onCreateGroupAndInvite: () -> Unit
 ) {
     ElevatedCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("host_broadcast_group_studio_card"),
-        shape = RoundedCornerShape(20.dp)
+        shape = RoundedCornerShape(24.dp)
     ) {
         Column(
             modifier = Modifier
@@ -392,13 +427,78 @@ private fun HostBroadcastGroupStudioCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "Host Broadcast Group & 4-Source Studio",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Broadcast Group & Access Control",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (usePasswordGroup) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    }
+                ) {
+                    Text(
+                        text = if (usePasswordGroup) "Password Group" else "All Devices",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
 
-            // Connected devices selection (up to 2)
+            // Open to All Secondary Devices vs Selective Password Group Toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = !usePasswordGroup,
+                    onClick = { onTogglePasswordMode(false) },
+                    leadingIcon = {
+                        Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text("All Secondary Devices", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("group_access_all_devices_chip")
+                )
+                FilterChip(
+                    selected = usePasswordGroup,
+                    onClick = { onTogglePasswordMode(true) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text("Password Group", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("group_access_password_chip")
+                )
+            }
+
+            AnimatedVisibility(visible = usePasswordGroup) {
+                OutlinedTextField(
+                    value = groupPasswordDraft,
+                    onValueChange = onPasswordDraftChange,
+                    singleLine = true,
+                    shape = RoundedCornerShape(999.dp),
+                    label = { Text("Group Password / PIN (selective join)") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("studio_group_password_input")
+                )
+            }
+
+            // Connected devices selection
             if (peers.isNotEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -409,6 +509,7 @@ private fun HostBroadcastGroupStudioCard(
                         FilterChip(
                             selected = isSelected,
                             onClick = { onTogglePeerSelection(peer.deviceId) },
+                            shape = RoundedCornerShape(999.dp),
                             label = {
                                 Text(
                                     text = peer.customAliasName ?: peer.deviceName,
@@ -424,7 +525,7 @@ private fun HostBroadcastGroupStudioCard(
                 }
             }
 
-            // 4 Broadcast Mode Selector Chips (2x2 Grid for 360dp readiness)
+            // 4 Broadcast Mode Selector Chips (2x2 Grid)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -432,6 +533,7 @@ private fun HostBroadcastGroupStudioCard(
                 FilterChip(
                     selected = selectedMode == StudioStreamType.LOCAL_AUDIO,
                     onClick = { onSelectMode(StudioStreamType.LOCAL_AUDIO) },
+                    shape = RoundedCornerShape(999.dp),
                     label = { Text("Music / Audio File", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     modifier = Modifier
                         .weight(1f)
@@ -440,7 +542,8 @@ private fun HostBroadcastGroupStudioCard(
                 FilterChip(
                     selected = selectedMode == StudioStreamType.LOCAL_VIDEO,
                     onClick = { onSelectMode(StudioStreamType.LOCAL_VIDEO) },
-                    label = { Text("Video Sync", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    shape = RoundedCornerShape(999.dp),
+                    label = { Text("Movie / Video Sync", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("mode_chip_video_sync")
@@ -454,6 +557,7 @@ private fun HostBroadcastGroupStudioCard(
                 FilterChip(
                     selected = selectedMode == StudioStreamType.LIVE_MIC,
                     onClick = { onSelectMode(StudioStreamType.LIVE_MIC) },
+                    shape = RoundedCornerShape(999.dp),
                     label = { Text("Live Mic", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     modifier = Modifier
                         .weight(1f)
@@ -462,23 +566,46 @@ private fun HostBroadcastGroupStudioCard(
                 FilterChip(
                     selected = selectedMode == StudioStreamType.SYSTEM_AUDIO,
                     onClick = { onSelectMode(StudioStreamType.SYSTEM_AUDIO) },
-                    label = { Text("Captured App Audio", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    shape = RoundedCornerShape(999.dp),
+                    label = { Text("System / App Audio", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("mode_chip_captured_app_audio")
                 )
             }
 
-            Button(
-                onClick = onCreateGroupAndInvite,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("create_sharing_group_button"),
-                shape = RoundedCornerShape(12.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Default.SpeakerGroup, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Create Sharing Group & Send Invites")
+                Button(
+                    onClick = onCreateGroupAndInvite,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("create_sharing_group_button"),
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Icon(Icons.Default.SpeakerGroup, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (usePasswordGroup) "Create Locked Group" else "Broadcast to Group",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onToggleReceiver,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.testTag(if (isReceiving) "stop_receiver_button" else "start_receiver_button")
+                ) {
+                    Icon(Icons.Default.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isReceiving) "Stop Receiver" else "Join Receiver",
+                        maxLines = 1
+                    )
+                }
             }
         }
     }
@@ -493,7 +620,7 @@ private fun ReceiverSyncedPlaybackBanner(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("receiver_synced_playback_card"),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.elevatedCardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer
         )
@@ -520,65 +647,10 @@ private fun ReceiverSyncedPlaybackBanner(
             }
             OutlinedButton(
                 onClick = onLeaveOrStop,
+                shape = RoundedCornerShape(999.dp),
                 modifier = Modifier.testTag("leave_studio_group_button")
             ) {
                 Text("Leave")
-            }
-        }
-    }
-}
-
-@Composable
-private fun IncomingStudioInviteBanner(
-    invite: ControlPacket.StudioGroupInvitePacket,
-    onAccept: () -> Unit,
-    onDecline: () -> Unit
-) {
-    val streamLabel = MultiSpeakerAudioEngine.formatStreamTypeLabel(invite.streamType)
-    ElevatedCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("incoming_studio_invite_card"),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "Host invited you to join Studio Group (${invite.hostName} · $streamLabel)",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onPrimaryContainer
-            )
-            if (!invite.mediaTitle.isNullOrBlank()) {
-                Text(
-                    text = "Now playing: ${invite.mediaTitle}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)
-            ) {
-                OutlinedButton(
-                    onClick = onDecline,
-                    modifier = Modifier.testTag("decline_studio_invite_button")
-                ) {
-                    Text("Decline")
-                }
-                Button(
-                    onClick = onAccept,
-                    modifier = Modifier.testTag("accept_studio_invite_button")
-                ) {
-                    Text("Accept & Join")
-                }
             }
         }
     }
@@ -600,13 +672,65 @@ private fun VisualSourceSelectorRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Card 1: Stream Any App Audio (YouTube, Spotify, Browser via Live Capture)
+            // Card 1: Stream Audio / Video File (Movie & Music Synchronized Player)
+            ElevatedCard(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onPickLocalMedia() }
+                    .testTag("pick_local_media_button"),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = if (hasLocalMedia && !audioState.isCapturing) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    }
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (audioState.isLocalVideoStream) Icons.Default.Movie else Icons.Default.AudioFile,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Stream File (Video/Music)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Live synchronized movie & music player",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Card 2: Capture System / App Audio (Bluetooth Speaker style)
             ElevatedCard(
                 modifier = Modifier
                     .weight(1f)
                     .clickable { onStartOrStopLiveCapture() }
                     .testTag("start_capture_button"),
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = if (isSystemCapturing) {
                         MaterialTheme.colorScheme.primaryContainer
@@ -619,7 +743,7 @@ private fun VisualSourceSelectorRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -633,7 +757,7 @@ private fun VisualSourceSelectorRow(
                             } else {
                                 MaterialTheme.colorScheme.secondaryContainer
                             },
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(42.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -653,72 +777,20 @@ private fun VisualSourceSelectorRow(
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier
                                     .width(44.dp)
-                                    .height(24.dp)
+                                    .height(22.dp)
                             )
                         }
                     }
 
                     Text(
-                        text = if (isSystemCapturing) "Streaming App Audio" else "Stream Any App Audio",
+                        text = if (isSystemCapturing) "Streaming System Audio" else "Capture System Audio",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (isSystemCapturing) "Tap to stop live capture" else "YouTube, Spotify, Browser",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            // Card 2: Play Local Audio / Video File (automatically proxied to all connected speakers)
-            ElevatedCard(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { onPickLocalMedia() }
-                    .testTag("pick_local_media_button"),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.elevatedCardColors(
-                    containerColor = if (hasLocalMedia && !audioState.isCapturing) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    }
-                )
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (audioState.isLocalVideoStream) Icons.Default.Movie else Icons.Default.AudioFile,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onTertiaryContainer
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = "Play Local Audio / Video",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Synced across all speakers",
+                        text = if (isSystemCapturing) "Tap to stop capture" else "Use phones as wireless speakers",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -728,40 +800,40 @@ private fun VisualSourceSelectorRow(
             }
         }
 
-        // Card 3: Live Microphone Broadcast (48kHz Low-Latency Megaphone / Intercom to Group)
+        // Card 3: Live Microphone Broadcast (Meeting / Large Speaker PA)
         ElevatedCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { onToggleLiveMic() }
                 .testTag("toggle_live_mic_button"),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(22.dp),
             colors = CardDefaults.elevatedCardColors(
                 containerColor = if (isMicCapturing) {
                     MaterialTheme.colorScheme.tertiaryContainer
                 } else {
-                    MaterialTheme.colorScheme.surfaceContainer
+                    MaterialTheme.colorScheme.surfaceContainerHigh
                 }
             )
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Surface(
                         shape = CircleShape,
                         color = if (isMicCapturing) {
                             MaterialTheme.colorScheme.tertiary
                         } else {
-                            MaterialTheme.colorScheme.surfaceContainerHighest
+                            MaterialTheme.colorScheme.secondaryContainer
                         },
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(40.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -770,20 +842,20 @@ private fun VisualSourceSelectorRow(
                                 tint = if (isMicCapturing) {
                                     MaterialTheme.colorScheme.onTertiary
                                 } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                    MaterialTheme.colorScheme.onSecondaryContainer
                                 },
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
                     Column {
                         Text(
-                            text = if (isMicCapturing) "Broadcasting Live Microphone" else "Live Microphone Broadcast",
-                            style = MaterialTheme.typography.labelLarge,
+                            text = if (isMicCapturing) "Broadcasting Live Microphone" else "Live Microphone (Meeting Speaker)",
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (isMicCapturing) "Tap to stop live 48kHz PCM mic stream" else "Stream voice / room audio to group",
+                            text = if (isMicCapturing) "Tap to stop live 48kHz mic broadcast" else "Turn connected devices into a meeting PA speaker",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -793,271 +865,13 @@ private fun VisualSourceSelectorRow(
                     AnimatedEqualizerWave(
                         color = MaterialTheme.colorScheme.tertiary,
                         modifier = Modifier
-                            .width(40.dp)
-                            .height(20.dp)
+                            .width(42.dp)
+                            .height(22.dp)
                     )
                 }
             }
         }
     }
-}
-
-@Composable
-private fun NowPlayingStudioDeck(
-    audioState: AudioEngineState,
-    exoPlayer: ExoPlayer?,
-    onDispatchMediaAction: (MediaSyncAction) -> Unit,
-    onSeekToPositionMs: (Long) -> Unit,
-    onSeekDeltaMs: (Long) -> Unit,
-    onStop: () -> Unit,
-    onPickLocalMedia: () -> Unit,
-    onToggleReceiver: () -> Unit
-) {
-    var isUserDraggingSlider by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableFloatStateOf(0f) }
-
-    val isLiveActive = audioState.isCapturing || audioState.isReceiving || audioState.isPlayingLocalMedia
-    val hasMediaLoaded = !audioState.currentMediaTitle.isNullOrBlank()
-    val isVideoTitle = audioState.isLocalVideoStream ||
-        audioState.activeStreamType == StudioStreamType.LOCAL_VIDEO ||
-        (audioState.currentMediaTitle?.let { name ->
-            MultiSpeakerAudioEngine.isLikelyVideoTitleOrUrl(name, audioState.currentMediaUri)
-        } ?: false)
-
-    val headlineTitle = when {
-        audioState.isLiveMicCapturing -> "Live Microphone (${audioState.activeAudioTransportLabel})"
-        audioState.isCapturing -> "Live App Audio (${audioState.activeAudioTransportLabel})"
-        audioState.isReceiving -> "Receiving Synced Multi-Speaker Audio"
-        !audioState.currentMediaTitle.isNullOrBlank() -> audioState.currentMediaTitle
-        else -> "Ready to Play or Broadcast"
-    }
-
-    val effectiveProgress = if (isUserDraggingSlider) {
-        dragFraction
-    } else {
-        audioState.playbackProgressFraction
-    }
-
-    ElevatedCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("now_playing_deck_card"),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(18.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            if (isVideoTitle && exoPlayer != null) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(190.dp)
-                        .testTag("studio_video_surface_container"),
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color.Black
-                ) {
-                    com.omni.syncbridge.audio.ProportionalPlayerView(
-                        exoPlayer = exoPlayer,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .aspectRatio(16f / 9f)
-                    )
-                }
-            } else {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(120.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (isLiveActive) {
-                            AnimatedEqualizerWave(
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .width(160.dp)
-                                    .height(58.dp)
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.MusicNote,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.65f),
-                                modifier = Modifier.size(48.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = headlineTitle,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    text = when {
-                        audioState.bestRttMs > 0L -> "Sub-35ms Drift Lock Armed · Offset ${audioState.syncedClockOffsetMs}ms"
-                        audioState.isReceiving -> "Companion Speaker Receiver Active"
-                        else -> "Select an audio source above or join as a companion speaker"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-            }
-
-            if (hasMediaLoaded) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Slider(
-                        value = effectiveProgress,
-                        onValueChange = { fraction ->
-                            isUserDraggingSlider = true
-                            dragFraction = fraction
-                        },
-                        onValueChangeFinished = {
-                            val dur = audioState.playbackDurationMs.takeIf { it > 0L }
-                                ?: exoPlayer?.duration?.takeIf { it > 0L }
-                                ?: 60_000L
-                            val targetMs = (dur * dragFraction).toLong().coerceAtLeast(0L)
-                            onSeekToPositionMs(targetMs)
-                            isUserDraggingSlider = false
-                        },
-                        valueRange = 0f..1f,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("local_media_seek_slider")
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = formatDurationMs(audioState.playbackPositionMs),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = formatDurationMs(audioState.playbackDurationMs),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            // Tactile Transport Controls: -10s, Play/Pause, +10s, Stop
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = { onSeekDeltaMs(-10_000L) },
-                    enabled = hasMediaLoaded,
-                    modifier = Modifier.testTag("skip_backward_10s_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Replay10,
-                        contentDescription = "Rewind 10 seconds"
-                    )
-                }
-
-                FilledIconButton(
-                    onClick = {
-                        if (hasMediaLoaded) {
-                            val action = if (audioState.isPlayingLocalMedia) {
-                                MediaSyncAction.PAUSE
-                            } else {
-                                MediaSyncAction.PLAY
-                            }
-                            onDispatchMediaAction(action)
-                        } else {
-                            onPickLocalMedia()
-                        }
-                    },
-                    modifier = Modifier
-                        .size(60.dp)
-                        .testTag("play_pause_local_media_button")
-                ) {
-                    Icon(
-                        imageVector = if (audioState.isPlayingLocalMedia) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (audioState.isPlayingLocalMedia) "Pause" else "Play",
-                        modifier = Modifier.size(30.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = { onSeekDeltaMs(10_000L) },
-                    enabled = hasMediaLoaded,
-                    modifier = Modifier.testTag("skip_forward_10s_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Forward10,
-                        contentDescription = "Skip Forward 10 seconds"
-                    )
-                }
-
-                IconButton(
-                    onClick = onStop,
-                    enabled = isLiveActive || hasMediaLoaded,
-                    modifier = Modifier.testTag("stop_local_media_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Stop,
-                        contentDescription = "Stop Playback"
-                    )
-                }
-            }
-
-            // Companion Speaker Receiver Quick Toggle Row
-            FilledTonalButton(
-                onClick = onToggleReceiver,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag(if (audioState.isReceiving) "stop_receiver_button" else "start_receiver_button"),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Headphones,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (audioState.isReceiving) {
-                        "Stop Companion Speaker Receiver"
-                    } else {
-                        "Join as Companion Speaker Receiver"
-                    }
-                )
-            }
-        }
-    }
-}
-
-private fun formatDurationMs(ms: Long): String {
-    val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
-    val min = totalSec / 60
-    val sec = totalSec % 60
-    return "%d:%02d".format(min, sec)
 }
 
 @Composable
@@ -1076,7 +890,7 @@ private fun ConnectedSpeakersGroupCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("connected_speakers_group_card"),
-        shape = RoundedCornerShape(20.dp)
+        shape = RoundedCornerShape(24.dp)
     ) {
         Column(
             modifier = Modifier
@@ -1111,7 +925,8 @@ private fun ConnectedSpeakersGroupCard(
                     if (peers.isNotEmpty()) {
                         FilledTonalButton(
                             onClick = onInvitePeersToGroup,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             modifier = Modifier.testTag("invite_group_peers_button")
                         ) {
                             Text("Invite Group", style = MaterialTheme.typography.labelSmall)
@@ -1132,17 +947,15 @@ private fun ConnectedSpeakersGroupCard(
                 }
             }
 
-            // Primary Speaker: This Device
             SpeakerNodeRow(
                 speakerId = "local",
                 title = "$localDeviceName (This Device)",
-                subtitle = "Master Clock · Offset +${audioState.masterSpeakerDelayMs}ms",
+                subtitle = "Master Clock · Delay +${audioState.masterSpeakerDelayMs}ms",
                 isTablet = false,
                 enabled = isLocalEnabled,
                 onToggle = { onToggleSpeaker("local", it) }
             )
 
-            // Connected Secondary Phones / Tablets
             peers.forEach { peer ->
                 val isTablet = peer.isTablet
                 val peerOffset = audioState.perDeviceOffsetsMs[peer.deviceId] ?: 0L
@@ -1162,7 +975,7 @@ private fun ConnectedSpeakersGroupCard(
                 SpeakerNodeRow(
                     speakerId = peer.deviceId,
                     title = peer.customAliasName ?: peer.deviceName,
-                    subtitle = "$statusTag · Calibration ${sign}ms · ${peer.batteryPct}%",
+                    subtitle = "$statusTag · Trim ${sign}ms · ${peer.batteryPct}%",
                     isTablet = isTablet,
                     enabled = isJoined && !isPeerMuted,
                     onToggle = { onToggleSpeaker(peer.deviceId, it) }
@@ -1254,7 +1067,7 @@ private fun AcousticCalibrationAccordionCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("ntp_clock_card"),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow
         )
@@ -1285,15 +1098,15 @@ private fun AcousticCalibrationAccordionCard(
                     )
                     Column {
                         Text(
-                            text = "Acoustic Sync & Delay Calibration",
+                            text = "Low-Latency Room & Speaker Sync",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
                             text = if (audioState.bestRttMs > 0L) {
-                                "Clock Offset ${audioState.syncedClockOffsetMs}ms · Min RTT ${audioState.bestRttMs}ms"
+                                "Clock Offset ${audioState.syncedClockOffsetMs}ms · RTT ${audioState.bestRttMs}ms"
                             } else {
-                                "5-Ping Clock Sync · Action & Speaker Delays"
+                                "Automatic Wi-Fi / Hotspot low-latency alignment"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1309,11 +1122,10 @@ private fun AcousticCalibrationAccordionCard(
             AnimatedVisibility(visible = expanded) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     HorizontalDivider()
 
-                    // 5-Ping NTP Clock Sync Button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1334,6 +1146,7 @@ private fun AcousticCalibrationAccordionCard(
                         }
                         FilledTonalButton(
                             onClick = onRunNtpClockSync,
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.testTag("run_ntp_sync_button")
                         ) {
                             Icon(
@@ -1342,18 +1155,44 @@ private fun AcousticCalibrationAccordionCard(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("5-Ping Sync")
+                            Text("Sync Now")
                         }
                     }
 
-                    // Slider 1: Play/Pause Action Delay (50-500ms)
+                    // Room Acoustic Presets (Ultra-Low Wi-Fi, Balanced, Bluetooth Buffer)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = audioState.masterSpeakerDelayMs <= 60L,
+                            onClick = {
+                                onSetActionDelayMs(90L)
+                                onSetSpeakerDelayMs(45L)
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            label = { Text("Wi-Fi Ultra-Low (45ms)", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = audioState.masterSpeakerDelayMs in 61L..160L,
+                            onClick = {
+                                onSetActionDelayMs(180L)
+                                onSetSpeakerDelayMs(120L)
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            label = { Text("Balanced (120ms)", maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
                     Column {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "Play/Pause Action Delay",
+                                text = "Play/Pause Sync Lead Time",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1372,14 +1211,13 @@ private fun AcousticCalibrationAccordionCard(
                         )
                     }
 
-                    // Slider 2: Main Speaker Delay (0-500ms)
                     Column {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "Main Speaker Delay",
+                                text = "Host Speaker Buffer",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1398,14 +1236,8 @@ private fun AcousticCalibrationAccordionCard(
                         )
                     }
 
-                    // Per-Device Fine Acoustic Calibration (-100ms to +100ms)
                     if (peers.isNotEmpty()) {
                         HorizontalDivider()
-                        Text(
-                            text = "Per-Speaker Acoustic Trim (-100ms to +100ms)",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
                         peers.forEach { peer ->
                             val currentOffset = audioState.perDeviceOffsetsMs[peer.deviceId] ?: 0L
                             Column {
@@ -1414,7 +1246,7 @@ private fun AcousticCalibrationAccordionCard(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
-                                        text = peer.customAliasName ?: peer.deviceName,
+                                        text = "${peer.customAliasName ?: peer.deviceName} Trim",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                     Text(
@@ -1436,56 +1268,6 @@ private fun AcousticCalibrationAccordionCard(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun AnimatedEqualizerWave(
-    color: Color,
-    modifier: Modifier = Modifier
-) {
-    val transition = rememberInfiniteTransition(label = "eq_wave")
-    val b1 by transition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.95f,
-        animationSpec = infiniteRepeatable(tween(420, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "b1"
-    )
-    val b2 by transition.animateFloat(
-        initialValue = 0.85f,
-        targetValue = 0.30f,
-        animationSpec = infiniteRepeatable(tween(360, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "b2"
-    )
-    val b3 by transition.animateFloat(
-        initialValue = 0.40f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(tween(500, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "b3"
-    )
-    val b4 by transition.animateFloat(
-        initialValue = 0.75f,
-        targetValue = 0.20f,
-        animationSpec = infiniteRepeatable(tween(440, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "b4"
-    )
-
-    val bars = listOf(b1, b2, b3, b4, b2, b3)
-    Canvas(modifier = modifier) {
-        val count = bars.size
-        val spacing = size.width / (count * 2f)
-        val barWidth = spacing * 1.1f
-        bars.forEachIndexed { index, ratio ->
-            val h = (size.height * ratio).coerceAtLeast(4.dp.toPx())
-            val x = index * (barWidth + spacing) + spacing / 2f
-            val y = (size.height - h) / 2f
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(x, y),
-                size = Size(barWidth, h),
-                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
-            )
         }
     }
 }

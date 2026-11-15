@@ -267,10 +267,18 @@ fun BackpackLockOverlay(
                 }
 
                 Text(
-                    text = "AMOLED Backpack Lock Active",
+                    text = "Bag & Pocket Screen Guard Active",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color.White.copy(alpha = 0.9f)
+                    color = Color.White.copy(alpha = 0.92f)
+                )
+
+                Text(
+                    text = "Keeps this screen dark inside your bag or pocket, blocks accidental touches, and silences speaker ringtones while calls & SMS bridge to your companion device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.72f),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp)
                 )
 
                 Surface(
@@ -318,15 +326,41 @@ fun BackpackLockOverlay(
                 }
             }
 
-            // Bottom Slide or Long-Press 2s Pill Button
+            // Bottom Double-Tap, Slide, or Hold Pill Button + Quick Exit Button
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Surface(
+                    onClick = onExitBackpackMode,
                     shape = RoundedCornerShape(999.dp),
-                    color = Color(0xFF1E293B).copy(alpha = 0.72f),
+                    color = accentEmerald.copy(alpha = 0.2f),
+                    modifier = Modifier.testTag("quick_exit_backpack_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LockOpen,
+                            contentDescription = null,
+                            tint = accentEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Exit Backpack Mode Now",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = accentEmerald
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xFF1E293B).copy(alpha = 0.85f),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(56.dp)
@@ -388,15 +422,15 @@ fun BackpackLockOverlay(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.LockOpen,
-                                contentDescription = "Exit Backpack Mode",
-                                tint = Color.White.copy(alpha = 0.85f),
+                                contentDescription = "Exit Bag Guard",
+                                tint = accentEmerald,
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "Slide or Long-Press 2s to Exit Backpack Mode",
+                                text = "Double-Tap, Slide, or Hold 2s to Unlock",
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Medium,
-                                color = Color.White.copy(alpha = 0.88f)
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White.copy(alpha = 0.92f)
                             )
                         }
                     }

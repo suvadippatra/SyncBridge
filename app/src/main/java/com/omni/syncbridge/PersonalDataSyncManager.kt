@@ -530,7 +530,7 @@ class PersonalDataSyncManager(
             CallLog.Calls.DURATION
         )
 
-        val entries = ArrayList<CallLogRecord>(limit)
+        val entries = ArrayList<CallLogRecord>(limit.coerceIn(16, 256))
         runCatching {
             context.contentResolver.query(
                 CallLog.Calls.CONTENT_URI,
@@ -666,7 +666,7 @@ class PersonalDataSyncManager(
             Telephony.Sms.READ
         )
 
-        val newestFirst = ArrayList<SmsMessageEntry>(limit)
+        val newestFirst = ArrayList<SmsMessageEntry>(limit.coerceIn(16, 256))
         runCatching {
             context.contentResolver.query(
                 Telephony.Sms.CONTENT_URI,

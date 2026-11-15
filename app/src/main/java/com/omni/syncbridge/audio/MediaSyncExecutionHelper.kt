@@ -98,7 +98,17 @@ internal class MediaSyncExecutionHelper(
                 onDriftLoopRequested(false)
                 onProgressLoopRequested(false)
                 stateUpdater {
-                    copy(isPlayingLocalMedia = false, playbackPositionMs = 0L, statusMessage = "Scheduled STOP in ${waitMs}ms")
+                    copy(
+                        isPlayingLocalMedia = false,
+                        isStreamingRemoteFile = false,
+                        isLocalVideoStream = false,
+                        currentMediaTitle = null,
+                        currentMediaUri = null,
+                        currentProxyStreamUrl = null,
+                        playbackPositionMs = 0L,
+                        playbackDurationMs = 0L,
+                        statusMessage = "Playback stopped"
+                    )
                 }
             }
             MediaSyncAction.SEEK_TO, MediaSyncAction.SEEK,

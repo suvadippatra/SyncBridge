@@ -168,6 +168,23 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 _uiState.update { it.copy(personalData = p, fileExplorer = f, audioEngine = a, callBridge = c) }
             }.collect()
         }
+        viewModelScope.launch {
+            combine(
+                BankingAppPauseGuard.isPaused,
+                BankingAppPauseGuard.activeBankingAppLabel,
+                activeHeadphoneController().state,
+                activePowerManager().state
+            ) { paused, bankLabel, hp, pwr ->
+                _uiState.update {
+                    it.copy(
+                        isBankingCapturePaused = paused,
+                        activeBankingAppLabel = bankLabel,
+                        headphoneHandoff = hp,
+                        backpackFirewall = pwr
+                    )
+                }
+            }.collect()
+        }
     }
 
     fun attachRouter(router: TransportRouter) {
@@ -176,6 +193,8 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             launch { router.peers.collect { p -> _connectedPeers.value = p; p.forEach { peer -> workspaceController.onPeerTelemetryUpdated(peer, _uiState.value.savedPeers.firstOrNull { it.deviceId == peer.deviceId }) } } }
             launch { router.health.collect { h -> _uiState.update { it.copy(transportHealth = h) } } }
             launch { router.packets.collect { pkt -> handleIncomingPacket(pkt) } }
+            launch { router.headphoneController.state.collect { hp -> _uiState.update { it.copy(headphoneHandoff = hp) } } }
+            launch { router.backpackManager.state.collect { pwr -> _uiState.update { it.copy(backpackFirewall = pwr) } } }
         }
     }
 
@@ -236,12 +255,24 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
 
     // Comms / Dialer / SMS
     fun dialFromCompanion(phoneNumber: String) {
+        val clean = phoneNumber.trim()
+        if (clean.isEmpty()) return
+        activeTelecomBridge().dialFromCompanion(clean)
         val peerId = _uiState.value.selectedWorkspacePeerId
-        if (peerId != null) dialNumberForPeer(peerId, phoneNumber) else activeTelecomBridge().dialFromCompanion(phoneNumber)
+        if (!peerId.isNullOrBlank()) {
+            dialNumberForPeer(peerId, clean)
+        }
     }
     fun sendSmsReply(recipientAddress: String, messageBody: String, threadId: Long? = null) {
+        val cleanAddr = recipientAddress.trim()
+        val cleanBody = messageBody.trim()
+        if (cleanAddr.isEmpty() || cleanBody.isEmpty()) return
+        activePersonalDataManager().sendReplyFromSecondary(cleanAddr, cleanBody, threadId)
         val peerId = _uiState.value.selectedWorkspacePeerId
-        if (peerId != null) sendSmsForPeer(peerId, recipientAddress, messageBody, threadId) else activePersonalDataManager().sendReplyFromSecondary(recipientAddress, messageBody, threadId)
+        if (!peerId.isNullOrBlank()) {
+            sendSmsForPeer(peerId, cleanAddr, cleanBody, threadId)
+            workspaceController.onPersonalDataUpdated(peerId, activePersonalDataManager().state.value)
+        }
     }
     fun loadSmsThreadMessages(threadId: Long, recipientAddress: String? = null) {
         _uiState.value.selectedWorkspacePeerId?.let { selectSmsThreadForPeer(it, threadId, recipientAddress) }
@@ -279,10 +310,24 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     // Audio / Studio
     fun getExoPlayerOrNull(): ExoPlayer? = activeAudioEngine().getExoPlayerOrNull()
     fun getRemoteStreamExoPlayer(): ExoPlayer? = activeAudioEngine().getExoPlayerOrNull()
-    fun createStudioBroadcastGroup(streamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO, mediaTitle: String? = null, targetPeerIds: Set<String>? = null) {
-        activeAudioEngine().createStudioBroadcastGroup(streamType, mediaTitle, targetPeerIds)
+    fun createStudioBroadcastGroup(
+        streamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO,
+        mediaTitle: String? = null,
+        targetPeerIds: Set<String>? = null,
+        isPasswordProtected: Boolean = false,
+        groupPassword: String = ""
+    ) {
+        activeAudioEngine().createStudioBroadcastGroup(
+            streamType = streamType,
+            mediaTitle = mediaTitle,
+            targetPeerIds = targetPeerIds,
+            isPasswordProtected = isPasswordProtected,
+            groupPassword = groupPassword
+        )
     }
-    fun respondToStudioGroupInvite(accept: Boolean) { activeAudioEngine().respondToStudioGroupInvite(accept) }
+    fun leaveOrCloseBroadcastGroup() { activeAudioEngine().leaveOrCloseBroadcastGroup() }
+    fun respondToStudioGroupInvite(accept: Boolean, enteredPassword: String = ""): Boolean =
+        activeAudioEngine().respondToStudioGroupInvite(accept, enteredPassword)
     fun toggleGroupMemberAudio(peerId: String, enabled: Boolean? = null) {
         val shouldMute = if (enabled != null) !enabled else !activeAudioEngine().state.value.mutedGroupMemberIds.contains(peerId)
         activeAudioEngine().setGroupMemberMuted(peerId, shouldMute)
@@ -297,6 +342,9 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun startLiveMicCapture(enableLocalMonitor: Boolean = true): Boolean = activeAudioEngine().startLiveMicCapture(enableLocalMonitor)
     fun stopLiveMicCapture() { activeAudioEngine().stopLiveMicCapture() }
     fun prepareLocalMedia(contentUri: Uri) { viewModelScope.launch { activeAudioEngine().prepareLocalMedia(contentUri) } }
+    fun closeMediaPlayer() { activeAudioEngine().closeMediaPlayer() }
+    fun toggleSubtitles() { activeAudioEngine().toggleSubtitles() }
+    fun cycleAudioTrack() { activeAudioEngine().cycleAudioTrack() }
     fun castFileEntryToStudio(entry: RemoteFileEntry) {
         viewModelScope.launch {
             val isVideo = entry.mimeType.startsWith("video/")

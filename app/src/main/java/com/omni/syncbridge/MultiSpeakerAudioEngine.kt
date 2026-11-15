@@ -49,6 +49,8 @@ data class AudioEngineState(
     val isClockSyncing: Boolean = false,
     val activeGroupId: String? = null,
     val activeStreamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO,
+    val isGroupPasswordProtected: Boolean = false,
+    val groupPassword: String = "",
     val invitedGroupPeerIds: Set<String> = emptySet(),
     val joinedGroupMemberIds: Set<String> = emptySet(),
     val mutedGroupMemberIds: Set<String> = emptySet(),
@@ -73,6 +75,9 @@ data class AudioEngineState(
     val playbackPositionMs: Long = 0L,
     val playbackDurationMs: Long = 0L,
     val lastDriftCorrectionMs: Long = 0L,
+    val isSubtitlesEnabled: Boolean = true,
+    val currentAudioTrackIndex: Int = 0,
+    val availableAudioTracks: List<String> = listOf("Track 1 (Stereo)"),
     val isPausedByBankingGuard: Boolean = false,
     val statusMessage: String = "Ready"
 ) {
@@ -89,6 +94,13 @@ data class AudioEngineState(
     val loadedMediaTitle: String? get() = currentMediaTitle
     val loadedMediaUri: String? get() = currentMediaUri
     val playbackProgressFraction: Float get() = if (playbackDurationMs > 0L) (playbackPositionMs.toFloat() / playbackDurationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val hasActiveMediaOrStream: Boolean
+        get() = !currentMediaUri.isNullOrBlank() ||
+            isPlayingLocalMedia ||
+            isStreamingRemoteFile ||
+            isCapturing ||
+            isLiveMicCapturing ||
+            isReceiving
 }
 
 data class TimestampedAudioFrame(
@@ -253,14 +265,38 @@ class MultiSpeakerAudioEngine(
 
     fun getSyncedTimeMs(): Long = transport.getSyncedTimeMs()
 
-    fun createStudioBroadcastGroup(streamType: StudioStreamType, mediaTitle: String? = _state.value.currentMediaTitle, targetPeerIds: Set<String>? = null): String =
-        groupCoordinator.createBroadcastGroup(streamType, mediaTitle, targetPeerIds)
+    fun createStudioBroadcastGroup(
+        streamType: StudioStreamType,
+        mediaTitle: String? = _state.value.currentMediaTitle,
+        targetPeerIds: Set<String>? = null,
+        isPasswordProtected: Boolean = false,
+        groupPassword: String = ""
+    ): String = groupCoordinator.createBroadcastGroup(
+        streamType = streamType,
+        mediaTitle = mediaTitle,
+        targetPeerIds = targetPeerIds,
+        isPasswordProtected = isPasswordProtected,
+        groupPassword = groupPassword
+    )
 
-    fun createBroadcastGroup(streamType: StudioStreamType, mediaTitle: String? = _state.value.currentMediaTitle, targetPeerIds: Set<String>? = null): String =
-        groupCoordinator.createBroadcastGroup(streamType, mediaTitle, targetPeerIds)
+    fun createBroadcastGroup(
+        streamType: StudioStreamType,
+        mediaTitle: String? = _state.value.currentMediaTitle,
+        targetPeerIds: Set<String>? = null,
+        isPasswordProtected: Boolean = false,
+        groupPassword: String = ""
+    ): String = groupCoordinator.createBroadcastGroup(
+        streamType = streamType,
+        mediaTitle = mediaTitle,
+        targetPeerIds = targetPeerIds,
+        isPasswordProtected = isPasswordProtected,
+        groupPassword = groupPassword
+    )
 
+    fun leaveOrCloseBroadcastGroup() = groupCoordinator.leaveOrCloseBroadcastGroup()
     fun handleIncomingStudioGroupInvite(invite: ControlPacket.StudioGroupInvitePacket) = groupCoordinator.handleIncomingStudioGroupInvite(invite, engineEnabled)
-    fun respondToStudioGroupInvite(accept: Boolean) = groupCoordinator.respondToStudioGroupInvite(accept)
+    fun respondToStudioGroupInvite(accept: Boolean, enteredPassword: String = ""): Boolean =
+        groupCoordinator.respondToStudioGroupInvite(accept, enteredPassword)
     fun handleIncomingStudioGroupJoinResponse(response: ControlPacket.StudioGroupJoinResponsePacket) = groupCoordinator.handleIncomingStudioGroupJoinResponse(response)
     fun onConnectedPeersUpdated(connectedPeerIds: Set<String>) = groupCoordinator.onConnectedPeersUpdated(connectedPeerIds)
     fun setGroupMemberActive(peerId: String, active: Boolean) = groupCoordinator.setGroupMemberMuted(peerId, isMuted = !active)
@@ -289,6 +325,9 @@ class MultiSpeakerAudioEngine(
     fun setPlayerVolume(volume: Float) = playerController.setPlayerVolume(volume)
     fun playRemoteHttpStream(streamUrl: String, title: String? = null) = playerController.playRemoteHttpStream(streamUrl, title, engineEnabled)
     fun stopRemoteHttpStream() = playerController.stopRemoteHttpStream()
+    fun closeMediaPlayer() = playerController.closeMediaPlayer()
+    fun toggleSubtitles() = playerController.toggleSubtitles()
+    fun cycleAudioTrack() = playerController.cycleAudioTrack()
     suspend fun castFileToStudio(uri: Uri, title: String? = null, isVideo: Boolean = false) = playerController.castFileToStudio(uri, title, isVideo)
     suspend fun prepareLocalMedia(uri: Uri, title: String? = null, isVideo: Boolean? = null) = playerController.prepareLocalMedia(uri, title, isVideo)
     fun seekToExactPositionMs(positionMs: Long): ControlPacket.MediaSyncCommand = playerController.seekToExactPositionMs(positionMs)

@@ -39,12 +39,15 @@ internal class StudioGroupCoordinator(
 
     /**
      * Starts a fresh Host Broadcast Sharing Group with a brand-new `groupId` per session
-     * and dispatches [ControlPacket.StudioGroupInvitePacket] to up to [MAX_CONNECTED_PEERS] peers.
+     * and dispatches [ControlPacket.StudioGroupInvitePacket] to all connected secondary devices
+     * so every connected device sees the group (either Open to all or Password-Protected).
      */
     fun createBroadcastGroup(
         streamType: StudioStreamType,
         mediaTitle: String? = stateReader().currentMediaTitle,
-        targetPeerIds: Set<String>? = null
+        targetPeerIds: Set<String>? = null,
+        isPasswordProtected: Boolean = false,
+        groupPassword: String = ""
     ): String {
         val router = routerProvider()
         val connectedPeers = router?.peers?.value.orEmpty()
@@ -60,6 +63,8 @@ internal class StudioGroupCoordinator(
 
         val seq = groupSequence.incrementAndGet()
         val groupId = "grp-${System.currentTimeMillis()}-$seq"
+        val cleanPassword = if (isPasswordProtected) groupPassword.trim() else ""
+        val locked = isPasswordProtected && cleanPassword.isNotEmpty()
 
         invitedGroupPeers.clear()
         joinedGroupMembers.clear()
@@ -73,9 +78,14 @@ internal class StudioGroupCoordinator(
             hostDeviceId = localDeviceId,
             hostName = router?.localDeviceName ?: "SyncBridge Host",
             streamType = streamType,
-            mediaTitle = mediaTitle
+            mediaTitle = mediaTitle,
+            isPasswordProtected = locked,
+            groupPassword = cleanPassword
         )
-        recipients.forEach { peerId ->
+        // Always broadcast the group invite to all connected secondary devices so the group
+        // is shown on every secondary device in the network (with lock indicator if password-protected).
+        val announceTargets = connectedPeers.ifEmpty { recipients }
+        announceTargets.forEach { peerId ->
             router?.sendPacket(invite, targetDeviceId = peerId)
         }
 
@@ -85,19 +95,43 @@ internal class StudioGroupCoordinator(
                 activeGroupId = groupId,
                 activeStreamType = streamType,
                 isLocalVideoStream = isVideo,
+                isGroupPasswordProtected = locked,
+                groupPassword = cleanPassword,
                 invitedGroupPeerIds = invitedGroupPeers.toSet(),
                 joinedGroupMemberIds = emptySet(),
                 mutedGroupMemberIds = emptySet(),
                 expectedReadyPeerIds = emptySet(),
                 readyPeerIds = emptySet(),
-                statusMessage = if (recipients.isEmpty()) {
-                    "Created ${streamType.name} Studio Group ($groupId)"
+                statusMessage = if (announceTargets.isEmpty()) {
+                    "Created ${if (locked) "Password" else "Open"} ${streamType.name} Group ($groupId)"
                 } else {
-                    "Invited ${recipients.size} peer(s) to ${streamType.name} Broadcast Group — awaiting Join..."
+                    "Broadcast ${if (locked) "Password-Protected" else "All-Devices"} Group to ${announceTargets.size} device(s)"
                 }
             )
         }
         return groupId
+    }
+
+    fun leaveOrCloseBroadcastGroup() {
+        invitedGroupPeers.clear()
+        joinedGroupMembers.clear()
+        mutedGroupMembers.clear()
+        expectedReadyPeers.clear()
+        readyPeers.clear()
+        stateUpdater {
+            copy(
+                activeGroupId = null,
+                isGroupPasswordProtected = false,
+                groupPassword = "",
+                invitedGroupPeerIds = emptySet(),
+                joinedGroupMemberIds = emptySet(),
+                mutedGroupMemberIds = emptySet(),
+                expectedReadyPeerIds = emptySet(),
+                readyPeerIds = emptySet(),
+                incomingGroupInvite = null,
+                statusMessage = "Broadcast group closed"
+            )
+        }
     }
 
     fun handleIncomingStudioGroupInvite(
@@ -108,21 +142,30 @@ internal class StudioGroupCoordinator(
         stateUpdater {
             copy(
                 incomingGroupInvite = invite,
-                statusMessage = "${invite.hostName} invites you to join ${
-                    MultiSpeakerAudioEngine.formatStreamTypeLabel(invite.streamType)
-                } Broadcast Group"
+                statusMessage = "${invite.hostName} started ${
+                    if (invite.isPasswordProtected) "a Password-Protected" else "an Open"
+                } ${MultiSpeakerAudioEngine.formatStreamTypeLabel(invite.streamType)} Group"
             )
         }
     }
 
-    fun respondToStudioGroupInvite(accept: Boolean) {
-        val invite = stateReader().incomingGroupInvite ?: return
+    fun respondToStudioGroupInvite(accept: Boolean, enteredPassword: String = ""): Boolean {
+        val invite = stateReader().incomingGroupInvite ?: return false
+        if (accept && invite.isPasswordProtected && invite.groupPassword.isNotBlank()) {
+            if (enteredPassword.trim() != invite.groupPassword.trim()) {
+                stateUpdater {
+                    copy(statusMessage = "Incorrect group password — please try again")
+                }
+                return false
+            }
+        }
         val router = routerProvider()
         val response = ControlPacket.StudioGroupJoinResponsePacket(
             groupId = invite.groupId,
             peerDeviceId = localDeviceId,
             peerName = router?.localDeviceName ?: "SyncBridge Receiver",
-            accepted = accept
+            accepted = accept,
+            enteredPassword = enteredPassword.trim()
         )
         router?.sendPacket(response, targetDeviceId = invite.hostDeviceId)
 
@@ -133,6 +176,7 @@ internal class StudioGroupCoordinator(
                     incomingGroupInvite = null,
                     activeGroupId = invite.groupId,
                     activeStreamType = invite.streamType,
+                    isGroupPasswordProtected = invite.isPasswordProtected,
                     isLocalVideoStream = isVideo,
                     currentMediaTitle = invite.mediaTitle ?: currentMediaTitle,
                     statusMessage = "Joined ${invite.hostName}'s ${
@@ -153,16 +197,25 @@ internal class StudioGroupCoordinator(
                 )
             }
         }
+        return true
     }
 
     fun handleIncomingStudioGroupJoinResponse(response: ControlPacket.StudioGroupJoinResponsePacket) {
         val peerId = response.peerDeviceId
         if (peerId.isBlank()) return
-        val currentGroupId = stateReader().activeGroupId
+        val currentState = stateReader()
+        val currentGroupId = currentState.activeGroupId
         if (currentGroupId != null && response.groupId != currentGroupId) {
             return
         }
         if (response.accepted) {
+            if (currentState.isGroupPasswordProtected &&
+                currentState.groupPassword.isNotBlank() &&
+                response.enteredPassword.isNotBlank() &&
+                response.enteredPassword.trim() != currentState.groupPassword.trim()
+            ) {
+                return
+            }
             joinedGroupMembers.add(peerId)
             mutedGroupMembers.remove(peerId)
             stateUpdater {
@@ -172,7 +225,6 @@ internal class StudioGroupCoordinator(
                     statusMessage = "${response.peerName} joined the Broadcast Group (${joinedGroupMembers.size} active)"
                 )
             }
-            val currentState = stateReader()
             val proxyUrl = currentState.currentProxyStreamUrl
             if (!proxyUrl.isNullOrBlank() &&
                 (currentState.activeStreamType == StudioStreamType.LOCAL_AUDIO ||

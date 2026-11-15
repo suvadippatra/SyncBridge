@@ -1,18 +1,30 @@
 package com.omni.syncbridge.ui
 
 import android.content.Intent
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
-import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -21,34 +33,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.omni.syncbridge.BridgeModuleKeys
 import com.omni.syncbridge.HeadphoneRoutingMode
+import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.data.ConnectionPriority
 import com.omni.syncbridge.data.NotificationFilterMode
-import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
-
-private data class ButtonHelpEntry(
-    val buttonName: String,
-    val description: String
-)
-
-private val MinimalButtonHelpItems = listOf(
-    ButtonHelpEntry("Host / Receiver Role", "Switches this device between Host (serves SIM calls, SMS, notifications, and files) and Receiver (controls them remotely)."),
-    ButtonHelpEntry("Pair via QR Code", "Generates an offline QR payload with Bluetooth MAC and IP, or scans a peer's QR code for 1-step pairing."),
-    ButtonHelpEntry("Device Workspace (Phone / Files / Notifs / Link)", "Tap any connected or saved device card to open its dedicated Phone, Files, Mirrored Notifications, and 3-Tier Link tabs. Long-press to Make Default, Rename, Disconnect, or Remove."),
-    ButtonHelpEntry("3-Tier Connection Escalation", "Starts with low-power Bluetooth RFCOMM, upgrades on demand to Wi-Fi Direct P2P, and switches cleanly to System Tethered Hotspot when internet sharing or top speed is needed."),
-    ButtonHelpEntry("Notification Mirroring (Choose / Exclude / Paused)", "Opt-in Host mirroring lets you pick allowed apps, exclude specific apps, or pause mirroring. Search any installed app by name or package without scrolling."),
-    ButtonHelpEntry("Backpack Mode (Local / Remote / Off)", "Off disables silent firewall everywhere. Local arms AMOLED lock and mutes loudspeakers unless a Bluetooth headset is connected. Remote arms Backpack Mode on the bagged peer."),
-    ButtonHelpEntry("Multipoint vs Single-Point vs Disabled", "Multipoint keeps both devices paired to dual-device headsets. Single-Point moves one headset MAC between Hand Phone and SIM Host on incoming calls."),
-    ButtonHelpEntry("Modular Battery-Saving Switches", "Independently disables unused Audio Engine, HTTP File Server, Truecaller Scraper, SMS Sync, or Background Heartbeat Auto-Heal listeners."),
-    ButtonHelpEntry("Clock Sync & Delay Sliders", "Sync Clocks measures latency between devices. Action Lead Delay schedules synced Play/Pause events, Master Speaker Delay aligns buffer latency, and per-device sliders tune phase."),
-    ButtonHelpEntry("Phone (Standard System Dialer & SMS)", "Works without replacing your default Dialer or SMS app: dials/answers calls, syncs contacts & recents with 30-item pagination, sends SMS immediately, and copies OTP codes.")
-)
 
 @Composable
 fun SettingsAndHelpScreen(
@@ -85,283 +82,282 @@ fun SettingsAndHelpScreen(
     onPauseForBankingAppsChange: (Boolean) -> Unit = {}
 ) {
     var readinessExpanded by rememberSaveable { mutableStateOf(false) }
-    var helpExpanded by rememberSaveable { mutableStateOf(false) }
+    var showVisualHelpModal by rememberSaveable { mutableStateOf(false) }
 
     val horizontalPadding = if (isCompact) 16.dp else 24.dp
     val readyCount = uiState.capabilities.count { it.isGranted }
     val totalCapabilities = uiState.capabilities.size
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("settings_lazy_column"),
-        contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+    if (showVisualHelpModal) {
+        VisualHelpGuideModal(
+            isExpandedScreen = isExpanded,
+            onDismiss = { showVisualHelpModal = false }
+        )
+    }
+
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
     ) {
-        if (isExpanded) {
-            // Full 2-Column Layout for Tablets & Desktop
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = if (isExpanded) 1040.dp else 580.dp)
+                .testTag("settings_lazy_column"),
+            contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Dedicated Visual Help & Button Guide Launcher Card at the top/middle
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(20.dp)
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(28.dp))
+                        .clickable { showVisualHelpModal = true }
+                        .testTag("help_section_toggle"),
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
                 ) {
-                    Column(
-                        modifier = Modifier.weight(0.5f),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 64.dp)
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        ConnectionAndRoleCategoryCard(
-                            formFactor = uiState.deviceFormFactor,
-                            topologyMode = uiState.topologyMode,
-                            connectionPriority = uiState.connectionPriority,
-                            hotspotAutoWakeEnabled = uiState.hotspotAutoWakeEnabled,
-                            allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
-                            pauseForBankingAppsEnabled = uiState.pauseForBankingAppsEnabled,
-                            onTopologyModeChange = onTopologyModeChange,
-                            onConnectionPriorityChange = onConnectionPriorityChange,
-                            onHotspotAutoWakeChange = onHotspotAutoWakeChange,
-                            onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
-                            onPauseForBankingAppsChange = onPauseForBankingAppsChange
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Column {
+                                Text(
+                                    text = "Visual Button & Feature Guide",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = if (isExpanded) "Open popup guide with graphical feature sketches"
+                                    else "Open full-page guide with graphical feature sketches",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                )
+                            }
+                        }
 
-                        HostNotificationFilterCard(
-                            filterMode = uiState.notificationFilterMode,
-                            installedApps = uiState.installedApps,
-                            allowedPackages = uiState.allowedNotificationPackages,
-                            hiddenPackages = uiState.hiddenNotificationPackages,
-                            isListenerConnected = uiState.isNotificationListenerConnected,
-                            isLoadingApps = uiState.isLoadingInstalledApps,
-                            onLoadApps = onLoadNotificationApps,
-                            onSelectFilterMode = onSelectNotifFilterMode,
-                            onSetAppAllowed = onSetNotifAppAllowed,
-                            onSetAppExcluded = onSetNotifAppExcluded
-                        )
-
-                        PowerModulesCategoryCard(
-                            modules = uiState.backpackFirewall.modules,
-                            onToggleModule = onToggleModule
-                        )
-                    }
-
-                    Column(
-                        modifier = Modifier.weight(0.5f),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        HeadphoneRoutingCategoryCard(
-                            handoffState = uiState.headphoneHandoff,
-                            backpackSpeakerFirewallEnabled = uiState.backpackSpeakerFirewallEnabled,
-                            onRoutingModeChange = onRoutingModeChange,
-                            onSelectHeadphone = onSelectHeadphone,
-                            onRefreshHeadphones = onRefreshHeadphones,
-                            onBackpackFirewallChange = onBackpackFirewallChange
-                        )
-
-                        AppearanceAndAudioCategoryCard(
-                            themeMode = uiState.themeMode,
-                            fontPreset = uiState.fontPreset,
-                            dynamicColor = uiState.dynamicColor,
-                            audioState = uiState.audioEngine,
-                            dismissedPreFlightBanner = uiState.dismissedPreFlightBanner,
-                            onThemeModeChange = onThemeModeChange,
-                            onFontPresetChange = onFontPresetChange,
-                            onDynamicColorChange = onDynamicColorChange,
-                            onMasterDelayChange = onMasterDelayChange,
-                            onActionDelayChange = onActionDelayChange,
-                            onDismissPreFlightChange = onDismissPreFlightChange
-                        )
+                        FilledTonalButton(
+                            onClick = { showVisualHelpModal = true },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Default.OpenInFull else Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open Guide", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
-        } else {
-            // Single-Column Native Scrollable Flow for Mobile
+
+            if (isExpanded) {
+                // Constrained 2-Column Layout for Tablets & Desktop (never stretches edge-to-edge)
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(0.5f),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            ConnectionAndRoleCategoryCard(
+                                formFactor = uiState.deviceFormFactor,
+                                topologyMode = uiState.topologyMode,
+                                connectionPriority = uiState.connectionPriority,
+                                hotspotAutoWakeEnabled = uiState.hotspotAutoWakeEnabled,
+                                allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
+                                pauseForBankingAppsEnabled = uiState.pauseForBankingAppsEnabled,
+                                onTopologyModeChange = onTopologyModeChange,
+                                onConnectionPriorityChange = onConnectionPriorityChange,
+                                onHotspotAutoWakeChange = onHotspotAutoWakeChange,
+                                onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
+                                onPauseForBankingAppsChange = onPauseForBankingAppsChange
+                            )
+
+                            HostNotificationFilterCard(
+                                filterMode = uiState.notificationFilterMode,
+                                installedApps = uiState.installedApps,
+                                allowedPackages = uiState.allowedNotificationPackages,
+                                hiddenPackages = uiState.hiddenNotificationPackages,
+                                isListenerConnected = uiState.isNotificationListenerConnected,
+                                isLoadingApps = uiState.isLoadingInstalledApps,
+                                onLoadApps = onLoadNotificationApps,
+                                onSelectFilterMode = onSelectNotifFilterMode,
+                                onSetAppAllowed = onSetNotifAppAllowed,
+                                onSetAppExcluded = onSetNotifAppExcluded
+                            )
+
+                            PowerModulesCategoryCard(
+                                modules = uiState.backpackFirewall.modules,
+                                onToggleModule = onToggleModule
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(0.5f),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            HeadphoneRoutingCategoryCard(
+                                handoffState = uiState.headphoneHandoff,
+                                backpackSpeakerFirewallEnabled = uiState.backpackSpeakerFirewallEnabled,
+                                onRoutingModeChange = onRoutingModeChange,
+                                onSelectHeadphone = onSelectHeadphone,
+                                onRefreshHeadphones = onRefreshHeadphones,
+                                onBackpackFirewallChange = onBackpackFirewallChange
+                            )
+
+                            AppearanceAndAudioCategoryCard(
+                                themeMode = uiState.themeMode,
+                                fontPreset = uiState.fontPreset,
+                                dynamicColor = uiState.dynamicColor,
+                                audioState = uiState.audioEngine,
+                                dismissedPreFlightBanner = uiState.dismissedPreFlightBanner,
+                                onThemeModeChange = onThemeModeChange,
+                                onFontPresetChange = onFontPresetChange,
+                                onDynamicColorChange = onDynamicColorChange,
+                                onMasterDelayChange = onMasterDelayChange,
+                                onActionDelayChange = onActionDelayChange,
+                                onDismissPreFlightChange = onDismissPreFlightChange
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Single-Column Native Scrollable Flow for Mobile
+                item {
+                    ConnectionAndRoleCategoryCard(
+                        formFactor = uiState.deviceFormFactor,
+                        topologyMode = uiState.topologyMode,
+                        connectionPriority = uiState.connectionPriority,
+                        hotspotAutoWakeEnabled = uiState.hotspotAutoWakeEnabled,
+                        allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
+                        pauseForBankingAppsEnabled = uiState.pauseForBankingAppsEnabled,
+                        onTopologyModeChange = onTopologyModeChange,
+                        onConnectionPriorityChange = onConnectionPriorityChange,
+                        onHotspotAutoWakeChange = onHotspotAutoWakeChange,
+                        onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
+                        onPauseForBankingAppsChange = onPauseForBankingAppsChange
+                    )
+                }
+
+                item {
+                    HostNotificationFilterCard(
+                        filterMode = uiState.notificationFilterMode,
+                        installedApps = uiState.installedApps,
+                        allowedPackages = uiState.allowedNotificationPackages,
+                        hiddenPackages = uiState.hiddenNotificationPackages,
+                        isListenerConnected = uiState.isNotificationListenerConnected,
+                        isLoadingApps = uiState.isLoadingInstalledApps,
+                        onLoadApps = onLoadNotificationApps,
+                        onSelectFilterMode = onSelectNotifFilterMode,
+                        onSetAppAllowed = onSetNotifAppAllowed,
+                        onSetAppExcluded = onSetNotifAppExcluded
+                    )
+                }
+
+                item {
+                    HeadphoneRoutingCategoryCard(
+                        handoffState = uiState.headphoneHandoff,
+                        backpackSpeakerFirewallEnabled = uiState.backpackSpeakerFirewallEnabled,
+                        onRoutingModeChange = onRoutingModeChange,
+                        onSelectHeadphone = onSelectHeadphone,
+                        onRefreshHeadphones = onRefreshHeadphones,
+                        onBackpackFirewallChange = onBackpackFirewallChange
+                    )
+                }
+
+                item {
+                    PowerModulesCategoryCard(
+                        modules = uiState.backpackFirewall.modules,
+                        onToggleModule = onToggleModule
+                    )
+                }
+
+                item {
+                    AppearanceAndAudioCategoryCard(
+                        themeMode = uiState.themeMode,
+                        fontPreset = uiState.fontPreset,
+                        dynamicColor = uiState.dynamicColor,
+                        audioState = uiState.audioEngine,
+                        dismissedPreFlightBanner = uiState.dismissedPreFlightBanner,
+                        onThemeModeChange = onThemeModeChange,
+                        onFontPresetChange = onFontPresetChange,
+                        onDynamicColorChange = onDynamicColorChange,
+                        onMasterDelayChange = onMasterDelayChange,
+                        onActionDelayChange = onActionDelayChange,
+                        onDismissPreFlightChange = onDismissPreFlightChange
+                    )
+                }
+            }
+
+            // System Readiness & Permissions Checklist (Expandable Inline Section)
             item {
-                ConnectionAndRoleCategoryCard(
-                    formFactor = uiState.deviceFormFactor,
-                    topologyMode = uiState.topologyMode,
-                    connectionPriority = uiState.connectionPriority,
-                    hotspotAutoWakeEnabled = uiState.hotspotAutoWakeEnabled,
-                    allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
-                    pauseForBankingAppsEnabled = uiState.pauseForBankingAppsEnabled,
-                    onTopologyModeChange = onTopologyModeChange,
-                    onConnectionPriorityChange = onConnectionPriorityChange,
-                    onHotspotAutoWakeChange = onHotspotAutoWakeChange,
-                    onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
-                    onPauseForBankingAppsChange = onPauseForBankingAppsChange
-                )
+                ExpandableCategoryRowCard(
+                    title = "System Readiness & Permissions Checklist",
+                    subtitle = "",
+                    icon = Icons.Outlined.VerifiedUser,
+                    badgeText = if (totalCapabilities > 0) "$readyCount/$totalCapabilities Ready" else null,
+                    expanded = readinessExpanded,
+                    onToggleExpand = { readinessExpanded = !readinessExpanded },
+                    rowTestTag = "readiness_section_toggle"
+                ) {
+                    ReadinessScreen(
+                        capabilities = uiState.capabilities,
+                        hotspotWarning = hotspotWarning,
+                        batteryOptimizationIntent = batteryOptimizationIntent,
+                        hotspotSettingsIntent = hotspotSettingsIntent,
+                        dndPolicyIntent = dndPolicyIntent,
+                        isCompact = isCompact,
+                        onRequestRuntimePermissions = onRequestRuntimePermissions,
+                        onRefresh = onRefreshReadiness
+                    )
+                }
             }
 
+            // User-Friendly Connection Health & Deep-Sleep Keep-Alive (Replaces raw Developer Diagnostics & Packet Inspector)
             item {
-                HostNotificationFilterCard(
-                    filterMode = uiState.notificationFilterMode,
-                    installedApps = uiState.installedApps,
-                    allowedPackages = uiState.allowedNotificationPackages,
-                    hiddenPackages = uiState.hiddenNotificationPackages,
-                    isListenerConnected = uiState.isNotificationListenerConnected,
-                    isLoadingApps = uiState.isLoadingInstalledApps,
-                    onLoadApps = onLoadNotificationApps,
-                    onSelectFilterMode = onSelectNotifFilterMode,
-                    onSetAppAllowed = onSetNotifAppAllowed,
-                    onSetAppExcluded = onSetNotifAppExcluded
-                )
-            }
-
-            item {
-                HeadphoneRoutingCategoryCard(
-                    handoffState = uiState.headphoneHandoff,
-                    backpackSpeakerFirewallEnabled = uiState.backpackSpeakerFirewallEnabled,
-                    onRoutingModeChange = onRoutingModeChange,
-                    onSelectHeadphone = onSelectHeadphone,
-                    onRefreshHeadphones = onRefreshHeadphones,
-                    onBackpackFirewallChange = onBackpackFirewallChange
-                )
-            }
-
-            item {
-                PowerModulesCategoryCard(
-                    modules = uiState.backpackFirewall.modules,
-                    onToggleModule = onToggleModule
-                )
-            }
-
-            item {
-                AppearanceAndAudioCategoryCard(
-                    themeMode = uiState.themeMode,
-                    fontPreset = uiState.fontPreset,
-                    dynamicColor = uiState.dynamicColor,
-                    audioState = uiState.audioEngine,
-                    dismissedPreFlightBanner = uiState.dismissedPreFlightBanner,
-                    onThemeModeChange = onThemeModeChange,
-                    onFontPresetChange = onFontPresetChange,
-                    onDynamicColorChange = onDynamicColorChange,
-                    onMasterDelayChange = onMasterDelayChange,
-                    onActionDelayChange = onActionDelayChange,
-                    onDismissPreFlightChange = onDismissPreFlightChange
-                )
-            }
-        }
-
-        // Category 4: System Readiness & Permissions Checklist (Expandable Inline Section)
-        item {
-            ExpandableCategoryRowCard(
-                title = "System Readiness & Permissions Checklist",
-                subtitle = "Battery optimization, Hotspot auto-off, Notification Listener, Accessibility, All Files & Default Dialer role",
-                icon = Icons.Outlined.VerifiedUser,
-                badgeText = if (totalCapabilities > 0) "$readyCount/$totalCapabilities Ready" else null,
-                expanded = readinessExpanded,
-                onToggleExpand = { readinessExpanded = !readinessExpanded },
-                rowTestTag = "readiness_section_toggle"
-            ) {
-                ReadinessScreen(
-                    capabilities = uiState.capabilities,
-                    hotspotWarning = hotspotWarning,
-                    batteryOptimizationIntent = batteryOptimizationIntent,
-                    hotspotSettingsIntent = hotspotSettingsIntent,
-                    dndPolicyIntent = dndPolicyIntent,
-                    isCompact = isCompact,
-                    onRequestRuntimePermissions = onRequestRuntimePermissions,
-                    onRefresh = onRefreshReadiness
-                )
-            }
-        }
-
-        // Expandable Minimalist Button Help Guide
-        item {
-            ExpandableCategoryRowCard(
-                title = "Quick Help & Button Guide",
-                subtitle = "Concise descriptions for every SyncBridge control and mode",
-                icon = Icons.AutoMirrored.Outlined.HelpOutline,
-                expanded = helpExpanded,
-                onToggleExpand = { helpExpanded = !helpExpanded },
-                rowTestTag = "help_section_toggle"
-            ) {
-                MinimalHelpList(isExpanded = isExpanded)
-            }
-        }
-
-        // Collapsed Developer Diagnostics & Packet Inspector Row at the very bottom
-        item {
-            ExpandableCategoryRowCard(
-                title = "Developer Diagnostics & Packet Inspector",
-                subtitle = if (uiState.developerDiagnosticsEnabled) {
-                    "Showing raw TX/RX frame counters and live protocol packet stream"
-                } else {
-                    "Collapsed for daily use · Tap to inspect raw TX/RX counters and wire packets"
-                },
-                icon = Icons.Outlined.BugReport,
-                badgeText = if (uiState.developerDiagnosticsEnabled) "Active" else null,
-                expanded = uiState.developerDiagnosticsEnabled,
-                onToggleExpand = {
-                    onDeveloperDiagnosticsChange(!uiState.developerDiagnosticsEnabled)
-                },
-                rowTestTag = "developer_diagnostics_row"
-            ) {
-                ProtocolScreen(
+                ConnectionHealthKeepAliveCard(
                     uiState = uiState,
-                    isExpanded = isExpanded,
-                    onSelectKind = onSelectPacketKind
+                    keepAliveEnabled = uiState.backpackFirewall.modules.isHeartbeatAutoHealEnabled,
+                    onToggleKeepAlive = { enabled ->
+                        onToggleModule(BridgeModuleKeys.HEARTBEAT_AUTO_HEAL, enabled)
+                    },
+                    onToggleExpandDetails = {
+                        onDeveloperDiagnosticsChange(!uiState.developerDiagnosticsEnabled)
+                    },
+                    onSendHeartbeatPulseNow = {
+                        onRefreshReadiness()
+                    }
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun MinimalHelpList(isExpanded: Boolean) {
-    if (isExpanded) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            MinimalButtonHelpItems.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    pair.forEach { item ->
-                        HelpItemCard(item = item, modifier = Modifier.weight(1f))
-                    }
-                    if (pair.size == 1) {
-                        androidx.compose.foundation.layout.Spacer(modifier = Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-    } else {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            MinimalButtonHelpItems.forEach { item ->
-                HelpItemCard(item = item, modifier = Modifier.fillMaxWidth())
-            }
-        }
-    }
-}
-
-@Composable
-private fun HelpItemCard(
-    item: ButtonHelpEntry,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier,
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text(
-                text = item.buttonName,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Text(
-                text = item.description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }

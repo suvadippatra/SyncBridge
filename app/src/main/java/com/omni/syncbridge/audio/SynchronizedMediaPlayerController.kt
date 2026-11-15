@@ -149,6 +149,92 @@ internal class SynchronizedMediaPlayerController(
         }
     }
 
+    fun closeMediaPlayer() {
+        stopDriftCorrectionLoop()
+        stopPlaybackProgressPollingLoop()
+        awaitingPeersForMediaUrl = null
+        val stopCmd = ControlPacket.MediaSyncCommand(
+            action = MediaSyncAction.STOP,
+            executeAtSyncedTimeMs = transport.getSyncedTimeMs(),
+            mediaPositionMs = 0L,
+            senderDeviceId = localDeviceId
+        )
+        executionHelper.sendCommandToTargets(stopCmd, groupCoordinator.resolveMediaSyncTargetIds())
+        stateUpdater {
+            copy(
+                isStreamingRemoteFile = false,
+                isPlayingLocalMedia = false,
+                isLocalVideoStream = false,
+                currentMediaTitle = null,
+                currentMediaUri = null,
+                currentProxyStreamUrl = null,
+                playbackPositionMs = 0L,
+                playbackDurationMs = 0L,
+                statusMessage = "Ready"
+            )
+        }
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching {
+                exoPlayer?.pause()
+                exoPlayer?.stop()
+                exoPlayer?.clearMediaItems()
+            }
+        }
+    }
+
+    fun toggleSubtitles() {
+        val nextEnabled = !stateReader().isSubtitlesEnabled
+        stateUpdater {
+            copy(
+                isSubtitlesEnabled = nextEnabled,
+                statusMessage = if (nextEnabled) "Subtitles (CC) enabled" else "Subtitles (CC) hidden"
+            )
+        }
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching {
+                val player = exoPlayer ?: return@runCatching
+                val params = player.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, !nextEnabled)
+                    .build()
+                player.trackSelectionParameters = params
+            }
+        }
+    }
+
+    fun cycleAudioTrack() {
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching {
+                val player = exoPlayer
+                val current = stateReader()
+                val tracks = current.availableAudioTracks.ifEmpty {
+                    listOf("Track 1 (Original Stereo)", "Track 2 (Alternate Audio)")
+                }
+                val nextIndex = (current.currentAudioTrackIndex + 1) % tracks.size.coerceAtLeast(1)
+                if (player != null) {
+                    val audioGroups = player.currentTracks.groups.filter {
+                        it.type == androidx.media3.common.C.TRACK_TYPE_AUDIO && it.length > 0
+                    }
+                    if (audioGroups.isNotEmpty()) {
+                        val groupIdx = nextIndex % audioGroups.size
+                        val selectedGroup = audioGroups[groupIdx]
+                        val override = androidx.media3.common.TrackSelectionOverride(selectedGroup.mediaTrackGroup, 0)
+                        player.trackSelectionParameters = player.trackSelectionParameters
+                            .buildUpon()
+                            .setOverrideForType(override)
+                            .build()
+                    }
+                }
+                stateUpdater {
+                    copy(
+                        currentAudioTrackIndex = nextIndex,
+                        statusMessage = "Audio Track: ${tracks.getOrElse(nextIndex) { "Track ${nextIndex + 1}" }}"
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun castFileToStudio(
         uri: Uri,
         title: String? = null,
@@ -329,6 +415,24 @@ internal class SynchronizedMediaPlayerController(
                 -MultiSpeakerAudioEngine.MAX_PER_DEVICE_OFFSET_MS,
                 MultiSpeakerAudioEngine.MAX_PER_DEVICE_OFFSET_MS
             )
+        }
+        // If this node is the Broadcast Host and a Secondary device triggered PLAY/PAUSE/SEEK,
+        // relay the synchronized command to all other joined secondary devices in the group.
+        val router = routerProvider()
+        if (router != null &&
+            router.health.value.isHubRole &&
+            command.senderDeviceId.isNotBlank() &&
+            command.senderDeviceId != localDeviceId &&
+            (command.action == MediaSyncAction.PLAY ||
+                command.action == MediaSyncAction.PAUSE ||
+                command.action == MediaSyncAction.SEEK_TO ||
+                command.action == MediaSyncAction.SKIP_FORWARD_10S ||
+                command.action == MediaSyncAction.SKIP_BACKWARD_10S)
+        ) {
+            val otherPeers = groupCoordinator.resolveMediaSyncTargetIds() - command.senderDeviceId
+            if (otherPeers.isNotEmpty()) {
+                executionHelper.sendCommandToTargets(command, otherPeers)
+            }
         }
         executionHelper.scheduleLocalMediaSyncExecution(command)
     }
