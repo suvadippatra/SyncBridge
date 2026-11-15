@@ -1,0 +1,462 @@
+package com.omni.syncbridge
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.RemoteInput
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import com.omni.syncbridge.data.SyncBridgeSettingsStore
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
+
+data class TruecallerHarvestEvent(
+    val phoneNumber: String?,
+    val callerName: String,
+    val isSpam: Boolean,
+    val source: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val detectedCallState: CallSyncState = CallSyncState.RINGING,
+    val isHostDefaultDialer: Boolean = false
+)
+
+data class CachedReplyTarget(
+    val notifKey: String,
+    val pendingIntent: PendingIntent,
+    val remoteInputs: Array<RemoteInput>
+)
+
+/**
+ * Source 3A of the 3-Source Caller Name Harvester + Opt-in Host Notification Mirroring Listener.
+ * - Watches incoming notifications from `com.truecaller` and system dialers to harvest caller ID/spam
+ *   and ongoing dialer state (for non-default dialer hosts).
+ * - Forwards user-approved app notifications as [ControlPacket.MirroredNotificationPacket] and executes
+ *   remote inline [RemoteInput] replies or dismissals via [executeNotificationAction].
+ */
+class CallNotificationListener : NotificationListenerService() {
+
+    private lateinit var settingsStore: SyncBridgeSettingsStore
+
+    override fun onCreate() {
+        super.onCreate()
+        settingsStore = SyncBridgeSettingsStore(applicationContext)
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        activeInstance = this
+        _isConnected.value = true
+    }
+
+    override fun onListenerDisconnected() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        _isConnected.value = false
+        super.onListenerDisconnected()
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        val statusBarNotif = sbn ?: return
+        val notification = statusBarNotif.notification ?: return
+        val pkg = statusBarNotif.packageName.orEmpty()
+        val extras = notification.extras ?: Bundle.EMPTY
+
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+
+        if (isTruecallerPackage(pkg)) {
+            val parsed = parseTruecallerNotification(
+                title = title,
+                text = text,
+                bigText = bigText,
+                subText = subText
+            ) ?: return
+            emitHarvestEvent(parsed)
+            return
+        }
+
+        if (isDialerPackage(pkg)) {
+            val parsedDialer = parseDialerNotification(
+                title = title,
+                text = text,
+                bigText = bigText,
+                subText = subText,
+                actions = notification.actions,
+                context = applicationContext
+            )
+            if (parsedDialer != null) {
+                emitHarvestEvent(parsedDialer)
+            }
+            return
+        }
+
+        if (pkg == applicationContext.packageName || pkg.isBlank()) return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+        if (!::settingsStore.isInitialized) {
+            settingsStore = SyncBridgeSettingsStore(applicationContext)
+        }
+        if (!settingsStore.isNotificationAllowed(pkg)) return
+
+        val appName = runCatching {
+            val appInfo = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(appInfo).toString().trim()
+        }.getOrDefault(pkg).ifBlank { pkg }
+
+        val replyAction = notification.actions?.firstOrNull { action ->
+            action.actionIntent != null && !action.remoteInputs.isNullOrEmpty()
+        }
+        val canReply = replyAction != null
+        if (replyAction != null && replyAction.remoteInputs != null) {
+            replyTargetCache[statusBarNotif.key] = CachedReplyTarget(
+                notifKey = statusBarNotif.key,
+                pendingIntent = replyAction.actionIntent,
+                remoteInputs = replyAction.remoteInputs
+            )
+        } else {
+            replyTargetCache.remove(statusBarNotif.key)
+        }
+
+        val resolvedTitle = title.ifBlank { appName }
+        val resolvedText = bigText.ifBlank { text }.ifBlank { subText }
+        if (resolvedTitle.isBlank() && resolvedText.isBlank()) return
+
+        emitMirroredNotification(
+            ControlPacket.MirroredNotificationPacket(
+                notifKey = statusBarNotif.key,
+                packageName = pkg,
+                appName = appName,
+                title = resolvedTitle,
+                text = resolvedText,
+                timestamp = statusBarNotif.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                canReply = canReply,
+                isRemoved = false
+            )
+        )
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        val statusBarNotif = sbn ?: return
+        val key = statusBarNotif.key
+        replyTargetCache.remove(key)
+        val pkg = statusBarNotif.packageName.orEmpty()
+        if (isDialerPackage(pkg)) {
+            val tm = applicationContext.getSystemService(android.telephony.TelephonyManager::class.java)
+            val callState = runCatching { tm?.callState }.getOrDefault(android.telephony.TelephonyManager.CALL_STATE_IDLE)
+            if (callState == android.telephony.TelephonyManager.CALL_STATE_IDLE) {
+                onCallEndedCallback?.invoke()
+            }
+            return
+        }
+        if (pkg == applicationContext.packageName || isTruecallerPackage(pkg)) {
+            return
+        }
+        emitMirroredNotification(
+            ControlPacket.MirroredNotificationPacket(
+                notifKey = key,
+                packageName = pkg,
+                appName = pkg,
+                title = "",
+                text = "",
+                timestamp = System.currentTimeMillis(),
+                canReply = false,
+                isRemoved = true
+            )
+        )
+    }
+
+    companion object {
+        @Volatile
+        var activeInstance: CallNotificationListener? = null
+            private set
+
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private val _harvestEvents = MutableSharedFlow<TruecallerHarvestEvent>(
+            replay = 1,
+            extraBufferCapacity = 16
+        )
+        val harvestEvents: SharedFlow<TruecallerHarvestEvent> = _harvestEvents.asSharedFlow()
+
+        private val _mirroredNotificationEvents =
+            MutableSharedFlow<ControlPacket.MirroredNotificationPacket>(
+                replay = 0,
+                extraBufferCapacity = 32
+            )
+        val mirroredNotificationEvents: SharedFlow<ControlPacket.MirroredNotificationPacket> =
+            _mirroredNotificationEvents.asSharedFlow()
+
+        @Volatile
+        var onEventCallback: ((TruecallerHarvestEvent) -> Unit)? = null
+
+        @Volatile
+        var onNotificationCallback: ((ControlPacket.MirroredNotificationPacket) -> Unit)? = null
+
+        val replyTargetCache = ConcurrentHashMap<String, CachedReplyTarget>()
+
+        private val PHONE_REGEX = Regex("""\+?[0-9][0-9\s\-()]{6,16}[0-9]""")
+
+        private val DIALER_PACKAGES = setOf(
+            "com.google.android.dialer",
+            "com.android.dialer",
+            "com.samsung.android.dialer",
+            "com.samsung.android.incallui",
+            "com.android.incallui",
+            "com.oneplus.dialer"
+        )
+
+        private val SPAM_KEYWORDS = listOf(
+            "spam",
+            "scam",
+            "fraud",
+            "telemarketer",
+            "robocall",
+            "harassment",
+            "likely spam",
+            "high risk"
+        )
+
+        val IGNORED_GENERIC_LABELS = setOf(
+            "answer",
+            "reject",
+            "decline",
+            "accept",
+            "mute",
+            "unmute",
+            "speaker",
+            "earpiece",
+            "bluetooth",
+            "keypad",
+            "hold",
+            "record",
+            "hang up",
+            "end call",
+            "message",
+            "send message",
+            "block",
+            "report",
+            "truecaller",
+            "truecaller lite",
+            "truecaller caller id",
+            "caller id",
+            "caller id active",
+            "incoming call",
+            "ongoing call",
+            "missed call",
+            "calling",
+            "calling...",
+            "ringing",
+            "ringing...",
+            "dialing",
+            "dialing...",
+            "identifying",
+            "identifying caller",
+            "identifying caller...",
+            "searching...",
+            "verified business",
+            "view profile",
+            "call back",
+            "remind me",
+            "whatsapp",
+            "open",
+            "dismiss",
+            "close"
+        )
+
+        fun isTruecallerPackage(packageName: String): Boolean {
+            val lower = packageName.lowercase()
+            return lower == "com.truecaller" || lower.startsWith("com.truecaller.")
+        }
+
+        fun isDialerPackage(packageName: String): Boolean {
+            val lower = packageName.lowercase()
+            return lower in DIALER_PACKAGES ||
+                lower.endsWith(".dialer") ||
+                lower.endsWith(".incallui")
+        }
+
+        fun isGenericNoiseLabel(raw: String): Boolean {
+            val cleaned = raw.trim()
+            if (cleaned.length < 2) return true
+            val normalized = cleaned.lowercase()
+                .trim('.', '!', ':', '-', '•', ' ')
+            if (normalized in IGNORED_GENERIC_LABELS) return true
+            if (normalized.startsWith("incoming call") ||
+                normalized.startsWith("ongoing call") ||
+                normalized.startsWith("identifying") ||
+                normalized.startsWith("truecaller")
+            ) {
+                return true
+            }
+            val isPhoneOnly = cleaned.all { it.isDigit() || it == '+' || it == '-' || it == ' ' || it == '(' || it == ')' }
+            if (isPhoneOnly && cleaned.filter { it.isDigit() }.length >= 5) {
+                return false
+            }
+            if (cleaned.none { it.isLetter() }) return true
+            return false
+        }
+
+        fun emitHarvestEvent(event: TruecallerHarvestEvent) {
+            _harvestEvents.tryEmit(event)
+            onEventCallback?.invoke(event)
+        }
+
+        fun emitMirroredNotification(packet: ControlPacket.MirroredNotificationPacket) {
+            _mirroredNotificationEvents.tryEmit(packet)
+            onNotificationCallback?.invoke(packet)
+        }
+
+        fun parseTruecallerNotification(
+            title: String,
+            text: String,
+            bigText: String = "",
+            subText: String = ""
+        ): TruecallerHarvestEvent? = parseCallerNotification(
+            title = title,
+            text = text,
+            bigText = bigText,
+            subText = subText,
+            source = "CallNotificationListener"
+        )
+
+        @Volatile
+        var onCallEndedCallback: (() -> Unit)? = null
+
+        fun parseDialerNotification(
+            title: String,
+            text: String,
+            bigText: String = "",
+            subText: String = "",
+            actions: Array<Notification.Action>? = null,
+            context: Context? = null
+        ): TruecallerHarvestEvent? {
+            val base = parseCallerNotification(
+                title = title,
+                text = text,
+                bigText = bigText,
+                subText = subText,
+                source = "DialerNotificationListener"
+            ) ?: return null
+
+            val allText = "$title $text $bigText $subText".lowercase()
+            val hasAnswerAction = actions?.any { action ->
+                val at = action.title?.toString()?.lowercase().orEmpty()
+                at.contains("answer") || at.contains("accept")
+            } == true
+            val isOutgoing = allText.contains("dialing") || allText.contains("calling") || allText.contains("outgoing")
+            val isOngoing = allText.contains("ongoing") || allText.contains("active call") || allText.contains("in call") || (allText.contains("call") && !hasAnswerAction && !allText.contains("incoming"))
+
+            val tm = context?.getSystemService(android.telephony.TelephonyManager::class.java)
+            val tmState = runCatching { tm?.callState }.getOrNull()
+
+            val callState = when {
+                isOutgoing -> CallSyncState.DIALING
+                isOngoing || tmState == android.telephony.TelephonyManager.CALL_STATE_OFFHOOK -> CallSyncState.ACTIVE
+                hasAnswerAction || tmState == android.telephony.TelephonyManager.CALL_STATE_RINGING || allText.contains("incoming") -> CallSyncState.RINGING
+                else -> CallSyncState.ACTIVE
+            }
+
+            return base.copy(
+                detectedCallState = callState,
+                isHostDefaultDialer = false
+            )
+        }
+
+        private fun parseCallerNotification(
+            title: String,
+            text: String,
+            bigText: String,
+            subText: String,
+            source: String
+        ): TruecallerHarvestEvent? {
+            val primaryLines = listOf(title, text)
+                .flatMap { it.lines() }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            val fallbackLines = listOf(bigText, subText)
+                .flatMap { it.lines() }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            val allLines = (primaryLines + fallbackLines).distinct()
+            if (allLines.isEmpty()) return null
+
+            val combinedLower = allLines.joinToString(" | ").lowercase()
+            val isSpam = SPAM_KEYWORDS.any { combinedLower.contains(it) }
+
+            val extractedPhone = allLines.firstNotNullOfOrNull { line ->
+                PHONE_REGEX.find(line)?.value?.filter { ch -> ch.isDigit() || ch == '+' }
+            }
+
+            val candidateFromPrimary = primaryLines.firstNotNullOfOrNull { line ->
+                extractCleanCallerNameFromLine(line)
+            }
+
+            val candidateName = candidateFromPrimary ?: fallbackLines.firstNotNullOfOrNull { line ->
+                extractCleanCallerNameFromLine(line)
+            } ?: if (extractedPhone != null && source == "DialerNotificationListener") {
+                extractedPhone
+            } else {
+                return null
+            }
+
+            return TruecallerHarvestEvent(
+                phoneNumber = extractedPhone,
+                callerName = candidateName,
+                isSpam = isSpam,
+                source = source
+            )
+        }
+
+        fun executeNotificationAction(
+            context: Context,
+            command: ControlPacket.NotificationActionCommand
+        ): Boolean {
+            if (command.dismiss) {
+                val listener = activeInstance ?: return false
+                return runCatching {
+                    listener.cancelNotification(command.notifKey)
+                    replyTargetCache.remove(command.notifKey)
+                    true
+                }.getOrDefault(false)
+            }
+
+            val replyText = command.replyText?.trim().orEmpty()
+            if (replyText.isNotEmpty()) {
+                val target = replyTargetCache[command.notifKey] ?: return false
+                return runCatching {
+                    val results = Bundle().apply {
+                        target.remoteInputs.forEach { input ->
+                            putCharSequence(input.resultKey, replyText)
+                        }
+                    }
+                    val fillInIntent = Intent()
+                    RemoteInput.addResultsToIntent(target.remoteInputs, fillInIntent, results)
+                    target.pendingIntent.send(context, 0, fillInIntent)
+                    true
+                }.getOrDefault(false)
+            }
+
+            return false
+        }
+
+        private fun extractCleanCallerNameFromLine(line: String): String? {
+            val withoutPhone = PHONE_REGEX.replace(line, "").trim(' ', '-', '•', '|', ':', ',')
+            val candidate = withoutPhone.ifBlank { line.trim() }
+            if (isGenericNoiseLabel(candidate)) return null
+            return candidate
+        }
+    }
+}

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SyncBridge</string>
+    <string name="accessibility_service_description">Monitors media transport controls and call UI triggers across devices for low-latency SyncBridge automation.</string>
+    <string name="service_notification_channel_name">SyncBridge Core</string>
+    <string name="service_notification_channel_desc">Keeps peer-to-peer transport, audio relay, and telemetry links active.</string>
+    <string name="nav_connect">Devices</string>
+    <string name="nav_overview">Devices</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_audio">Studio</string>
+    <string name="nav_comms">Phone</string>
+    <string name="nav_calls">Calls</string>
+    <string name="nav_messages">Messages</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_protocol">Protocol</string>
+    <string name="nav_readiness">Readiness</string>
+</resources>

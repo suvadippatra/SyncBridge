@@ -1,0 +1,303 @@
+package com.omni.syncbridge.files
+
+import android.content.Context
+import android.content.res.AssetFileDescriptor
+import android.net.Uri
+import android.os.StatFs
+import android.util.Log
+import com.omni.syncbridge.PacketCodec
+import com.omni.syncbridge.RemoteDirectoryListing
+import com.omni.syncbridge.RemoteFileAndStreamServer
+import com.omni.syncbridge.RemoteFileEntry
+import com.omni.syncbridge.UploadResultResponse
+import fi.iki.elonen.NanoHTTPD
+import kotlinx.serialization.encodeToString
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+
+/**
+ * NanoHTTPD with Peer IP + Session Token auth (<450 lines).
+ * Serves /api/list, /api/download, /api/upload, /api/stream (206), /api/thumbnail, /api/proxy-uri (206).
+ */
+class AuthenticatedNanoHttpServer(
+    private val appContext: Context,
+    hostname: String?,
+    port: Int,
+    private val rootProvider: () -> File,
+    private val sessionTokenProvider: () -> String? = { null },
+    private val authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
+    private val thumbnailEngine: WebpThumbnailEngine = WebpThumbnailEngine()
+) : NanoHTTPD(hostname, port) {
+
+    override fun serve(session: IHTTPSession): Response = try {
+        if (!isAuthorized(session)) {
+            newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
+        } else {
+            val uri = session.uri ?: "/"
+            val p = session.parms ?: emptyMap()
+            when {
+                session.method == Method.GET && uri == "/api/list" -> handleList(p["path"])
+                session.method == Method.GET && uri == "/api/download" -> handleDownload(p["path"])
+                session.method == Method.POST && uri == "/api/upload" -> handleUpload(session, p["path"], p["filename"])
+                session.method == Method.GET && uri == "/api/stream" -> handleStream(session, p["path"])
+                session.method == Method.GET && uri == "/api/thumbnail" -> handleThumbnail(p["path"])
+                session.method == Method.GET && uri == "/api/proxy-uri" -> handleProxyUri(session, p["uri"])
+                else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Unknown: ${session.method} $uri")
+            }
+        }
+    } catch (sec: SecurityException) {
+        newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, sec.message ?: "Forbidden path")
+    } catch (e: Exception) {
+        Log.w("AuthNanoHttpServer", "HTTP handler error: ${e.message}")
+        newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Internal error")
+    }
+
+    private fun isAuthorized(session: IHTTPSession): Boolean {
+        val clientIp = session.remoteIpAddress.orEmpty()
+        if (clientIp == "127.0.0.1" || clientIp == "::1" || clientIp == "localhost" || clientIp.startsWith("127.")) return true
+        val expectedToken = sessionTokenProvider()
+        val authorizedIps = authorizedPeerIpsProvider()
+        if (expectedToken.isNullOrBlank() && authorizedIps.isEmpty()) return true
+        if (authorizedIps.isNotEmpty() && clientIp in authorizedIps) return true
+        if (!expectedToken.isNullOrBlank()) {
+            if (session.headers["x-syncbridge-token"] == expectedToken) return true
+            if (session.parms["token"] == expectedToken) return true
+        }
+        return false
+    }
+
+    private fun handleList(rawPath: String?): Response {
+        val root = rootProvider().canonicalFile
+        val targetDir = resolveSafeFile(root, rawPath)
+        if (!targetDir.exists() || !targetDir.isDirectory) {
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Directory not found")
+        }
+        val stat = runCatching { StatFs(targetDir.absolutePath) }.getOrNull()
+        val freeBytes = (stat?.availableBytes?.takeIf { it > 0L } ?: targetDir.usableSpace).coerceAtLeast(1024L * 1024L)
+        val totalBytes = (stat?.totalBytes?.takeIf { it > 0L } ?: targetDir.totalSpace).coerceAtLeast(freeBytes)
+
+        val children = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+            ?.map { file ->
+                val rel = file.canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
+                RemoteFileEntry(
+                    name = file.name,
+                    path = rel,
+                    isDirectory = file.isDirectory,
+                    sizeBytes = if (file.isDirectory) 0L else file.length(),
+                    lastModified = file.lastModified(),
+                    mimeType = if (file.isDirectory) "inode/directory" else RemoteFileAndStreamServer.guessMimeType(file.name)
+                )
+            }.orEmpty()
+
+        val curRel = targetDir.relativeToOrSelf(root).path.replace('\\', '/').let { if (it == ".") "" else it }
+        val parRel = if (targetDir == root) null else targetDir.parentFile?.canonicalFile?.relativeToOrSelf(root)?.path?.replace('\\', '/')?.let { if (it == ".") "" else it }
+        val payload = RemoteDirectoryListing(curRel, parRel, freeBytes, totalBytes, children)
+        return newFixedLengthResponse(Response.Status.OK, "application/json", PacketCodec.json.encodeToString(payload))
+    }
+
+    private fun handleDownload(rawPath: String?): Response {
+        val root = rootProvider().canonicalFile
+        val file = resolveSafeFile(root, rawPath)
+        if (!file.exists() || !file.isFile) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
+        val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
+        return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), file.length()).apply {
+            addHeader("Content-Disposition", "attachment; filename=\"${file.name}\"")
+            addHeader("Accept-Ranges", "bytes")
+        }
+    }
+
+    private fun handleThumbnail(rawPath: String?): Response {
+        val root = rootProvider().canonicalFile
+        val file = resolveSafeFile(root, rawPath)
+        if (!file.exists() || !file.isFile) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
+        val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
+        val bytes = thumbnailEngine.getThumbnailBytes(file, mime)
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Thumbnail unavailable")
+        return newFixedLengthResponse(Response.Status.OK, "image/webp", ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
+            addHeader("Cache-Control", "max-age=86400")
+        }
+    }
+
+    private fun handleUpload(session: IHTTPSession, rawTargetDir: String?, queryFilename: String?): Response {
+        val root = rootProvider().canonicalFile
+        val targetDir = resolveSafeFile(root, rawTargetDir).apply { if (!exists()) mkdirs() }
+        if (!targetDir.isDirectory) return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Not a directory")
+
+        val contentType = session.headers["content-type"].orEmpty()
+        var savedFile: File? = null
+        var bytesWritten = 0L
+
+        if (contentType.startsWith("multipart/form-data", ignoreCase = true)) {
+            val tempFiles = HashMap<String, String>()
+            session.parseBody(tempFiles)
+            val firstPart = tempFiles.entries.firstOrNull() ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Empty payload")
+            val safeName = sanitizeFilename(session.parms[firstPart.key]?.takeIf { it.isNotBlank() } ?: queryFilename ?: "upload_${System.currentTimeMillis()}.bin")
+            val outFile = File(targetDir, safeName)
+            File(firstPart.value).inputStream().use { input ->
+                FileOutputStream(outFile).use { output -> bytesWritten = input.copyTo(output, RemoteFileAndStreamServer.IO_BUFFER_BYTES) }
+            }
+            savedFile = outFile
+        } else {
+            val safeName = sanitizeFilename(session.headers["x-filename"]?.takeIf { it.isNotBlank() } ?: queryFilename?.takeIf { it.isNotBlank() } ?: "upload_${System.currentTimeMillis()}.bin")
+            val outFile = File(targetDir, safeName)
+            val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
+            FileOutputStream(outFile).use { output ->
+                val buffer = ByteArray(RemoteFileAndStreamServer.IO_BUFFER_BYTES)
+                var remaining = contentLength
+                while (remaining != 0L) {
+                    val maxToRead = if (remaining > 0L) minOf(buffer.size.toLong(), remaining).toInt() else buffer.size
+                    val n = session.inputStream.read(buffer, 0, maxToRead)
+                    if (n <= 0) break
+                    output.write(buffer, 0, n)
+                    bytesWritten += n
+                    if (remaining > 0L) remaining -= n
+                }
+                output.flush()
+            }
+            savedFile = outFile
+        }
+
+        val result = UploadResultResponse("ok", savedFile.canonicalPath, bytesWritten)
+        return newFixedLengthResponse(Response.Status.OK, "application/json", PacketCodec.json.encodeToString(result))
+    }
+
+    private fun handleStream(session: IHTTPSession, rawPath: String?): Response {
+        val root = rootProvider().canonicalFile
+        val file = resolveSafeFile(root, rawPath)
+        if (!file.exists() || !file.isFile) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Media file not found")
+
+        val fileLen = file.length()
+        val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
+        val rangeHeader = session.headers["range"]?.trim()
+
+        if (rangeHeader.isNullOrEmpty() || !rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), fileLen).apply {
+                addHeader("Accept-Ranges", "bytes")
+                addHeader("ETag", "\"${file.lastModified()}-$fileLen\"")
+            }
+        }
+
+        val rangeSpec = rangeHeader.substringAfter("=", "").substringBefore(",").trim()
+        val parsedRange = RemoteFileAndStreamServer.parseByteRange(rangeSpec, fileLen)
+            ?: return newFixedLengthResponse(Response.Status.RANGE_NOT_SATISFIABLE, MIME_PLAINTEXT, "Range not satisfiable").apply {
+                addHeader("Content-Range", "bytes */$fileLen")
+            }
+
+        val (startByte, endByte) = parsedRange
+        val sliceLen = (endByte - startByte) + 1L
+        val raf = RandomAccessFile(file, "r").apply { seek(startByte) }
+        return newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, BoundedRandomAccessInputStream(raf, sliceLen), sliceLen).apply {
+            addHeader("Accept-Ranges", "bytes")
+            addHeader("Content-Range", "bytes $startByte-$endByte/$fileLen")
+            addHeader("ETag", "\"${file.lastModified()}-$fileLen\"")
+        }
+    }
+
+    private fun handleProxyUri(session: IHTTPSession, rawUriParam: String?): Response {
+        if (rawUriParam.isNullOrBlank()) return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing uri param")
+        val decoded = runCatching { URLDecoder.decode(rawUriParam, StandardCharsets.UTF_8.name()) }.getOrDefault(rawUriParam)
+        val contentUri = Uri.parse(decoded)
+        val resolver = appContext.contentResolver
+        val resolvedMime = resolver.getType(contentUri) ?: RemoteFileAndStreamServer.guessMimeType(contentUri.lastPathSegment ?: "stream.mp4")
+        val afd = resolver.openAssetFileDescriptor(contentUri, "r")
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Content URI not found")
+
+        val totalLen = afd.length.takeIf { it >= 0L } ?: runCatching { afd.parcelFileDescriptor.statSize }.getOrDefault(-1L)
+        val rangeHeader = session.headers["range"]?.trim()
+
+        if (rangeHeader.isNullOrEmpty() || !rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+            val isChunked = totalLen < 0L
+            return (if (isChunked) newChunkedResponse(Response.Status.OK, resolvedMime, afd.createInputStream())
+            else newFixedLengthResponse(Response.Status.OK, resolvedMime, afd.createInputStream(), totalLen)).apply {
+                addHeader("Accept-Ranges", "bytes")
+            }
+        }
+
+        if (totalLen <= 0L) {
+            afd.close()
+            return newFixedLengthResponse(Response.Status.RANGE_NOT_SATISFIABLE, MIME_PLAINTEXT, "Unknown total length")
+        }
+
+        val rangeSpec = rangeHeader.substringAfter("=", "").substringBefore(",").trim()
+        val parsedRange = RemoteFileAndStreamServer.parseByteRange(rangeSpec, totalLen)
+        if (parsedRange == null) {
+            afd.close()
+            return newFixedLengthResponse(Response.Status.RANGE_NOT_SATISFIABLE, MIME_PLAINTEXT, "Range not satisfiable").apply {
+                addHeader("Content-Range", "bytes */$totalLen")
+            }
+        }
+
+        val (startByte, endByte) = parsedRange
+        val sliceLen = (endByte - startByte) + 1L
+        val stream = BoundedAssetFileDescriptorInputStream(afd, startByte, sliceLen)
+        return newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, resolvedMime, stream, sliceLen).apply {
+            addHeader("Accept-Ranges", "bytes")
+            addHeader("Content-Range", "bytes $startByte-$endByte/$totalLen")
+        }
+    }
+
+    private fun resolveSafeFile(root: File, rawPath: String?): File {
+        if (rawPath.isNullOrBlank()) return root
+        val candidate = File(rawPath).let { if (it.isAbsolute) it else File(root, rawPath) }.canonicalFile
+        if (!candidate.canonicalPath.startsWith(root.canonicalPath)) throw SecurityException("Access outside root denied")
+        return candidate
+    }
+
+    private fun sanitizeFilename(raw: String): String =
+        raw.substringAfterLast('/').substringAfterLast('\\').ifBlank { "upload.bin" }
+}
+
+class BoundedRandomAccessInputStream(
+    private val raf: RandomAccessFile,
+    private var remaining: Long
+) : InputStream() {
+    private val oneByte = ByteArray(1)
+    override fun read(): Int = if (remaining <= 0L) -1 else if (read(oneByte, 0, 1) == 1) (oneByte[0].toInt() and 0xFF) else -1
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0L) return -1
+        val n = raf.read(b, off, minOf(len.toLong(), remaining).toInt())
+        if (n > 0) remaining -= n
+        return n
+    }
+    override fun close() { runCatching { raf.close() }; super.close() }
+}
+
+class BoundedAssetFileDescriptorInputStream(
+    private val afd: AssetFileDescriptor,
+    startOffset: Long,
+    private var remaining: Long
+) : InputStream() {
+    private val delegate: FileInputStream = afd.createInputStream()
+    private val oneByte = ByteArray(1)
+    init {
+        if (startOffset > 0L) {
+            val sought = runCatching { delegate.channel.position(afd.startOffset + startOffset); true }.getOrDefault(false)
+            if (!sought) {
+                var toSkip = startOffset
+                while (toSkip > 0L) {
+                    val skipped = delegate.skip(toSkip)
+                    if (skipped <= 0L) break
+                    toSkip -= skipped
+                }
+            }
+        }
+    }
+    override fun read(): Int = if (remaining <= 0L) -1 else if (read(oneByte, 0, 1) == 1) (oneByte[0].toInt() and 0xFF) else -1
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0L) return -1
+        val n = delegate.read(b, off, minOf(len.toLong(), remaining).toInt())
+        if (n > 0) remaining -= n
+        return n
+    }
+    override fun close() {
+        runCatching { delegate.close() }
+        runCatching { afd.close() }
+        super.close()
+    }
+}

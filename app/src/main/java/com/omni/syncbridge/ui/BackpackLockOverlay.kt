@@ -1,0 +1,421 @@
+package com.omni.syncbridge.ui
+
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Backpack
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Headset
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Thermostat
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun BackpackLockOverlay(
+    batteryPercent: Int,
+    temperatureCelsius: Float,
+    peerName: String?,
+    onExitBackpackMode: () -> Unit
+) {
+    var currentTimeMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var holdProgress by remember { mutableFloatStateOf(0f) }
+    var isHolding by remember { mutableStateOf(false) }
+    var dragAccumulator by remember { mutableFloatStateOf(0f) }
+    var pillWidthPx by remember { mutableFloatStateOf(1f) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            currentTimeMillis = System.currentTimeMillis()
+            delay(10_000L)
+        }
+    }
+
+    LaunchedEffect(isHolding) {
+        if (isHolding) {
+            val startMs = System.currentTimeMillis()
+            val durationMs = 2000f
+            while (isHolding) {
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                holdProgress = (elapsed / durationMs).coerceIn(0f, 1f)
+                if (holdProgress >= 1f) {
+                    isHolding = false
+                    holdProgress = 0f
+                    onExitBackpackMode()
+                    break
+                }
+                delay(30L)
+            }
+        } else {
+            holdProgress = 0f
+        }
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "backpack_lock_radar")
+    val ringScale by infiniteTransition.animateFloat(
+        initialValue = 0.72f,
+        targetValue = 1.18f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ring_scale"
+    )
+    val ringAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.18f,
+        targetValue = 0.55f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ring_alpha"
+    )
+
+    val formattedTime = remember(currentTimeMillis) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(currentTimeMillis))
+    }
+
+    val tempFormatted = String.format(Locale.US, "%.1f°C", temperatureCelsius)
+    val accentCyan = Color(0xFF38BDF8)
+    val accentEmerald = Color(0xFF34D399)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .pointerInput(Unit) {
+                detectTapGestures { /* Swallow stray bag touches */ }
+            }
+            .testTag("backpack_lock_overlay"),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 460.dp)
+                .padding(horizontal = 28.dp, vertical = 40.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Top minimal header: Clock + Bag Telemetry
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = formattedTime,
+                    style = MaterialTheme.typography.displayMedium.copy(
+                        fontSize = 52.sp,
+                        fontWeight = FontWeight.Light,
+                        fontFamily = FontFamily.Monospace
+                    ),
+                    color = Color.White.copy(alpha = 0.85f)
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.BatteryChargingFull,
+                            contentDescription = "Battery",
+                            tint = accentEmerald.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "$batteryPercent%",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Text(
+                        text = "·",
+                        color = Color.White.copy(alpha = 0.4f)
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Thermostat,
+                            contentDescription = "Bag Temperature",
+                            tint = if (temperatureCelsius >= 40f) Color(0xFFF87171) else accentCyan.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = tempFormatted,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+
+            // Center Breathing Radar / Lock Ring Animation
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                Box(
+                    modifier = Modifier.size(200.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val baseRadius = size.minDimension * 0.34f
+
+                        drawCircle(
+                            color = accentCyan.copy(alpha = ringAlpha * 0.45f),
+                            radius = baseRadius * ringScale * 1.18f,
+                            center = center,
+                            style = Stroke(width = 2.dp.toPx())
+                        )
+                        drawCircle(
+                            color = accentEmerald.copy(alpha = ringAlpha),
+                            radius = baseRadius * ringScale,
+                            center = center,
+                            style = Stroke(width = 3.dp.toPx())
+                        )
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.14f),
+                            radius = baseRadius * 0.78f,
+                            center = center,
+                            style = Stroke(width = 1.5.dp.toPx())
+                        )
+                        if (holdProgress > 0f) {
+                            drawArc(
+                                color = accentEmerald,
+                                startAngle = -90f,
+                                sweepAngle = 360f * holdProgress,
+                                useCenter = false,
+                                style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(0xFF0F172A),
+                        modifier = Modifier.size(76.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Backpack,
+                                contentDescription = "Backpack Mode Armed",
+                                tint = accentEmerald,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "AMOLED Backpack Lock Active",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White.copy(alpha = 0.9f)
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xFF111827),
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = accentEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Silent Speaker Firewall Armed · Headphone Only",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = accentEmerald,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+
+                if (!peerName.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Headset,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.55f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Bridged to $peerName",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.55f)
+                        )
+                    }
+                }
+            }
+
+            // Bottom Slide or Long-Press 2s Pill Button
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xFF1E293B).copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .onSizeChanged { size ->
+                            pillWidthPx = size.width.toFloat().coerceAtLeast(1f)
+                        }
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    isHolding = true
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        isHolding = false
+                                    }
+                                },
+                                onDoubleTap = {
+                                    onExitBackpackMode()
+                                }
+                            )
+                        }
+                        .pointerInput(pillWidthPx) {
+                            val thresholdPx = (pillWidthPx * 0.85f).coerceAtLeast(120f)
+                            detectHorizontalDragGestures(
+                                onDragEnd = {
+                                    if (dragAccumulator >= thresholdPx) {
+                                        onExitBackpackMode()
+                                    }
+                                    dragAccumulator = 0f
+                                    holdProgress = 0f
+                                },
+                                onDragCancel = {
+                                    dragAccumulator = 0f
+                                    holdProgress = 0f
+                                },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    dragAccumulator += kotlin.math.abs(dragAmount)
+                                    holdProgress = (dragAccumulator / thresholdPx).coerceIn(0f, 1f)
+                                    if (dragAccumulator >= thresholdPx) {
+                                        dragAccumulator = 0f
+                                        holdProgress = 0f
+                                        onExitBackpackMode()
+                                    }
+                                }
+                            )
+                        }
+                        .testTag("exit_backpack_lock_button")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LockOpen,
+                                contentDescription = "Exit Backpack Mode",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Slide or Long-Press 2s to Exit Backpack Mode",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White.copy(alpha = 0.88f)
+                            )
+                        }
+                    }
+                }
+
+                if (holdProgress > 0f) {
+                    LinearProgressIndicator(
+                        progress = { holdProgress },
+                        modifier = Modifier
+                            .fillMaxWidth(0.75f)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                        color = accentEmerald,
+                        trackColor = Color.White.copy(alpha = 0.12f)
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+            }
+        }
+    }
+}

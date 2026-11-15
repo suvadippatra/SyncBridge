@@ -1,0 +1,335 @@
+package com.omni.syncbridge
+
+import android.bluetooth.BluetoothClass
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class TransportRouterTest {
+
+    @Test
+    fun `backoff schedule matches 3s 6s 15s 30s`() {
+        assertArrayEquals(
+            longArrayOf(3_000L, 6_000L, 15_000L, 30_000L),
+            TransportRouter.BACKOFF_STEPS_MS
+        )
+    }
+
+    @Test
+    fun `router initializes cleanly and toggles hub and backpack states`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+
+        assertTrue(router.peers.first().isEmpty())
+        assertFalse(router.health.value.isStarted)
+
+        router.setRole(hubMode = false)
+        assertFalse(router.health.value.isHubRole)
+
+        router.setBackpackMode(enabled = true)
+        assertTrue(router.health.value.isBackpackMode)
+        assertTrue(router.getLocalPeerSnapshot().isBackpackMode)
+
+        assertEquals(BluetoothRfcommTransport.CONTROL_UUID.toString(), "8c6e4b20-7f1a-4b1e-9d2a-010203040501")
+        assertEquals(BluetoothRfcommTransport.AUDIO_UUID.toString(), "8c6e4b20-7f1a-4b1e-9d2a-010203040502")
+
+        router.destroy()
+    }
+
+    @Test
+    fun `BluetoothRfcommTransport filters out audio and wearable devices unless manually selected or advertising bridge UUID`() {
+        assertEquals(
+            BtDeviceClassIcon.AUDIO,
+            BluetoothRfcommTransport.classifyBtDevice(BluetoothClass.Device.Major.AUDIO_VIDEO)
+        )
+        assertEquals(
+            BtDeviceClassIcon.AUDIO,
+            BluetoothRfcommTransport.classifyBtDevice(BluetoothClass.Device.Major.WEARABLE)
+        )
+        assertFalse(
+            BluetoothRfcommTransport.isRfcommEligiblePeer(
+                majorClass = BluetoothClass.Device.Major.AUDIO_VIDEO,
+                sdpUuids = emptyList(),
+                manuallySelected = false
+            )
+        )
+        assertFalse(
+            BluetoothRfcommTransport.isRfcommEligiblePeer(
+                majorClass = BluetoothClass.Device.Major.WEARABLE,
+                sdpUuids = emptyList(),
+                manuallySelected = false
+            )
+        )
+
+        assertEquals(
+            BtDeviceClassIcon.PHONE,
+            BluetoothRfcommTransport.classifyBtDevice(BluetoothClass.Device.Major.PHONE)
+        )
+        assertEquals(
+            BtDeviceClassIcon.TABLET,
+            BluetoothRfcommTransport.classifyBtDevice(BluetoothClass.Device.Major.COMPUTER)
+        )
+        assertTrue(
+            BluetoothRfcommTransport.isRfcommEligiblePeer(
+                majorClass = BluetoothClass.Device.Major.PHONE,
+                sdpUuids = emptyList(),
+                manuallySelected = false
+            )
+        )
+        assertTrue(
+            BluetoothRfcommTransport.isRfcommEligiblePeer(
+                majorClass = BluetoothClass.Device.Major.COMPUTER,
+                sdpUuids = emptyList(),
+                manuallySelected = false
+            )
+        )
+
+        assertTrue(
+            BluetoothRfcommTransport.isRfcommEligiblePeer(
+                majorClass = BluetoothClass.Device.Major.UNCATEGORIZED,
+                sdpUuids = listOf(BluetoothRfcommTransport.CONTROL_UUID),
+                manuallySelected = false
+            )
+        )
+        assertTrue(
+            BluetoothRfcommTransport.isRfcommEligiblePeer(
+                majorClass = BluetoothClass.Device.Major.UNCATEGORIZED,
+                sdpUuids = emptyList(),
+                manuallySelected = true
+            )
+        )
+    }
+
+    @Test
+    fun `HandshakeHelloPacket deduplicates peerMap across Bluetooth and TCP and enforces MAX_CONNECTED_PEERS = 2`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+
+        // 1. Peer 1 arrives over Bluetooth RFCOMM
+        router.processIncomingPacketForTest(
+            peerKey = "bt-AA:BB:CC:DD:EE:01",
+            btAddress = "AA:BB:CC:DD:EE:01",
+            fallbackName = "Galaxy Tab S9",
+            rawPacket = ControlPacket.HandshakeHelloPacket(
+                deviceId = "node-tab01",
+                deviceName = "Galaxy Tab S9",
+                isTablet = true
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+
+        var currentPeers = router.peers.value
+        assertEquals(1, currentPeers.size)
+        assertEquals("node-tab01", currentPeers.first().deviceId)
+        assertTrue(currentPeers.first().isTablet)
+        assertEquals(TransportType.BLUETOOTH_RFCOMM, currentPeers.first().activeTransport)
+
+        // 2. Same Peer 1 connects over Hotspot TCP -> deduplicated to 1 entry
+        router.processIncomingPacketForTest(
+            peerKey = "lan-192.168.43.1",
+            btAddress = null,
+            fallbackName = "Galaxy Tab S9",
+            rawPacket = ControlPacket.HandshakeHelloPacket(
+                deviceId = "node-tab01",
+                deviceName = "Galaxy Tab S9",
+                isTablet = true
+            ),
+            transport = TransportType.HOTSPOT_AP
+        )
+
+        currentPeers = router.peers.value
+        assertEquals(1, currentPeers.size)
+        assertEquals(TransportType.HOTSPOT_AP, currentPeers.first().activeTransport)
+
+        // 3. Peer 2 connects -> accepted (2 peers total)
+        router.processIncomingPacketForTest(
+            peerKey = "bt-AA:BB:CC:DD:EE:02",
+            btAddress = "AA:BB:CC:DD:EE:02",
+            fallbackName = "Pixel 9 Pro",
+            rawPacket = ControlPacket.HandshakeHelloPacket(
+                deviceId = "node-phone02",
+                deviceName = "Pixel 9 Pro",
+                isTablet = false
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        assertEquals(2, router.peers.value.size)
+
+        // 4. Peer 3 attempts to connect -> rejected because MAX_CONNECTED_PEERS = 2
+        router.processIncomingPacketForTest(
+            peerKey = "bt-AA:BB:CC:DD:EE:03",
+            btAddress = "AA:BB:CC:DD:EE:03",
+            fallbackName = "Extra Device",
+            rawPacket = ControlPacket.HandshakeHelloPacket(
+                deviceId = "node-extra03",
+                deviceName = "Extra Device",
+                isTablet = false
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        assertEquals(MAX_CONNECTED_PEERS, router.peers.value.size)
+        assertFalse(router.peers.value.any { it.deviceId == "node-extra03" })
+
+        router.destroy()
+    }
+
+    @Test
+    fun `HotspotWakeCommand respects password privacy and HotspotPasswordResponsePacket auto-joins when allowed`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+        router.settingsStore.removeSavedPeer("node-host01")
+
+        // 1. Host sends HotspotWakeCommand WITHOUT passphrase -> Receiver marks needsHotspotPasswordFromHost = true
+        router.processIncomingPacketForTest(
+            peerKey = "node-host01",
+            btAddress = "AA:BB:CC:DD:EE:99",
+            fallbackName = "SIM Host",
+            rawPacket = ControlPacket.HotspotWakeCommand(
+                enableHotspot = true,
+                preferredSsid = "HostShare_5G",
+                preferredPassphrase = null,
+                targetIp = "192.168.43.1"
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+
+        var wakeState = router.hotspotWakeController.state.value
+        assertTrue(wakeState.needsHotspotPasswordFromHost)
+        assertEquals("HostShare_5G", wakeState.pendingRemoteHotspotSsid)
+
+        // 2. Host responds with HotspotPasswordResponsePacket(allowed = false)
+        router.processIncomingPacketForTest(
+            peerKey = "node-host01",
+            btAddress = "AA:BB:CC:DD:EE:99",
+            rawPacket = ControlPacket.HotspotPasswordResponsePacket(
+                allowed = false,
+                reason = "Password sharing is OFF in Host Settings. Connect before Backpack Mode or enable sharing on Host."
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        wakeState = router.hotspotWakeController.state.value
+        assertTrue(wakeState.needsHotspotPasswordFromHost)
+        assertTrue(wakeState.hotspotPasswordDenialReason?.contains("Password sharing is OFF") == true)
+
+        // 3. Host enables sharing and responds with HotspotPasswordResponsePacket(allowed = true)
+        router.processIncomingPacketForTest(
+            peerKey = "node-host01",
+            btAddress = "AA:BB:CC:DD:EE:99",
+            rawPacket = ControlPacket.HotspotPasswordResponsePacket(
+                allowed = true,
+                ssid = "HostShare_5G",
+                passphrase = "secretPassword99",
+                preferredBand = HotspotBand.BAND_5GHZ,
+                targetIp = "192.168.43.1"
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        wakeState = router.hotspotWakeController.state.value
+        assertFalse(wakeState.needsHotspotPasswordFromHost)
+        assertEquals("HostShare_5G", wakeState.boundRemoteHotspotSsid)
+        assertEquals("192.168.43.1", wakeState.boundRemoteTargetIp)
+
+        router.destroy()
+    }
+
+    @Test
+    fun `WifiDirectQrPairingManager strips Bluetooth MAC and encodes Wi-Fi Direct group credentials via ZXing`() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+
+        val payload = ControlPacket.QrPairingPayload(
+            deviceId = "node-qrhost",
+            deviceName = "Pixel 9 Host",
+            btMac = "11:22:33:44:55:66",
+            wifiDirectMac = "66:55:44:33:22:11",
+            topologyMode = TopologyMode.HOST,
+            lastKnownIp = "192.168.49.1",
+            wifiDirectSsid = "DIRECT-XY-Pixel9",
+            wifiDirectPassphrase = "p2pPassword88",
+            groupOwnerIp = "192.168.49.1",
+            controlPort = 45455,
+            sessionAuthToken = "AbCdEfGh12345678"
+        )
+
+        val qrBitmap = WifiDirectQrPairingManager.generateQrBitmap(payload, sizePx = 320)
+        assertNotNull(qrBitmap)
+        assertEquals(320, qrBitmap.width)
+
+        val decoded = WifiDirectQrPairingManager.decodeQrPayloadFromBitmap(qrBitmap)
+        assertNotNull(decoded)
+        // Bluetooth is Tap-to-Connect ONLY; QR code strips btMac
+        assertEquals("", decoded?.btMac)
+        assertEquals("DIRECT-XY-Pixel9", decoded?.wifiDirectSsid)
+        assertEquals("p2pPassword88", decoded?.wifiDirectPassphrase)
+        assertEquals("192.168.49.1", decoded?.groupOwnerIp)
+        assertEquals(45455, decoded?.controlPort)
+        assertEquals("AbCdEfGh12345678", decoded?.sessionAuthToken)
+
+        router.connectFromQrPayload(decoded!!)
+        val saved = router.settingsStore.getSavedPeer("node-qrhost")
+        assertNotNull(saved)
+        assertEquals("", saved?.btMac)
+        assertEquals("DIRECT-XY-Pixel9", saved?.savedHotspotSsid)
+        assertEquals("p2pPassword88", saved?.savedHotspotPassword)
+        assertEquals("AbCdEfGh12345678", saved?.sessionAuthToken)
+
+        router.destroy()
+    }
+
+    @Test
+    fun `HeartbeatAndSignalMonitor maps 512-byte timed burst RTT into smooth 3-sample EMA percentage`() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val monitor = HeartbeatAndSignalMonitor(ctx)
+
+        val burst = monitor.createTimedBurstPing(nowNanoTime = 1_000_000_000L)
+        assertEquals(512, burst.payload512B.length)
+        assertFalse(burst.isEcho)
+
+        // Verify RTT bracket boundaries:
+        // rttMs <= 18 -> 95..100%
+        assertTrue(HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(5L) in 95..100)
+        assertEquals(95, HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(18L))
+        // rttMs in 19..60 -> 65..94%
+        assertEquals(94, HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(19L))
+        assertEquals(65, HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(60L))
+        // rttMs in 61..150 -> 25..64%
+        assertEquals(64, HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(61L))
+        assertEquals(25, HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(150L))
+        // rttMs > 150 -> 10..24%
+        assertEquals(24, HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(151L))
+        assertEquals(10, HeartbeatAndSignalMonitor.mapRttMsToStrengthPercent(500L))
+
+        // Verify 3-sample EMA smoothing (alpha = 0.5)
+        val echo = monitor.createBurstEcho(burst)
+        assertTrue(echo.isEcho)
+        // Sample 1: 10ms RTT -> instant ~97%
+        val firstPct = monitor.onBurstEchoReceived(
+            peerKey = "node-peer1",
+            btAddress = "AA:BB:CC:DD:EE:11",
+            echoPacket = echo,
+            receivedNanoTime = 1_000_000_000L + 10_000_000L
+        )
+        assertTrue(firstPct in 95..100)
+
+        // Sample 2: sudden spike to 120ms RTT -> EMA prevents erratic jump straight to 38%
+        val secondPct = monitor.recordMeasuredRtt(
+            peerKey = "node-peer1",
+            btAddress = "AA:BB:CC:DD:EE:11",
+            rttMs = 120L
+        )
+        assertTrue(secondPct in 60..75)
+        assertEquals(secondPct, monitor.getPeerBtSignalPercent("AA:BB:CC:DD:EE:11"))
+    }
+}

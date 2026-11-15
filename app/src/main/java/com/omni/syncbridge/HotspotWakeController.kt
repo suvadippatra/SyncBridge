@@ -1,0 +1,549 @@
+package com.omni.syncbridge
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.ScanResult
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class HotspotWakeState(
+    val isActive: Boolean = false,
+    val isSystemTetheredHotspot: Boolean = false,
+    val activeBand: HotspotBand = HotspotBand.BAND_5GHZ,
+    val ssid: String? = null,
+    val passphrase: String? = null,
+    val isClientBoundToRemoteHotspot: Boolean = false,
+    val boundRemoteHotspotSsid: String? = null,
+    val boundRemoteTargetIp: String? = null,
+    val needsHotspotPasswordFromHost: Boolean = false,
+    val pendingRemoteHotspotSsid: String? = null,
+    val pendingRemoteHotspotIp: String? = null,
+    val hotspotPasswordDenialReason: String? = null,
+    val statusNote: String = "Standby"
+)
+
+/**
+ * Handles remote `HotspotWakeCommand` and V3 System Tethered Hotspot + Password Privacy flows:
+ * 1. Host Side:
+ *    - Supports **System Tethering Hotspot** ([startSystemTetheredHotspot]) via `TetheringManager` /
+ *      `ConnectivityManager.startTethering` reflection or [AutoBypassAccessibilityService] Quick Settings
+ *      tile click so real SIM cellular internet is shared with the companion device, falling back
+ *      cleanly to `WifiManager.startLocalOnlyHotspot` when system tethering is unavailable.
+ *    - Respects Hotspot Password Privacy: does NOT automatically expose the password unless the
+ *      Receiver already has it saved or explicitly requests it via [ControlPacket.HotspotPasswordRequestPacket]
+ *      when `allowHotspotPasswordSharing == true`.
+ * 2. Receiver Side:
+ *    - Implements [joinRemoteHotspot] using [WifiNetworkSpecifier] and
+ *      [ConnectivityManager.requestNetwork] + [ConnectivityManager.bindProcessToNetwork] so
+ *      TCP Control (45455) and HTTP Streaming (45457) connect automatically in-app.
+ *    - Exposes [HotspotWakeState.needsHotspotPasswordFromHost] when the Receiver does not have the
+ *      Host's Hotspot password saved yet, powering the `'Ask Host for Hotspot Password'` UI action.
+ */
+class HotspotWakeController(
+    private val context: Context,
+    private val onHotspotActive: (ssid: String, passphrase: String) -> Unit
+) {
+    private val wifiManager: WifiManager? =
+        context.applicationContext.getSystemService(WifiManager::class.java)
+    private val connectivityManager: ConnectivityManager? =
+        context.applicationContext.getSystemService(ConnectivityManager::class.java)
+
+    private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var activeClientNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val _state = MutableStateFlow(HotspotWakeState())
+    val state: StateFlow<HotspotWakeState> = _state.asStateFlow()
+
+    fun handleWakeCommand(
+        command: ControlPacket.HotspotWakeCommand,
+        savedPassphraseForHost: String? = null,
+        allPeersSupport5Ghz: Boolean = true
+    ) {
+        val targetBand = if (command.preferredBand == HotspotBand.BAND_5GHZ && !allPeersSupport5Ghz) {
+            Log.d(TAG, "Connected peer is 2.4GHz only — dynamically negotiating remote hotspot band to 2.4GHz")
+            HotspotBand.BAND_2_4GHZ
+        } else {
+            command.preferredBand
+        }
+
+        if (command.enableHotspot) {
+            if (!command.preferredSsid.isNullOrBlank()) {
+                val effectivePass = command.preferredPassphrase?.takeIf { it.isNotBlank() }
+                    ?: savedPassphraseForHost?.takeIf { it.isNotBlank() }
+                if (effectivePass != null) {
+                    joinRemoteHotspot(
+                        ssid = command.preferredSsid,
+                        passphrase = effectivePass,
+                        targetIp = command.targetIp,
+                        preferredBand = targetBand
+                    )
+                } else {
+                    markPasswordRequiredFromHost(
+                        ssid = command.preferredSsid,
+                        targetIp = command.targetIp,
+                        preferredBand = targetBand
+                    )
+                }
+            } else {
+                // If band changed while already running, restart with new band
+                if (reservation != null && _state.value.activeBand != targetBand) {
+                    stopLocalHotspot()
+                }
+                startSystemTetheredHotspot(targetBand)
+            }
+        } else {
+            stopLocalHotspot()
+            disconnectRemoteHotspot()
+        }
+    }
+
+    /**
+     * Marks that the Host has activated its Wi-Fi Hotspot (`[ssid]`), but this Receiver does not
+     * have the passphrase saved locally yet. Surfaces `needsHotspotPasswordFromHost = true` so the
+     * user can tap `'Ask Host for Hotspot Password'`.
+     */
+    fun markPasswordRequiredFromHost(
+        ssid: String,
+        targetIp: String?,
+        preferredBand: HotspotBand = HotspotBand.BAND_5GHZ
+    ) {
+        val cleanSsid = ssid.trim().trim('"')
+        _state.value = _state.value.copy(
+            activeBand = preferredBand,
+            needsHotspotPasswordFromHost = true,
+            pendingRemoteHotspotSsid = cleanSsid,
+            pendingRemoteHotspotIp = targetIp,
+            hotspotPasswordDenialReason = null,
+            statusNote = "Host Hotspot '$cleanSsid' is ready — tap 'Ask Host for Hotspot Password' to connect"
+        )
+    }
+
+    /**
+     * Processes a [ControlPacket.HotspotPasswordResponsePacket] returned by the Host after the
+     * Receiver tapped `'Ask Host for Hotspot Password'`.
+     */
+    fun handlePasswordResponse(
+        response: ControlPacket.HotspotPasswordResponsePacket,
+        onBound: (resolvedGatewayOrTargetIp: String?) -> Unit = {}
+    ) {
+        if (response.allowed && !response.ssid.isNullOrBlank() && !response.passphrase.isNullOrBlank()) {
+            _state.value = _state.value.copy(
+                needsHotspotPasswordFromHost = false,
+                hotspotPasswordDenialReason = null
+            )
+            joinRemoteHotspot(
+                ssid = response.ssid,
+                passphrase = response.passphrase,
+                targetIp = response.targetIp ?: _state.value.pendingRemoteHotspotIp,
+                preferredBand = response.preferredBand,
+                onBound = onBound
+            )
+        } else {
+            val denialReason = response.reason.ifBlank {
+                "Password sharing is OFF in Host Settings. Connect before Backpack Mode or enable sharing on Host."
+            }
+            _state.value = _state.value.copy(
+                needsHotspotPasswordFromHost = true,
+                hotspotPasswordDenialReason = denialReason,
+                statusNote = denialReason
+            )
+        }
+    }
+
+    /**
+     * Step C of 3-Tier Connection Escalation:
+     * Attempts to start the **System Tethered Wi-Fi Hotspot** (sharing real SIM cellular internet)
+     * via `TetheringManager` / `ConnectivityManager.startTethering` reflection or
+     * [AutoBypassAccessibilityService.requestQuickSettingsHotspotToggle]. If system tethering
+     * credentials are readable, publishes them immediately; otherwise falls back cleanly to
+     * [startLocalHotspot] so app-to-app high-speed TCP always succeeds.
+     */
+    @SuppressLint("MissingPermission")
+    fun startSystemTetheredHotspot(preferredBand: HotspotBand = HotspotBand.BAND_5GHZ) {
+        val wm = wifiManager ?: return
+        val startedTetheringReflection = tryStartSystemTetheringReflection()
+        val triggeredQuickSettingsTile = if (!startedTetheringReflection) {
+            AutoBypassAccessibilityService.requestQuickSettingsHotspotToggle()
+        } else {
+            false
+        }
+
+        val systemApCreds = readSystemSoftApCredentialsReflection(wm)
+        if ((startedTetheringReflection || triggeredQuickSettingsTile) && systemApCreds != null) {
+            val (sysSsid, sysPass) = systemApCreds
+            _state.value = _state.value.copy(
+                isActive = true,
+                isSystemTetheredHotspot = true,
+                activeBand = preferredBand,
+                ssid = sysSsid,
+                passphrase = sysPass,
+                statusNote = "System Hotspot active ($sysSsid · ${preferredBand.label} · Internet Shared)"
+            )
+            onHotspotActive(sysSsid, sysPass)
+            return
+        }
+
+        // Fall back to LocalOnlyHotspot when privileged system tethering / SoftAp config is inaccessible
+        startLocalHotspot(preferredBand)
+    }
+
+    private fun tryStartSystemTetheringReflection(): Boolean {
+        val cm = connectivityManager ?: return false
+        return try {
+            val callbackClass = Class.forName("android.net.ConnectivityManager\$OnStartTetheringCallback")
+            val startTetheringMethod = cm.javaClass.getMethod(
+                "startTethering",
+                Int::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                callbackClass,
+                Handler::class.java
+            )
+            // TETHERING_WIFI = 0
+            startTetheringMethod.invoke(cm, 0, true, null, Handler(Looper.getMainLooper()))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readSystemSoftApCredentialsReflection(wm: WifiManager): Pair<String, String>? {
+        return try {
+            val getSoftApMethod = wm.javaClass.getMethod("getSoftApConfiguration")
+            val softApConfig = getSoftApMethod.invoke(wm) ?: return null
+            val ssid = softApConfig.javaClass.getMethod("getSsid").invoke(softApConfig)
+                ?.toString()?.trim('"')?.takeIf { it.isNotBlank() } ?: return null
+            val pass = softApConfig.javaClass.getMethod("getPassphrase").invoke(softApConfig)
+                ?.toString()?.trim('"').orEmpty()
+            ssid to pass
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startLocalHotspot(preferredBand: HotspotBand = HotspotBand.BAND_5GHZ) {
+        val wm = wifiManager ?: return
+        if (reservation != null && _state.value.activeBand == preferredBand) {
+            val currentSsid = _state.value.ssid ?: "SyncBridge-AP"
+            val currentPass = _state.value.passphrase.orEmpty()
+            onHotspotActive(currentSsid, currentPass)
+            return
+        }
+
+        val hasLocationOrNearby = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        if (!hasLocationOrNearby) {
+            _state.value = _state.value.copy(
+                isActive = false,
+                activeBand = preferredBand,
+                statusNote = "Grant Nearby Wi-Fi / Location permission in Setup to start ${preferredBand.label} Hotspot"
+            )
+            return
+        }
+
+        val callback = object : WifiManager.LocalOnlyHotspotCallback() {
+            override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation?) {
+                reservation = res
+                @Suppress("DEPRECATION")
+                val config = res?.wifiConfiguration
+                @Suppress("DEPRECATION")
+                val ssid = config?.SSID?.trim('"') ?: "SyncBridge-${preferredBand.label.replace(" ", "")}"
+                @Suppress("DEPRECATION")
+                val pass = config?.preSharedKey?.trim('"') ?: ""
+
+                _state.value = _state.value.copy(
+                    isActive = true,
+                    isSystemTetheredHotspot = false,
+                    activeBand = preferredBand,
+                    ssid = ssid,
+                    passphrase = pass,
+                    statusNote = "Hotspot active ($ssid · ${preferredBand.label})"
+                )
+                onHotspotActive(ssid, pass)
+            }
+
+            override fun onStopped() {
+                reservation = null
+                _state.value = _state.value.copy(
+                    isActive = false,
+                    isSystemTetheredHotspot = false,
+                    ssid = null,
+                    passphrase = null,
+                    statusNote = "Hotspot stopped"
+                )
+            }
+
+            override fun onFailed(reason: Int) {
+                reservation = null
+                Log.w(TAG, "startLocalOnlyHotspot failed with reason=$reason")
+                _state.value = _state.value.copy(
+                    isActive = false,
+                    isSystemTetheredHotspot = false,
+                    statusNote = "Hotspot unavailable (code $reason) — using Bluetooth RFCOMM / Wi-Fi Direct"
+                )
+            }
+        }
+
+        try {
+            val startedWithCustomBand = tryStartHotspotWithBandReflection(wm, preferredBand, callback)
+            if (!startedWithCustomBand) {
+                wm.startLocalOnlyHotspot(callback, Handler(Looper.getMainLooper()))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Hotspot start exception: ${e.message}")
+            _state.value = _state.value.copy(
+                isActive = false,
+                statusNote = "Hotspot start error: ${e.message}"
+            )
+        }
+    }
+
+    /**
+     * Attempts to configure the requested 2.4GHz / 5GHz band via `SoftApConfiguration.Builder`
+     * on Android 11+ (API 30+) if accessible, falling back cleanly to standard `startLocalOnlyHotspot`.
+     */
+    private fun tryStartHotspotWithBandReflection(
+        wm: WifiManager,
+        preferredBand: HotspotBand,
+        callback: WifiManager.LocalOnlyHotspotCallback
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        return try {
+            val builderClass = Class.forName("android.net.wifi.SoftApConfiguration\$Builder")
+            val builderInstance = builderClass.getDeclaredConstructor().newInstance()
+            val setBandMethod = builderClass.getMethod("setBand", Int::class.javaPrimitiveType)
+            // SoftApConfiguration: BAND_2GHZ = 1, BAND_5GHZ = 2, BAND_ANY = 3 (or 1 or 2)
+            val bandConstant = when (preferredBand) {
+                HotspotBand.BAND_2_4GHZ -> 1
+                HotspotBand.BAND_5GHZ -> 2
+                HotspotBand.BAND_AUTO -> 3
+            }
+            setBandMethod.invoke(builderInstance, bandConstant)
+            val buildMethod = builderClass.getMethod("build")
+            val softApConfig = buildMethod.invoke(builderInstance)
+            val softApConfigClass = Class.forName("android.net.wifi.SoftApConfiguration")
+            val startMethod = wm.javaClass.getMethod(
+                "startLocalOnlyHotspot",
+                softApConfigClass,
+                java.util.concurrent.Executor::class.java,
+                WifiManager.LocalOnlyHotspotCallback::class.java
+            )
+            val mainExecutor = ContextCompat.getMainExecutor(context)
+            startMethod.invoke(wm, softApConfig, mainExecutor, callback)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Joins a remote peer's Wi-Fi Hotspot programmatically using [WifiNetworkSpecifier] and
+     * binds the app process to the resulting [Network] so TCP (45455) and HTTP (45457) traffic
+     * routes directly over the hotspot subnet without leaving the app.
+     */
+    fun joinRemoteHotspot(
+        ssid: String,
+        passphrase: String,
+        targetIp: String? = null,
+        preferredBand: HotspotBand = HotspotBand.BAND_5GHZ,
+        onBound: (resolvedGatewayOrTargetIp: String?) -> Unit = {}
+    ) {
+        val cleanSsid = ssid.trim().trim('"')
+        val cleanPass = passphrase.trim().trim('"')
+        if (cleanSsid.isBlank()) return
+
+        val cm = connectivityManager ?: run {
+            _state.value = _state.value.copy(
+                statusNote = "ConnectivityManager unavailable for $cleanSsid"
+            )
+            return
+        }
+
+        disconnectRemoteHotspot()
+
+        _state.value = _state.value.copy(
+            activeBand = preferredBand,
+            boundRemoteHotspotSsid = cleanSsid,
+            boundRemoteTargetIp = targetIp,
+            needsHotspotPasswordFromHost = false,
+            hotspotPasswordDenialReason = null,
+            statusNote = "Joining remote ${preferredBand.label} hotspot $cleanSsid..."
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val specifierBuilder = WifiNetworkSpecifier.Builder()
+                    .setSsid(cleanSsid)
+                if (cleanPass.length >= 8) {
+                    specifierBuilder.setWpa2Passphrase(cleanPass)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    when (preferredBand) {
+                        HotspotBand.BAND_5GHZ -> specifierBuilder.setBand(ScanResult.WIFI_BAND_5_GHZ)
+                        HotspotBand.BAND_2_4GHZ -> specifierBuilder.setBand(ScanResult.WIFI_BAND_24_GHZ)
+                        HotspotBand.BAND_AUTO -> { /* Allow any band */ }
+                    }
+                }
+                val specifier = specifierBuilder.build()
+
+                val request = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .setNetworkSpecifier(specifier)
+                    .build()
+
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val bound = runCatching { cm.bindProcessToNetwork(network) }.getOrDefault(false)
+                        val linkProps = runCatching { cm.getLinkProperties(network) }.getOrNull()
+                        val gatewayIp = linkProps?.routes
+                            ?.mapNotNull { it.gateway?.hostAddress }
+                            ?.firstOrNull { it.isNotBlank() && it != "0.0.0.0" && !it.contains(':') }
+                        val resolvedTarget = targetIp?.takeIf { it.isNotBlank() } ?: gatewayIp ?: "192.168.43.1"
+
+                        _state.value = _state.value.copy(
+                            isClientBoundToRemoteHotspot = bound,
+                            activeBand = preferredBand,
+                            boundRemoteHotspotSsid = cleanSsid,
+                            boundRemoteTargetIp = resolvedTarget,
+                            needsHotspotPasswordFromHost = false,
+                            hotspotPasswordDenialReason = null,
+                            statusNote = "Connected & bound to ${preferredBand.label} hotspot $cleanSsid ($resolvedTarget)"
+                        )
+                        onBound(resolvedTarget)
+                    }
+
+                    override fun onUnavailable() {
+                        _state.value = _state.value.copy(
+                            isClientBoundToRemoteHotspot = false,
+                            statusNote = "Hotspot $cleanSsid unavailable or declined"
+                        )
+                    }
+
+                    override fun onLost(network: Network) {
+                        runCatching { cm.bindProcessToNetwork(null) }
+                        _state.value = _state.value.copy(
+                            isClientBoundToRemoteHotspot = false,
+                            statusNote = "Disconnected from hotspot $cleanSsid"
+                        )
+                    }
+                }
+
+                activeClientNetworkCallback = callback
+                cm.requestNetwork(request, callback)
+            }.onFailure { e ->
+                Log.w(TAG, "joinRemoteHotspot failed for $cleanSsid: ${e.message}")
+                _state.value = _state.value.copy(
+                    isClientBoundToRemoteHotspot = false,
+                    statusNote = "Failed to join $cleanSsid: ${e.message}"
+                )
+            }
+        } else {
+            // Android 8.0 - 9.0 (API 26-28) Legacy WifiConfiguration
+            runCatching {
+                val wm = wifiManager
+                if (wm != null) {
+                    @Suppress("DEPRECATION")
+                    val config = android.net.wifi.WifiConfiguration().apply {
+                        SSID = "\"$cleanSsid\""
+                        preSharedKey = "\"$cleanPass\""
+                    }
+                    @Suppress("DEPRECATION")
+                    val netId = wm.addNetwork(config)
+                    if (netId != -1) {
+                        wm.disconnect()
+                        wm.enableNetwork(netId, true)
+                        wm.reconnect()
+                        val resolvedTarget = targetIp?.takeIf { it.isNotBlank() } ?: "192.168.43.1"
+                        _state.value = _state.value.copy(
+                            isClientBoundToRemoteHotspot = true,
+                            activeBand = preferredBand,
+                            boundRemoteHotspotSsid = cleanSsid,
+                            boundRemoteTargetIp = resolvedTarget,
+                            needsHotspotPasswordFromHost = false,
+                            hotspotPasswordDenialReason = null,
+                            statusNote = "Connected to hotspot $cleanSsid ($resolvedTarget)"
+                        )
+                        onBound(resolvedTarget)
+                    } else {
+                        _state.value = _state.value.copy(
+                            isClientBoundToRemoteHotspot = false,
+                            statusNote = "Failed to add Wi-Fi configuration for $cleanSsid"
+                        )
+                    }
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "joinRemoteHotspot legacy failed for $cleanSsid: ${e.message}")
+                _state.value = _state.value.copy(
+                    isClientBoundToRemoteHotspot = false,
+                    statusNote = "Legacy join failed for $cleanSsid: ${e.message}"
+                )
+            }
+        }
+    }
+
+    fun disconnectRemoteHotspot() {
+        val cm = connectivityManager
+        activeClientNetworkCallback?.let { cb ->
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        activeClientNetworkCallback = null
+        runCatching { cm?.bindProcessToNetwork(null) }
+        if (_state.value.isClientBoundToRemoteHotspot || _state.value.needsHotspotPasswordFromHost) {
+            _state.value = _state.value.copy(
+                isClientBoundToRemoteHotspot = false,
+                boundRemoteHotspotSsid = null,
+                boundRemoteTargetIp = null,
+                needsHotspotPasswordFromHost = false,
+                pendingRemoteHotspotSsid = null,
+                pendingRemoteHotspotIp = null,
+                hotspotPasswordDenialReason = null,
+                statusNote = "Standby"
+            )
+        }
+    }
+
+    fun stopLocalHotspot() {
+        runCatching { reservation?.close() }
+        reservation = null
+        _state.value = _state.value.copy(
+            isActive = false,
+            isSystemTetheredHotspot = false,
+            ssid = null,
+            passphrase = null,
+            statusNote = "Standby"
+        )
+    }
+
+    companion object {
+        private const val TAG = "HotspotWakeController"
+    }
+}

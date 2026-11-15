@@ -1,0 +1,1480 @@
+package com.omni.syncbridge.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Backpack
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.TabletMac
+import androidx.compose.material.icons.filled.Thermostat
+import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material3.Button
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.windowsizeclass.WindowSizeClass
+import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.omni.syncbridge.AudioEngineState
+import com.omni.syncbridge.CallActionType
+import com.omni.syncbridge.CallSyncState
+import com.omni.syncbridge.HotspotBand
+import com.omni.syncbridge.MediaSyncAction
+import com.omni.syncbridge.PeerDeviceState
+import com.omni.syncbridge.R
+import com.omni.syncbridge.TransportType
+import com.omni.syncbridge.security.BankingAppPauseGuard
+import com.omni.syncbridge.service.AudioCaptureForegroundService
+import com.omni.syncbridge.ui.onboarding.PermissionOnboardingScreen
+import com.omni.syncbridge.ui.onboarding.PreConnectPermissionSheet
+import com.omni.syncbridge.ui.onboarding.PreConnectScope
+import java.util.Locale
+
+enum class PrimaryTab(val titleRes: Int, val tag: String) {
+    DEVICES(R.string.nav_connect, "nav_connect"),
+    STUDIO(R.string.nav_studio, "nav_studio"),
+    COMMS(R.string.nav_comms, "nav_comms"),
+    FILES(R.string.nav_files, "nav_files"),
+    SETTINGS(R.string.nav_settings, "nav_settings")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OmniSyncAppUI(
+    windowSizeClass: WindowSizeClass? = null,
+    viewModel: SyncBridgeViewModel
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val connectedPeers by viewModel.connectedPeers.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    val isLocalDefaultDialerOrSms by viewModel.isLocalDefaultDialerOrSms.collectAsStateWithLifecycle()
+    val activeCommsSource by viewModel.activeCommsSource.collectAsStateWithLifecycle()
+    var currentTab by remember {
+        mutableStateOf(if (viewModel.isLocalDefaultDialerOrSms.value) PrimaryTab.COMMS else PrimaryTab.DEVICES)
+    }
+    var showPeerQuickSheet by remember { mutableStateOf(false) }
+    var showQrPairingModal by remember { mutableStateOf(false) }
+
+    val activeTargetPeer: PeerDeviceState? = connectedPeers.singleOrNull()
+        ?: connectedPeers.find { it.deviceId == uiState.defaultPeerId || it.isDefaultPeer }
+    val hasDefaultSavedPeer = uiState.savedPeers.any {
+        it.isDefault || (uiState.defaultPeerId.isNotBlank() && it.deviceId == uiState.defaultPeerId)
+    }
+    val hasLinkedPeerOrDefault = activeTargetPeer != null || (connectedPeers.isEmpty() && hasDefaultSavedPeer) || isLocalDefaultDialerOrSms
+    val visibleTabs = remember(hasLinkedPeerOrDefault) {
+        if (hasLinkedPeerOrDefault) {
+            listOf(
+                PrimaryTab.DEVICES,
+                PrimaryTab.STUDIO,
+                PrimaryTab.COMMS,
+                PrimaryTab.FILES,
+                PrimaryTab.SETTINGS
+            )
+        } else {
+            listOf(
+                PrimaryTab.DEVICES,
+                PrimaryTab.STUDIO,
+                PrimaryTab.SETTINGS
+            )
+        }
+    }
+
+    LaunchedEffect(hasLinkedPeerOrDefault, currentTab, isLocalDefaultDialerOrSms) {
+        if (!hasLinkedPeerOrDefault && !isLocalDefaultDialerOrSms && (currentTab == PrimaryTab.COMMS || currentTab == PrimaryTab.FILES)) {
+            currentTab = PrimaryTab.DEVICES
+        }
+    }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            AudioCaptureForegroundService.start(context)
+            val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            val projection = mgr?.getMediaProjection(result.resultCode, result.data!!)
+            if (projection != null) {
+                viewModel.startSystemAudioCapture(projection)
+            }
+        }
+    }
+
+    val localMediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            viewModel.prepareLocalMedia(uri)
+        }
+    }
+
+    val fileUploadPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.uploadLocalUriToPeer(uri)
+        }
+    }
+
+    val runtimePermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshSystemStatus()
+    }
+
+    if (currentTab != PrimaryTab.DEVICES) {
+        BackHandler {
+            currentTab = PrimaryTab.DEVICES
+        }
+    }
+
+    val activeCall = uiState.callBridge.activeCall
+    val isCallActive = activeCall != null &&
+        activeCall.state != CallSyncState.IDLE &&
+        activeCall.state != CallSyncState.DISCONNECTED
+
+    val isMediaActive = uiState.audioEngine.isPlayingLocalMedia ||
+        uiState.audioEngine.isCapturing ||
+        uiState.audioEngine.isReceiving
+
+    val activeTransport = connectedPeers.firstOrNull()?.activeTransport
+        ?: uiState.localNode.activeTransport
+
+    if (!uiState.hasCompletedPermissionOnboarding) {
+        PermissionOnboardingScreen(
+            onPermissionsUpdated = { viewModel.refreshSystemStatus() },
+            onCompleteOnboarding = { viewModel.completePermissionOnboarding() }
+        )
+        return
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val configuration = LocalConfiguration.current
+        val isTablet = configuration.smallestScreenWidthDp >= 600
+        val isExpanded = isTablet && (windowSizeClass?.widthSizeClass == WindowWidthSizeClass.Expanded || maxWidth >= 720.dp)
+        val isCompact = !isExpanded && (windowSizeClass?.widthSizeClass == WindowWidthSizeClass.Compact || maxWidth < 600.dp)
+        val selectedWorkspacePeerId = uiState.selectedWorkspacePeerId
+        val isPhoneWorkspaceOpen = !isExpanded &&
+            currentTab == PrimaryTab.DEVICES &&
+            selectedWorkspacePeerId != null
+
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing,
+            topBar = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (!isPhoneWorkspaceOpen) {
+                        UltraSlimTopAppBar(
+                            currentTabTitle = stringResource(currentTab.titleRes),
+                            activeTransport = activeTransport,
+                            localNode = uiState.localNode,
+                            peers = connectedPeers,
+                            backpackScopeMode = uiState.backpackScopeMode,
+                            onOpenPeerQuickSheet = { showPeerQuickSheet = true },
+                            onQuickBackpackToggle = {
+                                if (uiState.backpackScopeMode != BackpackScopeMode.OFF) {
+                                    viewModel.setBackpackScopeMode(BackpackScopeMode.OFF)
+                                } else if (connectedPeers.isNotEmpty()) {
+                                    showPeerQuickSheet = true
+                                } else {
+                                    viewModel.setBackpackScopeMode(BackpackScopeMode.LOCAL)
+                                }
+                            }
+                        )
+                    }
+
+                    if (uiState.isBankingCapturePaused) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                modifier = Modifier.testTag("banking_pause_status_pill")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Shield,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.onTertiaryContainer
+                                    )
+                                    Text(
+                                        text = BankingAppPauseGuard.STATUS_PILL_TEXT,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (isCallActive && uiState.isCallOverlayDismissed && activeCall != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { viewModel.reopenCallOverlay() }
+                                .testTag("minimized_call_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Active Call: ${activeCall.contactName ?: activeCall.phoneNumber} (${activeCall.state.name})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Tap to expand",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            bottomBar = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    AnimatedVisibility(
+                        visible = isMediaActive && !isPhoneWorkspaceOpen,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        MiniPlayerBar(
+                            audioState = uiState.audioEngine,
+                            onTogglePlayPause = {
+                                val action = if (uiState.audioEngine.isPlayingLocalMedia) {
+                                    MediaSyncAction.PAUSE
+                                } else {
+                                    MediaSyncAction.PLAY
+                                }
+                                viewModel.dispatchMediaSyncAction(action)
+                            },
+                            onStop = {
+                                when {
+                                    uiState.audioEngine.isCapturing -> viewModel.stopSystemAudioCapture()
+                                    uiState.audioEngine.isReceiving -> viewModel.toggleSecondaryReceiver()
+                                    else -> viewModel.dispatchMediaSyncAction(MediaSyncAction.STOP)
+                                }
+                            },
+                            onOpenStudio = { currentTab = PrimaryTab.STUDIO }
+                        )
+                    }
+
+                    if (!isExpanded && !isPhoneWorkspaceOpen) {
+                        NavigationBar(
+                            modifier = Modifier.testTag("bottom_navigation_bar")
+                        ) {
+                            visibleTabs.forEach { tab ->
+                                NavigationBarItem(
+                                    selected = currentTab == tab,
+                                    onClick = {
+                                        when (tab) {
+                                            PrimaryTab.COMMS -> viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
+                                                currentTab = tab
+                                                viewModel.ensureDefaultWorkspacePeerSelected()
+                                            }
+                                            PrimaryTab.FILES -> viewModel.checkPermissionsOrRun(PreConnectScope.FILES) {
+                                                currentTab = tab
+                                                viewModel.ensureDefaultWorkspacePeerSelected()
+                                                viewModel.openFileExplorer()
+                                            }
+                                            else -> currentTab = tab
+                                        }
+                                    },
+                                    icon = {
+                                        Icon(
+                                            imageVector = tabIcon(tab),
+                                            contentDescription = stringResource(tab.titleRes)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = stringResource(tab.titleRes),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    modifier = Modifier.testTag(tab.tag)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isExpanded) {
+                    NavigationRail(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .testTag("side_navigation_rail")
+                    ) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        visibleTabs.forEach { tab ->
+                            NavigationRailItem(
+                                selected = currentTab == tab,
+                                onClick = {
+                                    when (tab) {
+                                        PrimaryTab.COMMS -> viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
+                                            currentTab = tab
+                                            viewModel.ensureDefaultWorkspacePeerSelected()
+                                        }
+                                        PrimaryTab.FILES -> viewModel.checkPermissionsOrRun(PreConnectScope.FILES) {
+                                            currentTab = tab
+                                            viewModel.ensureDefaultWorkspacePeerSelected()
+                                            viewModel.openFileExplorer()
+                                        }
+                                        else -> currentTab = tab
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        imageVector = tabIcon(tab),
+                                        contentDescription = stringResource(tab.titleRes)
+                                    )
+                                },
+                                label = { Text(stringResource(tab.titleRes)) },
+                                modifier = Modifier.testTag(tab.tag)
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = if (isExpanded) 1360.dp else 640.dp)
+                    ) {
+                        when (currentTab) {
+                            PrimaryTab.DEVICES -> {
+                                val openQr: () -> Unit = { showQrPairingModal = true }
+                                val openScan: () -> Unit = {
+                                    viewModel.requestHighBandwidthP2p()
+                                    viewModel.startBluetoothDiscoveryScan()
+                                }
+                                val openBattery: () -> Unit = {
+                                    runCatching {
+                                        context.startActivity(
+                                            viewModel.buildBatteryOptimizationIntent().apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
+                                val openHotspot: () -> Unit = {
+                                    runCatching {
+                                        context.startActivity(
+                                            viewModel.buildHotspotSettingsIntent().apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
+
+                                if (isExpanded) {
+                                    // Tablet / Desktop: 38% Left Devices List | 62% Right Device Workspace
+                                    val detailPeerId = selectedWorkspacePeerId
+                                        ?: connectedPeers.firstOrNull { it.isDefaultPeer }?.deviceId
+                                        ?: connectedPeers.firstOrNull()?.deviceId
+                                        ?: uiState.savedPeers.firstOrNull { it.isDefault }?.deviceId
+                                        ?: uiState.savedPeers.firstOrNull()?.deviceId
+
+                                    LaunchedEffect(detailPeerId) {
+                                        if (detailPeerId != null) {
+                                            viewModel.openDeviceWorkspace(detailPeerId)
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("tablet_devices_split_pane")
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(0.38f)
+                                                .fillMaxHeight()
+                                        ) {
+                                            OverviewScreen(
+                                                uiState = uiState,
+                                                connectedPeers = connectedPeers,
+                                                onTriggerPeerScan = {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) { openScan() }
+                                                },
+                                                onConnectBluetoothDevice = { mac ->
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                        viewModel.connectBluetoothDevice(mac)
+                                                    }
+                                                },
+                                                onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
+                                                onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
+                                                onOpenBatteryOptimizationSettings = openBattery,
+                                                onOpenHotspotSettings = openHotspot,
+                                                onSetTopologyMode = { viewModel.setTopologyMode(it) },
+                                                onOpenQrPairing = openQr,
+                                                onOpenDeviceWorkspace = { viewModel.openDeviceWorkspace(it) },
+                                                onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
+                                                onRenamePeer = { id, name -> viewModel.renameSavedPeer(id, name) },
+                                                onDisconnectPeerKeepSaved = { viewModel.disconnectPeerKeepSaved(it) },
+                                                onRemoveSavedPeer = { viewModel.removeSavedPeer(it) },
+                                                onReconnectSavedPeer = { id ->
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                        viewModel.connectSavedOrScannedPeer(id)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(0.62f)
+                                                .fillMaxHeight()
+                                        ) {
+                                            if (detailPeerId != null) {
+                                                WorkspacePaneForPeer(
+                                                    peerId = detailPeerId,
+                                                    uiState = uiState,
+                                                    connectedPeers = connectedPeers,
+                                                    viewModel = viewModel,
+                                                    showBackButton = false,
+                                                    onBack = { viewModel.closeDeviceWorkspace() },
+                                                    onRequestUploadFile = { fileUploadPickerLauncher.launch("*/*") },
+                                                    onCastEntryToStudio = { entry ->
+                                                        viewModel.castFileEntryToStudio(entry)
+                                                        currentTab = PrimaryTab.STUDIO
+                                                    },
+                                                    onOpenSettingsForNotifApps = {
+                                                        currentTab = PrimaryTab.SETTINGS
+                                                    }
+                                                )
+                                            } else {
+                                                EmptyWorkspaceDetailPane(onOpenQrPairing = openQr)
+                                            }
+                                        }
+                                    }
+                                } else if (selectedWorkspacePeerId != null) {
+                                    // Phone Full-Screen Dedicated Device Workspace (main NavigationBar hidden)
+                                    WorkspacePaneForPeer(
+                                        peerId = selectedWorkspacePeerId,
+                                        uiState = uiState,
+                                        connectedPeers = connectedPeers,
+                                        viewModel = viewModel,
+                                        showBackButton = true,
+                                        onBack = { viewModel.closeDeviceWorkspace() },
+                                        onRequestUploadFile = { fileUploadPickerLauncher.launch("*/*") },
+                                        onCastEntryToStudio = { entry ->
+                                            viewModel.castFileEntryToStudio(entry)
+                                            currentTab = PrimaryTab.STUDIO
+                                        },
+                                        onOpenSettingsForNotifApps = {
+                                            viewModel.closeDeviceWorkspace()
+                                            currentTab = PrimaryTab.SETTINGS
+                                        }
+                                    )
+                                } else {
+                                    OverviewScreen(
+                                        uiState = uiState,
+                                        connectedPeers = connectedPeers,
+                                        onTriggerPeerScan = {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) { openScan() }
+                                        },
+                                        onConnectBluetoothDevice = { mac ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                viewModel.connectBluetoothDevice(mac)
+                                            }
+                                        },
+                                        onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
+                                        onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
+                                        onOpenBatteryOptimizationSettings = openBattery,
+                                        onOpenHotspotSettings = openHotspot,
+                                        onSetTopologyMode = { viewModel.setTopologyMode(it) },
+                                        onOpenQrPairing = openQr,
+                                        onOpenDeviceWorkspace = { viewModel.openDeviceWorkspace(it) },
+                                        onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
+                                        onRenamePeer = { id, name -> viewModel.renameSavedPeer(id, name) },
+                                        onDisconnectPeerKeepSaved = { viewModel.disconnectPeerKeepSaved(it) },
+                                        onRemoveSavedPeer = { viewModel.removeSavedPeer(it) },
+                                        onReconnectSavedPeer = { id ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                viewModel.connectSavedOrScannedPeer(id)
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+
+                            PrimaryTab.STUDIO -> AudioSyncScreen(
+                                audioState = uiState.audioEngine,
+                                peers = connectedPeers,
+                                localDeviceId = uiState.localNode.deviceId,
+                                localDeviceName = uiState.localNode.deviceName,
+                                isHubRole = uiState.isHubRole,
+                                isExpanded = isExpanded,
+                                exoPlayer = viewModel.getExoPlayerOrNull(),
+                                onRequestMediaProjection = {
+                                    val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                                    if (mgr != null) {
+                                        mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                                    }
+                                },
+                                onStopCapture = { viewModel.stopSystemAudioCapture() },
+                                onToggleLiveMic = {
+                                    if (uiState.audioEngine.isLiveMicCapturing) {
+                                        viewModel.stopLiveMicCapture()
+                                    } else {
+                                        viewModel.startLiveMicCapture()
+                                    }
+                                },
+                                onToggleReceiver = { viewModel.toggleSecondaryReceiver() },
+                                onRunNtpClockSync = { viewModel.syncAudioClocks() },
+                                onPickLocalMedia = {
+                                    localMediaPickerLauncher.launch(arrayOf("audio/*", "video/*"))
+                                },
+                                onCreateBroadcastGroup = { streamType ->
+                                    viewModel.createStudioBroadcastGroup(streamType)
+                                },
+                                onCreateBroadcastGroupWithPeers = { streamType, peerIds ->
+                                    viewModel.createStudioBroadcastGroup(
+                                        streamType = streamType,
+                                        targetPeerIds = peerIds
+                                    )
+                                },
+                                onRespondToGroupInvite = { accepted ->
+                                    viewModel.respondToStudioGroupInvite(accepted)
+                                },
+                                onToggleSpeakerMember = { peerId, enabled ->
+                                    viewModel.toggleGroupMemberAudio(peerId, enabled)
+                                },
+                                onDispatchMediaAction = { viewModel.dispatchMediaSyncAction(it) },
+                                onSeekToPositionMs = { viewModel.seekToPositionMs(it) },
+                                onSeekDeltaMs = { viewModel.seekLocalMediaDelta(it) },
+                                onSetActionDelayMs = { viewModel.setActionDelayMs(it) },
+                                onSetSpeakerDelayMs = { viewModel.setMasterSpeakerDelayMs(it) },
+                                onSetPeerSpeakerDelayMs = { peerId, delayMs ->
+                                    viewModel.setPerDeviceAcousticOffsetMs(peerId, delayMs)
+                                }
+                            )
+
+                            PrimaryTab.COMMS -> {
+                                val activePeer = activeTargetPeer
+                                    ?: connectedPeers.firstOrNull { it.isDefaultPeer }
+                                    ?: connectedPeers.firstOrNull()
+                                val peerLabel = activePeer?.customAliasName?.takeIf { it.isNotBlank() }
+                                    ?: activePeer?.deviceName
+                                    ?: uiState.savedPeers.firstOrNull { it.isDefault }?.customName
+                                    ?: "SIM Host"
+                                CommsHubScreen(
+                                    callState = uiState.callBridge,
+                                    personalData = uiState.personalData,
+                                    peerName = peerLabel,
+                                    isExpanded = isExpanded,
+                                    dismissedCapabilityNotice = uiState.dismissedCommsCapabilityNotice,
+                                    onDismissCapabilityNotice = { viewModel.dismissCommsCapabilityNotice() },
+                                    onDialNumber = { viewModel.dialFromCompanion(it) },
+                                    onSendSms = { addr, body, threadId ->
+                                        viewModel.sendSmsReply(addr, body, threadId)
+                                    },
+                                    onSelectSmsThread = { threadId, address ->
+                                        viewModel.loadSmsThreadMessages(threadId, address)
+                                    },
+                                    onSyncContacts = { viewModel.syncContactsNow() },
+                                    onSyncCallHistory = { viewModel.syncCallHistoryNow() },
+                                    onSyncSmsThreads = { viewModel.syncSmsThreadsNow() },
+                                    onLoadOlderPage = { scope -> viewModel.loadOlderCommsPage(scope) },
+                                    onCopyOtp = { viewModel.copyOtpToClipboard(it) },
+                                    activeCommsSource = activeCommsSource,
+                                    isLocalDefaultDialerOrSms = isLocalDefaultDialerOrSms,
+                                    topologyMode = uiState.topologyMode,
+                                    onSelectCommsSource = { viewModel.setActiveCommsSource(it) }
+                                )
+                            }
+
+                            PrimaryTab.FILES -> FileExplorerScreen(
+                                fileState = uiState.fileExplorer,
+                                peers = connectedPeers,
+                                isExpanded = isExpanded,
+                                exoPlayer = viewModel.getRemoteStreamExoPlayer(),
+                                playbackProgressFraction = uiState.audioEngine.playbackProgressFraction,
+                                onRefreshDirectory = {
+                                    viewModel.navigateRemotePath(uiState.fileExplorer.currentPath)
+                                },
+                                onOpenDirectory = { viewModel.navigateRemotePath(it) },
+                                onNavigateUp = {
+                                    val parent = uiState.fileExplorer.parentPath
+                                    if (!parent.isNullOrBlank()) {
+                                        viewModel.navigateRemotePath(parent)
+                                    }
+                                },
+                                onPlayStreamEntry = { viewModel.streamRemoteMedia(it) },
+                                onCloseStreamEntry = { viewModel.clearRemoteMediaStream() },
+                                onDownloadEntry = { viewModel.downloadRemoteFile(it) },
+                                onRequestUploadFile = { fileUploadPickerLauncher.launch("*/*") },
+                                onTriggerTransportElevation = {
+                                    val wokeViaBt = viewModel.wakeRemoteHotspotViaBluetooth()
+                                    if (!wokeViaBt) {
+                                        viewModel.requestHighBandwidthP2p()
+                                    }
+                                },
+                                onGoToDevicesTab = { currentTab = PrimaryTab.DEVICES },
+                                onCastEntryToStudio = { entry ->
+                                    viewModel.castFileEntryToStudio(entry)
+                                    currentTab = PrimaryTab.STUDIO
+                                }
+                            )
+
+                            PrimaryTab.SETTINGS -> SettingsAndHelpScreen(
+                                uiState = uiState,
+                                hotspotWarning = viewModel.hotspotWarningText(),
+                                batteryOptimizationIntent = viewModel.buildBatteryOptimizationIntent(),
+                                hotspotSettingsIntent = viewModel.buildHotspotSettingsIntent(),
+                                dndPolicyIntent = viewModel.buildDndPolicyIntent(),
+                                isCompact = isCompact,
+                                isExpanded = isExpanded,
+                                onThemeModeChange = { viewModel.setThemeMode(it) },
+                                onFontPresetChange = { viewModel.setFontPreset(it) },
+                                onDynamicColorChange = { viewModel.setDynamicColor(it) },
+                                onTopologyModeChange = { viewModel.setTopologyMode(it) },
+                                onConnectionPriorityChange = { viewModel.setConnectionPriority(it) },
+                                onHotspotAutoWakeChange = { viewModel.setHotspotAutoWakeEnabled(it) },
+                                onAllowHotspotPasswordSharingChange = { viewModel.setAllowHotspotPasswordSharing(it) },
+                                onBackpackFirewallChange = { viewModel.setBackpackSpeakerFirewallEnabled(it) },
+                                onRoutingModeChange = { viewModel.setHeadphoneRoutingMode(it) },
+                                onSelectHeadphone = { mac, name -> viewModel.selectTargetHeadphone(mac, name) },
+                                onRefreshHeadphones = { viewModel.refreshBondedHeadphones() },
+                                onToggleModule = { mod, enabled -> viewModel.togglePowerModule(mod, enabled) },
+                                onMasterDelayChange = { viewModel.setMasterSpeakerDelayMs(it) },
+                                onActionDelayChange = { viewModel.setActionDelayMs(it) },
+                                onDismissPreFlightChange = { viewModel.setDismissedPreFlightBanner(it) },
+                                onDeveloperDiagnosticsChange = { viewModel.setDeveloperDiagnosticsEnabled(it) },
+                                onSelectPacketKind = { viewModel.inspectPacket(it) },
+                                onRequestRuntimePermissions = {
+                                    runtimePermissionsLauncher.launch(viewModel.runtimePermissionsToRequest())
+                                },
+                                onRefreshReadiness = { viewModel.refreshSystemStatus() },
+                                onLoadNotificationApps = { viewModel.loadInstalledAppsForNotifications() },
+                                onSelectNotifFilterMode = { viewModel.setNotificationFilterMode(it) },
+                                onSetNotifAppAllowed = { pkg, allowed ->
+                                    viewModel.setAppNotificationAllowed(pkg, allowed)
+                                },
+                                onSetNotifAppExcluded = { pkg, excluded ->
+                                    viewModel.setAppNotificationExcluded(pkg, excluded)
+                                },
+                                onPauseForBankingAppsChange = { enabled ->
+                                    viewModel.setPauseForBankingAppsEnabled(enabled)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showQrPairingModal) {
+            QrPairingModal(
+                localPayload = viewModel.buildLocalQrPairingPayload(),
+                isScanningCamera = uiState.isQrCameraScanning,
+                scanStatus = uiState.qrScanStatus,
+                onStartCameraScan = { viewModel.startCameraQrScanner() },
+                onStopCameraScan = { viewModel.stopCameraQrScanner() },
+                onConnectFromQrPayload = { payload ->
+                    viewModel.connectFromQrPayload(payload)
+                    showQrPairingModal = false
+                },
+                onDismiss = { showQrPairingModal = false },
+                onPrepareWifiDirectQrGroup = { viewModel.prepareWifiDirectQrGroup() },
+                onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) }
+            )
+        }
+
+        if (showPeerQuickSheet) {
+            ModalBottomSheet(
+                onDismissRequest = { showPeerQuickSheet = false },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ) {
+                PeerAndBackpackQuickSheet(
+                    localNode = uiState.localNode,
+                    peers = connectedPeers,
+                    activeTransport = activeTransport,
+                    backpackScopeMode = uiState.backpackScopeMode,
+                    selectedHotspotBand = uiState.selectedHotspotBand,
+                    onSelectHotspotBand = { viewModel.setHotspotBand(it) },
+                    onSelectBackpackScope = { mode ->
+                        viewModel.setBackpackScopeMode(mode)
+                        showPeerQuickSheet = false
+                    },
+                    onWakeHotspot = {
+                        val wokeViaBt = viewModel.controlRemoteHotspotViaBluetooth(
+                            enable = true,
+                            band = uiState.selectedHotspotBand
+                        )
+                        if (!wokeViaBt) {
+                            viewModel.requestHighBandwidthP2p()
+                        }
+                        showPeerQuickSheet = false
+                    },
+                    onStopHotspot = {
+                        viewModel.controlRemoteHotspotViaBluetooth(
+                            enable = false,
+                            band = uiState.selectedHotspotBand
+                        )
+                        showPeerQuickSheet = false
+                    }
+                )
+            }
+        }
+
+        if (isCallActive && !uiState.isCallOverlayDismissed) {
+            FullScreenCallOverlay(
+                callState = uiState.callBridge,
+                onAnswer = { viewModel.sendCallAction(CallActionType.ANSWER) },
+                onRejectOrHangup = {
+                    val cmd = if (activeCall?.state == CallSyncState.RINGING) {
+                        CallActionType.REJECT
+                    } else {
+                        CallActionType.HANGUP
+                    }
+                    viewModel.sendCallAction(cmd)
+                },
+                onSelectAudioRoute = { route ->
+                    viewModel.sendCallAction(CallActionType.SWITCH_AUDIO_ROUTE, route)
+                },
+                onToggleMute = {
+                    val cmd = if (uiState.callBridge.isMuted) CallActionType.UNMUTE else CallActionType.MUTE
+                    viewModel.sendCallAction(cmd)
+                },
+                onMinimize = { viewModel.dismissCallOverlay() },
+                onToggleHold = { viewModel.toggleCallHold() },
+                onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) }
+            )
+        }
+
+        // Pre-Connection Permission Diff Bottom Sheet
+        val preConnectScope = uiState.preConnectScope
+        if (uiState.missingPreConnectItems.isNotEmpty() && preConnectScope != null) {
+            PreConnectPermissionSheet(
+                scopeTitle = preConnectScope.title,
+                missingItems = uiState.missingPreConnectItems,
+                onRecheckRequirements = { viewModel.recheckPreConnectRequirements() },
+                onContinueAnyway = { viewModel.dismissPreConnectSheet(proceedAnyway = true) },
+                onDismiss = { viewModel.dismissPreConnectSheet(proceedAnyway = false) }
+            )
+        }
+
+        // Full-Screen Pitch-Black AMOLED Backpack Lock Mode when Local Backpack Mode is active
+        if (uiState.backpackScopeMode == BackpackScopeMode.LOCAL || uiState.localNode.isBackpackMode) {
+            BackpackLockOverlay(
+                batteryPercent = uiState.localNode.batteryPct,
+                temperatureCelsius = uiState.localNode.tempCelsius,
+                peerName = connectedPeers.firstOrNull()?.deviceName,
+                onExitBackpackMode = {
+                    viewModel.setBackpackScopeMode(BackpackScopeMode.OFF)
+                }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UltraSlimTopAppBar(
+    currentTabTitle: String,
+    activeTransport: TransportType,
+    localNode: PeerDeviceState,
+    peers: List<PeerDeviceState>,
+    backpackScopeMode: BackpackScopeMode,
+    onOpenPeerQuickSheet: () -> Unit,
+    onQuickBackpackToggle: () -> Unit
+) {
+    val primaryPeer = peers.firstOrNull()
+    val statusDotColor = when {
+        peers.isNotEmpty() && (
+            activeTransport == TransportType.HOTSPOT_AP ||
+                activeTransport == TransportType.WIFI_DIRECT ||
+                activeTransport == TransportType.LAN_MDNS
+            ) -> Color(0xFF22C55E) // Green = Connected via Wi-Fi / Hotspot
+        peers.isNotEmpty() ||
+            activeTransport == TransportType.BLUETOOTH_RFCOMM ||
+            activeTransport == TransportType.BLE_GATT -> Color(0xFF3B82F6) // Blue = Bluetooth Connected
+        else -> MaterialTheme.colorScheme.outline // Grey = Standby
+    }
+
+    TopAppBar(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .testTag("persistent_status_bar"),
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = MaterialTheme.colorScheme.surface
+        ),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor)
+                        .testTag("top_bar_status_dot")
+                )
+                Text(
+                    text = currentTabTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        actions = {
+            if (primaryPeer != null) {
+                val isTablet = primaryPeer.isTablet
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onOpenPeerQuickSheet() }
+                        .testTag("connected_peer_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isTablet) Icons.Default.TabletMac else Icons.Default.PhoneAndroid,
+                            contentDescription = if (isTablet) "Tablet" else "Phone",
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = "${primaryPeer.deviceName} · ${primaryPeer.batteryPct}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onOpenPeerQuickSheet() }
+                        .testTag("standby_peer_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.BatteryChargingFull,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "${localNode.batteryPct}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            IconButton(
+                onClick = onQuickBackpackToggle,
+                modifier = Modifier.testTag("top_bar_backpack_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Backpack,
+                    contentDescription = "Backpack Mode",
+                    tint = if (backpackScopeMode != BackpackScopeMode.OFF) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+        }
+    )
+}
+
+@Composable
+private fun MiniPlayerBar(
+    audioState: AudioEngineState,
+    onTogglePlayPause: () -> Unit,
+    onStop: () -> Unit,
+    onOpenStudio: () -> Unit
+) {
+    val title = when {
+        audioState.isCapturing -> "Live App Audio (${audioState.activeAudioTransportLabel})"
+        audioState.isReceiving -> "Receiving Multi-Speaker Stream"
+        !audioState.currentMediaTitle.isNullOrBlank() -> audioState.currentMediaTitle
+        else -> "Multi-Speaker Audio Active"
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        tonalElevation = 4.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .clickable { onOpenStudio() }
+            .testTag("floating_mini_player_bar")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Offset ${audioState.syncedClockOffsetMs}ms · Tap to open Studio",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (!audioState.isCapturing && !audioState.isReceiving) {
+                    IconButton(
+                        onClick = onTogglePlayPause,
+                        modifier = Modifier.testTag("mini_player_play_pause_button")
+                    ) {
+                        Icon(
+                            imageVector = if (audioState.isPlayingLocalMedia) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (audioState.isPlayingLocalMedia) "Pause" else "Play"
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onStop,
+                    modifier = Modifier.testTag("mini_player_stop_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Stop,
+                        contentDescription = "Stop"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PeerAndBackpackQuickSheet(
+    localNode: PeerDeviceState,
+    peers: List<PeerDeviceState>,
+    activeTransport: TransportType,
+    backpackScopeMode: BackpackScopeMode,
+    selectedHotspotBand: HotspotBand,
+    onSelectHotspotBand: (HotspotBand) -> Unit,
+    onSelectBackpackScope: (BackpackScopeMode) -> Unit,
+    onWakeHotspot: () -> Unit,
+    onStopHotspot: () -> Unit
+) {
+    val primaryPeer = peers.firstOrNull()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = primaryPeer?.deviceName ?: localNode.deviceName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (primaryPeer != null) {
+                        "Connected via ${transportLabel(activeTransport)}"
+                    } else {
+                        "Local Device · Standby"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BatteryChargingFull,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "${(primaryPeer ?: localNode).batteryPct}%",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Thermostat,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.1f°C", (primaryPeer ?: localNode).tempCelsius),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider()
+
+        Text(
+            text = "Backpack Mode (Silent Speaker Firewall + Thermal Guard)",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            BackpackScopeMode.entries.forEach { mode ->
+                val selected = backpackScopeMode == mode
+                val label = when (mode) {
+                    BackpackScopeMode.LOCAL -> "Local Bag Lock"
+                    BackpackScopeMode.REMOTE -> "Remote Bag"
+                    BackpackScopeMode.OFF -> "Off"
+                }
+                FilledTonalButton(
+                    onClick = { onSelectBackpackScope(mode) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("backpack_scope_${mode.name.lowercase()}"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider()
+
+        Text(
+            text = "Remote Hotspot Control & Network Band (via Bluetooth)",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            HotspotBand.entries.forEach { band ->
+                val selected = selectedHotspotBand == band
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelectHotspotBand(band) },
+                    label = {
+                        Text(
+                            text = band.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_sheet_band_${band.name.lowercase()}")
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = onWakeHotspot,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("quick_sheet_wake_hotspot_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.WifiTethering,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Turn On (${selectedHotspotBand.label})",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            OutlinedButton(
+                onClick = onStopHotspot,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("quick_sheet_stop_hotspot_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    text = "Turn Off Hotspot",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+private fun transportLabel(transport: TransportType): String = when (transport) {
+    TransportType.HOTSPOT_AP -> "Wi-Fi Hotspot 5GHz"
+    TransportType.WIFI_DIRECT -> "Wi-Fi Direct P2P"
+    TransportType.LAN_MDNS -> "Wi-Fi LAN"
+    TransportType.BLUETOOTH_RFCOMM -> "Bluetooth RFCOMM"
+    TransportType.BLE_GATT -> "Bluetooth LE"
+    TransportType.NONE -> "Standby"
+}
+
+private fun tabIcon(tab: PrimaryTab) = when (tab) {
+    PrimaryTab.DEVICES -> Icons.Default.Hub
+    PrimaryTab.STUDIO -> Icons.Default.GraphicEq
+    PrimaryTab.COMMS -> Icons.Default.Call
+    PrimaryTab.FILES -> Icons.Default.Folder
+    PrimaryTab.SETTINGS -> Icons.Default.Settings
+}
+
+@Composable
+private fun WorkspacePaneForPeer(
+    peerId: String,
+    uiState: SyncBridgeUiState,
+    connectedPeers: List<PeerDeviceState>,
+    viewModel: SyncBridgeViewModel,
+    showBackButton: Boolean,
+    onBack: () -> Unit,
+    onRequestUploadFile: () -> Unit,
+    onCastEntryToStudio: (com.omni.syncbridge.RemoteFileEntry) -> Unit,
+    onOpenSettingsForNotifApps: () -> Unit
+) {
+    val peer = connectedPeers.firstOrNull { it.deviceId == peerId }
+    val savedPeer = uiState.savedPeers.firstOrNull { it.deviceId == peerId }
+    val workspaces by viewModel.workspacesByPeerId.collectAsStateWithLifecycle()
+    val workspace = workspaces[peerId] ?: viewModel.workspaceController.getWorkspace(peerId)
+    val peerNotifications = workspace.mirroredNotifications.filter {
+        it.sourceDeviceId == peerId
+    }
+
+    DeviceWorkspaceScreen(
+        peerId = peerId,
+        peer = peer,
+        savedPeer = savedPeer,
+        isHubRole = uiState.isHubRole,
+        health = uiState.transportHealth,
+        hotspotState = uiState.transportHealth.hotspotWakeState,
+        allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
+        callState = uiState.callBridge,
+        personalData = workspace.personalData,
+        dismissedCommsCapabilityNotice = uiState.dismissedCommsCapabilityNotice,
+        fileState = workspace.fileState,
+        peers = connectedPeers,
+        exoPlayer = viewModel.getRemoteStreamExoPlayer(),
+        playbackProgressFraction = uiState.audioEngine.playbackProgressFraction,
+        mirroredNotifications = peerNotifications,
+        hostFilterMode = uiState.notificationFilterMode,
+        showBackButton = showBackButton,
+        onBack = onBack,
+        onDismissCommsNotice = { viewModel.dismissCommsCapabilityNotice() },
+        onDialNumber = { num -> viewModel.dialNumberForPeer(peerId, num) },
+        onSendSms = { addr, body, threadId -> viewModel.sendSmsForPeer(peerId, addr, body, threadId) },
+        onSelectSmsThread = { threadId, addr -> viewModel.selectSmsThreadForPeer(peerId, threadId, addr) },
+        onSyncContacts = { viewModel.syncContactsForPeer(peerId) },
+        onSyncCallHistory = { viewModel.syncCallHistoryForPeer(peerId) },
+        onSyncSmsThreads = { viewModel.syncSmsThreadsForPeer(peerId) },
+        onLoadOlderCommsPage = { scope -> viewModel.loadOlderCommsPage(scope) },
+        onCopyOtp = { viewModel.copyOtpToClipboard(it) },
+        onRefreshDirectory = { viewModel.openDirectoryForPeer(peerId, workspace.currentDirectoryPath) },
+        onOpenDirectory = { path -> viewModel.openDirectoryForPeer(peerId, path) },
+        onNavigateUp = {
+            val parent = workspace.parentDirectoryPath
+            if (!parent.isNullOrBlank()) {
+                viewModel.openDirectoryForPeer(peerId, parent)
+            }
+        },
+        onPlayStreamEntry = { viewModel.streamRemoteMedia(it) },
+        onCloseStreamEntry = { viewModel.clearRemoteMediaStream() },
+        onDownloadEntry = { entry -> viewModel.downloadEntryForPeer(peerId, entry) },
+        onRequestUploadFile = onRequestUploadFile,
+        onTriggerTransportElevation = {
+            val wokeViaBt = viewModel.wakeRemoteHotspotViaBluetooth(targetPeerKey = peerId)
+            if (!wokeViaBt) {
+                viewModel.requestHighBandwidthP2p()
+            }
+        },
+        onCastEntryToStudio = onCastEntryToStudio,
+        onDismissNotification = { notifKey ->
+            viewModel.dismissMirroredNotification(notifKey, peerId)
+        },
+        onReplyNotification = { notifKey, replyText ->
+            viewModel.replyMirroredNotification(notifKey, replyText, peerId)
+        },
+        onClearAllNotifications = {
+            viewModel.clearMirroredNotificationsForPeer(peerId)
+        },
+        onConnectBluetooth = {
+            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                viewModel.connectSavedOrScannedPeer(peerId)
+            }
+        },
+        onEscalateWifiDirect = { viewModel.escalateToWifiDirect() },
+        onEscalateHotspot = { band -> viewModel.escalateToSystemHotspot(band, peerId) },
+        onAskHostHotspotPassword = { viewModel.requestHotspotPasswordFromHost(peerId) },
+        onToggleBtOnHotspot = { enabled -> viewModel.setBluetoothEnabledWhileOnHotspot(enabled, peerId) },
+        onToggleRemoteBackpackMode = { enabled -> viewModel.toggleRemoteBackpackMode(peerId, enabled) },
+        onSetAllowHotspotPasswordSharing = { allowed -> viewModel.setAllowHotspotPasswordSharing(allowed) },
+        onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(peerId) },
+        onRenamePeer = { alias -> viewModel.renameSavedPeer(peerId, alias) },
+        onDisconnectKeepSaved = { viewModel.disconnectPeerKeepSaved(peerId) },
+        onRemovePeerPermanently = { viewModel.removeSavedPeer(peerId) },
+        onOpenSettingsForNotifApps = onOpenSettingsForNotifApps,
+        onCheckScopePermissions = { scope, action ->
+            viewModel.checkPermissionsOrRun(scope, action)
+        }
+    )
+}
+
+@Composable
+private fun EmptyWorkspaceDetailPane(
+    onOpenQrPairing: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp)
+            .testTag("empty_workspace_detail_pane"),
+        contentAlignment = Alignment.Center
+    ) {
+        ElevatedCard(
+            shape = RoundedCornerShape(22.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 380.dp)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Hub,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = "Device Workspace",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Select a connected or saved device on the left, or pair one using QR.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+                Button(onClick = onOpenQrPairing) {
+                    Icon(
+                        imageVector = Icons.Default.QrCode2,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Pair via QR")
+                }
+            }
+        }
+    }
+}

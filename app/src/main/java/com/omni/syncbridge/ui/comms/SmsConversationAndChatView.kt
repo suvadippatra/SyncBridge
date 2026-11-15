@@ -1,0 +1,276 @@
+package com.omni.syncbridge.ui.comms
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.omni.syncbridge.PersonalDataSyncManager
+import com.omni.syncbridge.PersonalDataUiState
+import com.omni.syncbridge.SmsMessageEntry
+import com.omni.syncbridge.SmsThreadSummary
+
+fun resolveThreadMessages(
+    personalData: PersonalDataUiState,
+    threadId: Long?,
+    address: String
+): List<SmsMessageEntry> {
+    if (threadId != null && threadId > 0L) {
+        val byMap = personalData.threadMessagesByThreadId[threadId]
+        if (!byMap.isNullOrEmpty()) return byMap.sortedBy { it.timestampMs }
+    }
+    if (personalData.activeThreadMessages.isNotEmpty()) {
+        return personalData.activeThreadMessages.sortedBy { it.timestampMs }
+    }
+    val summary = personalData.smsThreads.firstOrNull {
+        (threadId != null && it.threadId == threadId) || it.address == address
+    }
+    return summary?.recentMessages?.sortedBy { it.timestampMs } ?: emptyList()
+}
+
+@Composable
+fun SmsThreadsListView(
+    smsThreads: List<SmsThreadSummary>,
+    hasMore: Boolean,
+    activeChatAddress: String?,
+    onSelectThread: (SmsThreadSummary) -> Unit,
+    onSyncSmsThreads: () -> Unit,
+    onLoadOlder: () -> Unit
+) {
+    if (smsThreads.isEmpty()) {
+        EmptyCommsPlaceholder(
+            title = "No SMS Conversations Yet",
+            subtitle = "Sync SMS threads from your SIM Host to read and reply to messages or copy bank OTPs.",
+            actionLabel = "Sync SMS Inbox",
+            actionTag = "sync_sms_button",
+            onAction = onSyncSmsThreads
+        )
+        return
+    }
+
+    val displayedThreads = remember(smsThreads) { smsThreads.take(30) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().testTag("sms_threads_list"),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(displayedThreads, key = { it.threadId }) { thread ->
+            val displayName = if (!thread.contactName.isNullOrBlank()) thread.contactName else thread.address
+            val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
+            val isSelected = activeChatAddress == thread.address
+
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable { onSelectThread(thread) }.testTag("sms_item_${thread.threadId}"),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(text = initial, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        }
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(text = displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                            Text(text = formatShortTimestamp(thread.lastTimestampMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(text = thread.snippet, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    if (thread.unreadCount > 0) {
+                        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp)) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(text = "${thread.unreadCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (hasMore) {
+            item {
+                OutlinedButton(
+                    onClick = onLoadOlder,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("load_older_sms_button")
+                ) { Text("Load Older Conversations") }
+            }
+        }
+    }
+}
+
+@Composable
+fun DrillDownSmsChatThreadView(
+    address: String,
+    senderName: String?,
+    messages: List<SmsMessageEntry>,
+    draftBody: String,
+    onDraftChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onCallSender: () -> Unit,
+    onBack: () -> Unit,
+    showBackButton: Boolean,
+    onCopyOtp: (String) -> Unit = {}
+) {
+    val context = LocalContext.current
+    // Verified OTP check on incoming messages
+    val latestVerifiedOtp = remember(messages) {
+        messages.lastOrNull { !it.isOutgoing }?.let { msg ->
+            PersonalDataSyncManager.extractOtpCode(msg.body)
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().imePadding().testTag("sms_chat_thread_view")
+    ) {
+        // Chat Thread Top Bar
+        Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                    if (showBackButton) {
+                        IconButton(onClick = onBack, modifier = Modifier.testTag("sms_chat_back_button")) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = if (!senderName.isNullOrBlank()) senderName else address, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!senderName.isNullOrBlank() && senderName != address) {
+                            Text(text = address, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+
+                IconButton(onClick = onCallSender, modifier = Modifier.testTag("sms_chat_call_button")) {
+                    Icon(Icons.Default.Call, contentDescription = "Call $address", tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+
+        // Verified Real OTP Banner
+        if (!latestVerifiedOtp.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier = Modifier.fillMaxWidth().clickable {
+                    copyToClipboard(context, "OTP", latestVerifiedOtp)
+                    onCopyOtp(latestVerifiedOtp)
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Key, contentDescription = null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(16.dp))
+                        Text(text = "Verified OTP: $latestVerifiedOtp", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onTertiaryContainer)
+                    }
+                    Text(text = "Tap to Copy", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f))
+                }
+            }
+        }
+
+        HorizontalDivider()
+
+        // 80%+ Viewport Scrollable Message Bubble History
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
+            contentPadding = PaddingValues(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(messages, key = { it.messageId }) { msg ->
+                val isOutgoing = msg.isOutgoing
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(
+                            topStart = 18.dp,
+                            topEnd = 18.dp,
+                            bottomStart = if (isOutgoing) 18.dp else 4.dp,
+                            bottomEnd = if (isOutgoing) 4.dp else 18.dp
+                        ),
+                        color = if (isOutgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.widthIn(max = 310.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = msg.body,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = formatShortTimestamp(msg.timestampMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = (if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = 0.65f),
+                                modifier = Modifier.align(Alignment.End)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom Persistent Chat Input Bar
+        Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = draftBody,
+                    onValueChange = onDraftChange,
+                    placeholder = { Text("Text message via SIM Host...") },
+                    shape = RoundedCornerShape(24.dp),
+                    maxLines = 4,
+                    modifier = Modifier.weight(1f).testTag("sms_body_input")
+                )
+                FloatingActionButton(
+                    onClick = onSend,
+                    shape = CircleShape,
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(48.dp).testTag("send_sms_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send SMS", modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+    }
+}

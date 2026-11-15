@@ -1,0 +1,334 @@
+package com.omni.syncbridge.ui.onboarding
+
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
+import android.provider.Settings
+import android.provider.Telephony
+import android.telecom.TelecomManager
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+
+enum class PreConnectScope(val title: String) {
+    CONNECT("Device Link"),
+    CALLS("Remote Calls"),
+    SMS("SMS & OTP Sync"),
+    FILES("Wireless Files")
+}
+
+data class MissingRequirementItem(
+    val id: String,
+    val title: String,
+    val explanation: String,
+    val runtimePermissions: List<String> = emptyList(),
+    val intentAction: String? = null,
+    val usesPackageUri: Boolean = false
+)
+
+data class OnboardingStepSpec(
+    val id: String,
+    val title: String,
+    val explanation: String,
+    val badgeLabels: List<String>,
+    val runtimePermissions: List<String> = emptyList(),
+    val isStorageStep: Boolean = false,
+    val isNotificationBatteryStep: Boolean = false
+)
+
+object PermissionRequirementChecker {
+
+    fun buildOnboardingSteps(): List<OnboardingStepSpec> = listOf(
+        OnboardingStepSpec(
+            id = "bluetooth_wifi",
+            title = "Bluetooth & Nearby Wi-Fi",
+            explanation = "Discovers your phones and tablets locally without internet.",
+            badgeLabels = listOf("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "NEARBY_WIFI_DEVICES"),
+            runtimePermissions = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    add(Manifest.permission.BLUETOOTH_SCAN)
+                    add(Manifest.permission.BLUETOOTH_CONNECT)
+                    add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                } else {
+                    add(Manifest.permission.BLUETOOTH)
+                    add(Manifest.permission.BLUETOOTH_ADMIN)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                } else {
+                    add(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
+            }
+        ),
+        OnboardingStepSpec(
+            id = "calls_contacts",
+            title = "Calls, Contacts & Call Log",
+            explanation = "Lets you see incoming caller names, answer calls, and dial remotely.",
+            badgeLabels = listOf(
+                "READ_PHONE_STATE", "ANSWER_PHONE_CALLS", "CALL_PHONE",
+                "READ_CALL_LOG", "READ_CONTACTS"
+            ),
+            runtimePermissions = listOf(
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.ANSWER_PHONE_CALLS,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.READ_CONTACTS
+            )
+        ),
+        OnboardingStepSpec(
+            id = "sms_otp",
+            title = "SMS & Live OTP Sync",
+            explanation = "Syncs text conversations and copies bank OTPs in one tap.",
+            badgeLabels = listOf("SEND_SMS", "RECEIVE_SMS", "READ_SMS"),
+            runtimePermissions = listOf(
+                Manifest.permission.SEND_SMS,
+                Manifest.permission.RECEIVE_SMS,
+                Manifest.permission.READ_SMS
+            )
+        ),
+        OnboardingStepSpec(
+            id = "storage_files",
+            title = "Storage & Wireless Files",
+            explanation = "Lets you browse folders, stream videos, and transfer files at high speed.",
+            badgeLabels = listOf("MANAGE_EXTERNAL_STORAGE", "Media Access"),
+            runtimePermissions = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add(Manifest.permission.READ_MEDIA_IMAGES)
+                    add(Manifest.permission.READ_MEDIA_VIDEO)
+                    add(Manifest.permission.READ_MEDIA_AUDIO)
+                } else {
+                    add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                        add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    }
+                }
+            },
+            isStorageStep = true
+        ),
+        OnboardingStepSpec(
+            id = "notif_battery",
+            title = "Notification Mirror & Unrestricted Battery",
+            explanation = "Forwards app notifications and keeps Backpack Mode alive.",
+            badgeLabels = listOf("Notification Access", "Unrestricted Battery"),
+            runtimePermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                listOf(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                emptyList()
+            },
+            isNotificationBatteryStep = true
+        )
+    )
+
+    fun evaluateMissingRequirements(context: Context, scope: PreConnectScope): List<MissingRequirementItem> {
+        val missing = mutableListOf<MissingRequirementItem>()
+        val btPerms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                add(Manifest.permission.BLUETOOTH)
+                add(Manifest.permission.BLUETOOTH_ADMIN)
+            }
+        }.filter { !hasPerm(context, it) }
+
+        val wifiPerms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            } else {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+        }.filter { !hasPerm(context, it) }
+
+        if (scope == PreConnectScope.CONNECT || scope == PreConnectScope.CALLS) {
+            if (btPerms.isNotEmpty()) {
+                missing += MissingRequirementItem(
+                    id = "bt_perm",
+                    title = "Nearby Bluetooth Permission",
+                    explanation = "Required to discover and link nearby devices.",
+                    runtimePermissions = btPerms
+                )
+            }
+        }
+
+        if (scope == PreConnectScope.CONNECT) {
+            val btAdapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            if (btAdapter != null && !btAdapter.isEnabled) {
+                missing += MissingRequirementItem(
+                    id = "bt_radio",
+                    title = "Bluetooth Radio Off",
+                    explanation = "Turn on Bluetooth for low-power link discovery and wakeup.",
+                    intentAction = BluetoothAdapter.ACTION_REQUEST_ENABLE
+                )
+            }
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wifiMgr != null && !wifiMgr.isWifiEnabled) {
+                missing += MissingRequirementItem(
+                    id = "wifi_radio",
+                    title = "Wi-Fi Radio Off",
+                    explanation = "Enable Wi-Fi for high-speed Hotspot and LAN transfers.",
+                    intentAction = Settings.ACTION_WIFI_SETTINGS
+                )
+            }
+            if (wifiPerms.isNotEmpty()) {
+                missing += MissingRequirementItem(
+                    id = "wifi_perm",
+                    title = "Nearby Wi-Fi Permission",
+                    explanation = "Required to connect over Wi-Fi Direct and local LAN.",
+                    runtimePermissions = wifiPerms
+                )
+            }
+        }
+
+        if (scope == PreConnectScope.CALLS) {
+            val callPerms = listOf(
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.ANSWER_PHONE_CALLS,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.READ_CONTACTS
+            ).filter { !hasPerm(context, it) }
+            if (callPerms.isNotEmpty()) {
+                missing += MissingRequirementItem(
+                    id = "calls_perm",
+                    title = "Calls, Contacts & Call Log",
+                    explanation = "Lets you see caller names, answer calls, and dial remotely.",
+                    runtimePermissions = callPerms
+                )
+            }
+        }
+
+        if (scope == PreConnectScope.SMS) {
+            val smsPerms = listOf(
+                Manifest.permission.SEND_SMS,
+                Manifest.permission.RECEIVE_SMS,
+                Manifest.permission.READ_SMS
+            ).filter { !hasPerm(context, it) }
+            if (smsPerms.isNotEmpty()) {
+                missing += MissingRequirementItem(
+                    id = "sms_perm",
+                    title = "SMS & OTP Sync",
+                    explanation = "Required to read conversations, send replies, and copy OTPs.",
+                    runtimePermissions = smsPerms
+                )
+            }
+        }
+
+        if (scope == PreConnectScope.FILES) {
+            val allFilesOk = isStorageSatisfied(context)
+            if (!allFilesOk) {
+                missing += MissingRequirementItem(
+                    id = "storage_perm",
+                    title = "Storage & Wireless Files",
+                    explanation = "Required to browse folders, stream videos, and transfer files.",
+                    runtimePermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) emptyList()
+                    else buildList {
+                        add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                            add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        }
+                    }.filter { !hasPerm(context, it) },
+                    intentAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION
+                    } else null,
+                    usesPackageUri = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                )
+            }
+        }
+        return missing
+    }
+
+    fun checkRequirements(context: Context, scope: PreConnectScope): List<MissingRequirementItem> =
+        evaluateMissingRequirements(context, scope)
+
+    fun getMissingPermissions(context: Context, scope: PreConnectScope = PreConnectScope.CONNECT): List<String> =
+        evaluateMissingRequirements(context, scope).flatMap { it.runtimePermissions }.distinct()
+
+
+    fun isOnboardingStepSatisfied(context: Context, step: OnboardingStepSpec): Boolean = when {
+        step.isStorageStep -> isStorageSatisfied(context)
+        step.isNotificationBatteryStep -> isNotificationListenerEnabled(context) &&
+            isIgnoringBatteryOptimizations(context) &&
+            step.runtimePermissions.all { hasPerm(context, it) }
+        else -> step.runtimePermissions.all { hasPerm(context, it) }
+    }
+
+    fun isStorageSatisfied(context: Context): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+    } else {
+        hasPerm(context, Manifest.permission.READ_EXTERNAL_STORAGE) &&
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || hasPerm(context, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+    }
+
+    fun hasPerm(context: Context, permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    fun isNotificationListenerEnabled(context: Context): Boolean = runCatching {
+        NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+    }.getOrDefault(false)
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean = runCatching {
+        context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+    }.getOrDefault(false)
+
+    fun resolveStepSettingsIntent(context: Context, step: OnboardingStepSpec): android.content.Intent? {
+        if (step.isStorageStep && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isStorageSatisfied(context)) {
+            return android.content.Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                android.net.Uri.parse("package:${context.packageName}")
+            )
+        }
+        if (step.isNotificationBatteryStep) {
+            if (!isNotificationListenerEnabled(context)) {
+                return android.content.Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            }
+            if (!isIgnoringBatteryOptimizations(context)) {
+                return android.content.Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:${context.packageName}")
+                )
+            }
+        }
+        return null
+    }
+
+    fun readLocalCapabilities(
+        context: Context,
+        hasSimCard: Boolean,
+        sessionAuthToken: String = ""
+    ): com.omni.syncbridge.PeerCapabilityMatrix {
+        val hasCalls = hasPerm(context, Manifest.permission.READ_PHONE_STATE) &&
+            hasPerm(context, Manifest.permission.CALL_PHONE)
+        val hasSms = hasPerm(context, Manifest.permission.SEND_SMS) &&
+            hasPerm(context, Manifest.permission.READ_SMS)
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val supports5Ghz = runCatching { wm?.is5GHzBandSupported == true }.getOrDefault(false)
+        val canCaptureAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val isDefaultDialer = runCatching {
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            telecom?.defaultDialerPackage == context.packageName
+        }.getOrDefault(false)
+        val isDefaultSms = runCatching {
+            Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
+        }.getOrDefault(false)
+
+        return com.omni.syncbridge.PeerCapabilityMatrix(
+            hasSimCard = hasSimCard,
+            isDefaultDialerApp = isDefaultDialer,
+            isDefaultSmsApp = isDefaultSms,
+            hasCallPermissions = hasCalls,
+            hasSmsPermissions = hasSms,
+            hasStoragePermission = isStorageSatisfied(context),
+            hasNotificationAccess = isNotificationListenerEnabled(context),
+            sessionAuthToken = sessionAuthToken,
+            supports5Ghz = supports5Ghz,
+            androidSdkVersion = Build.VERSION.SDK_INT,
+            canCaptureSystemAudio = canCaptureAudio
+        )
+    }
+}

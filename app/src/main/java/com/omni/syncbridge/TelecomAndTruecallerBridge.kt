@@ -1,0 +1,948 @@
+package com.omni.syncbridge
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.Uri
+import android.os.Build
+import android.provider.ContactsContract
+import android.telecom.Call
+import android.telecom.CallAudioState
+import android.telecom.TelecomManager
+import androidx.core.content.ContextCompat
+import com.omni.syncbridge.service.BridgeInCallService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+data class CallBridgeState(
+    val isTruecallerHarvesterEnabled: Boolean = true,
+    val activeCall: ControlPacket.CallEventPacket? = null,
+    val recentCalls: List<ControlPacket.CallEventPacket> = emptyList(),
+    val selectedAudioRoute: AudioRouteTarget = AudioRouteTarget.AUTO,
+    val isMuted: Boolean = false,
+    val isSpeakerphoneOn: Boolean = false,
+    val isBluetoothScoOn: Boolean = false,
+    val isOnHold: Boolean = false,
+    val callDurationSec: Int = 0,
+    val contactSourceName: String? = activeCall?.contactName,
+    val cnapSourceName: String? = activeCall?.cnapName,
+    val truecallerSourceName: String? = activeCall?.truecallerName,
+    val truecallerSpamLabel: String? = if (activeCall?.isSpam == true) "SPAM WARNING" else null,
+    val isSpamWarning: Boolean = activeCall?.isSpam == true,
+    val isHostDefaultDialer: Boolean = activeCall?.isHostDefaultDialer ?: true,
+    val lastHarvestSource: String? = null,
+    val lastControlStatus: String = "Telecom bridge ready"
+) {
+    val activeAudioRoute: AudioRouteTarget get() = selectedAudioRoute
+}
+
+/**
+ * Orchestrates Outgoing & Incoming Call Control, the 3-Source Caller Name Harvester
+ * (Contacts + Indian Telecom CNAP + Truecaller Lite + System Dialer scraping),
+ * live hardware state sync (Speaker/Bluetooth/Mute/Hold/Duration/DTMF), and
+ * 4-Mode Call Audio Routing across the SIM Host and Secondary Companion devices.
+ */
+class TelecomAndTruecallerBridge(
+    private val context: Context,
+    private val headphoneController: HeadphoneMultipointController,
+    private val onSendPacket: (ControlPacket) -> Boolean,
+    private val onCallEnded: () -> Unit = {}
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val telecomManager: TelecomManager? =
+        context.getSystemService(TelecomManager::class.java)
+
+    private val audioManager: AudioManager? =
+        context.getSystemService(AudioManager::class.java)
+
+    private val _state = MutableStateFlow(CallBridgeState())
+    val state: StateFlow<CallBridgeState> = _state.asStateFlow()
+
+    private var harvestCollectorJob: Job? = null
+    private var durationTickerJob: Job? = null
+
+    @Volatile
+    private var truecallerHarvesterEnabled: Boolean = true
+    private var dtmfToneGenerator: ToneGenerator? = null
+    private val dtmfLock = Any()
+
+    fun start() {
+        BridgeInCallService.onCallSnapshotCallback = { packet ->
+            handleLocalTelecomCallUpdate(
+                callId = packet.callId,
+                callState = packet.state,
+                phoneNumber = packet.phoneNumber,
+                cnapName = packet.cnapName
+            )
+        }
+
+        CallNotificationListener.onEventCallback = { event ->
+            onTruecallerHarvested(event)
+        }
+
+        CallNotificationListener.onCallEndedCallback = {
+            _state.value.activeCall?.let { cur ->
+                handleLocalTelecomCallUpdate(
+                    callId = cur.callId,
+                    callState = CallSyncState.DISCONNECTED,
+                    phoneNumber = cur.phoneNumber
+                )
+            }
+        }
+
+        if (harvestCollectorJob?.isActive != true) {
+            harvestCollectorJob = scope.launch {
+                CallNotificationListener.harvestEvents.collect { event ->
+                    onTruecallerHarvested(event)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        BridgeInCallService.onCallSnapshotCallback = null
+        CallNotificationListener.onEventCallback = null
+        CallNotificationListener.onCallEndedCallback = null
+        harvestCollectorJob?.cancel()
+        harvestCollectorJob = null
+        stopDurationTicker()
+    }
+
+    fun destroy() {
+        stop()
+        synchronized(dtmfLock) {
+            runCatching { dtmfToneGenerator?.release() }
+            dtmfToneGenerator = null
+        }
+        scope.cancel()
+    }
+
+    fun setTruecallerHarvesterEnabled(enabled: Boolean) {
+        truecallerHarvesterEnabled = enabled
+        _state.value = _state.value.copy(
+            isTruecallerHarvesterEnabled = enabled,
+            lastControlStatus = if (enabled) {
+                "Truecaller Harvester enabled"
+            } else {
+                "Truecaller Harvester paused by Power Saver"
+            }
+        )
+    }
+
+    // =========================================================================
+    // 1. Outgoing & Incoming Call Control (SIM Host + Secondary Companion)
+    // =========================================================================
+
+    fun sendCallActionToHost(
+        cmd: CallActionType,
+        dialNumber: String? = null,
+        audioRoute: AudioRouteTarget = _state.value.selectedAudioRoute,
+        dtmfDigit: String? = null
+    ): Boolean {
+        val packet = ControlPacket.CallActionCommand(
+            cmd = cmd,
+            dialNumber = dialNumber,
+            audioRoute = audioRoute,
+            dtmfDigit = dtmfDigit
+        )
+        val sent = onSendPacket(packet)
+
+        val currentCall = _state.value.activeCall
+        val shouldClearLocalCall = (cmd == CallActionType.REJECT || cmd == CallActionType.HANGUP)
+        val updatedRecent = if (shouldClearLocalCall && currentCall != null) {
+            val disconnectedPacket = currentCall.copy(state = CallSyncState.DISCONNECTED)
+            (listOf(disconnectedPacket) + _state.value.recentCalls).distinctBy { it.callId }.take(15)
+        } else {
+            _state.value.recentCalls
+        }
+
+        val nextMute = when (cmd) {
+            CallActionType.MUTE -> true
+            CallActionType.UNMUTE -> false
+            else -> _state.value.isMuted
+        }
+        val nextHold = when (cmd) {
+            CallActionType.HOLD -> true
+            CallActionType.UNHOLD, CallActionType.ANSWER -> false
+            else -> _state.value.isOnHold
+        }
+        val nextSpeaker = if (cmd == CallActionType.SWITCH_AUDIO_ROUTE) {
+            audioRoute == AudioRouteTarget.SPEAKER
+        } else {
+            _state.value.isSpeakerphoneOn
+        }
+        val nextBtSco = if (cmd == CallActionType.SWITCH_AUDIO_ROUTE) {
+            audioRoute == AudioRouteTarget.BLUETOOTH_HEADSET
+        } else {
+            _state.value.isBluetoothScoOn
+        }
+
+        val updatedActiveCall = when {
+            shouldClearLocalCall -> null
+            cmd == CallActionType.ANSWER && currentCall != null ->
+                currentCall.copy(state = CallSyncState.ACTIVE, isOnHold = false)
+            cmd == CallActionType.HOLD && currentCall != null ->
+                currentCall.copy(state = CallSyncState.HOLDING, isOnHold = true)
+            cmd == CallActionType.UNHOLD && currentCall != null ->
+                currentCall.copy(state = CallSyncState.ACTIVE, isOnHold = false)
+            else -> currentCall?.copy(
+                isMuted = nextMute,
+                isOnHold = nextHold,
+                isSpeakerphoneOn = nextSpeaker,
+                isBluetoothScoOn = nextBtSco
+            )
+        }
+
+        if (shouldClearLocalCall) {
+            stopDurationTicker()
+        } else if (updatedActiveCall?.state == CallSyncState.ACTIVE) {
+            ensureDurationTickerRunning()
+        } else if (updatedActiveCall?.state == CallSyncState.HOLDING) {
+            durationTickerJob?.cancel()
+            durationTickerJob = null
+        }
+
+        _state.value = _state.value.copy(
+            activeCall = updatedActiveCall,
+            recentCalls = updatedRecent,
+            selectedAudioRoute = audioRoute,
+            isMuted = nextMute,
+            isSpeakerphoneOn = nextSpeaker,
+            isBluetoothScoOn = nextBtSco,
+            isOnHold = nextHold,
+            callDurationSec = if (shouldClearLocalCall) 0 else _state.value.callDurationSec,
+            lastControlStatus = if (sent) {
+                "Sent $cmd ${dialNumber ?: dtmfDigit.orEmpty()} to SIM Host".trim()
+            } else {
+                "In-App Remote Call $cmd ${dialNumber ?: dtmfDigit.orEmpty()} (awaiting SIM Host link)".trim()
+            }
+        )
+        return sent
+    }
+
+    fun sendDtmfDigit(digit: Char): Boolean {
+        val validDigits = "0123456789*#"
+        if (digit !in validDigits) return false
+        val primaryCall = BridgeInCallService.currentPrimaryCall
+        if (primaryCall != null) {
+            runCatching {
+                primaryCall.playDtmfTone(digit)
+                primaryCall.stopDtmfTone()
+            }
+            _state.value = _state.value.copy(lastControlStatus = "Sent DTMF '$digit'")
+            return true
+        }
+        return sendCallActionToHost(
+            cmd = CallActionType.SEND_DTMF,
+            dtmfDigit = digit.toString()
+        )
+    }
+
+    fun dialFromCompanion(
+        rawNumber: String,
+        audioRoute: AudioRouteTarget = _state.value.selectedAudioRoute,
+        contactNameHint: String? = null
+    ) {
+        val cleaned = rawNumber.trim()
+        if (cleaned.isEmpty()) return
+
+        val callId = "dial-${System.currentTimeMillis()}"
+        headphoneController.onCompanionOutgoingDial(callId = callId)
+
+        val resolvedContact = contactNameHint?.takeIf { it.isNotBlank() } ?: lookupContactName(cleaned)
+        val inAppDialPacket = ControlPacket.CallEventPacket(
+            state = CallSyncState.DIALING,
+            phoneNumber = cleaned,
+            contactName = resolvedContact,
+            cnapName = null,
+            truecallerName = null,
+            isSpam = false,
+            callId = callId,
+            timestampMs = System.currentTimeMillis()
+        )
+
+        val sentToRemote = sendCallActionToHost(
+            cmd = CallActionType.DIAL,
+            dialNumber = cleaned,
+            audioRoute = audioRoute
+        )
+
+        _state.value = _state.value.copy(
+            activeCall = inAppDialPacket,
+            contactSourceName = resolvedContact,
+            cnapSourceName = null,
+            truecallerSourceName = null,
+            isSpamWarning = false,
+            truecallerSpamLabel = null,
+            callDurationSec = 0,
+            isOnHold = false,
+            lastControlStatus = if (sentToRemote) {
+                "Remote dialing $cleaned on SIM Host"
+            } else {
+                "Remote dialing $cleaned (connect SIM Host over Bluetooth/Wi-Fi to place cellular call)"
+            }
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    fun handleIncomingCallAction(command: ControlPacket.CallActionCommand): Boolean {
+        return when (command.cmd) {
+            CallActionType.DIAL -> {
+                val number = command.dialNumber?.trim().orEmpty()
+                if (number.isEmpty()) return false
+                if (command.audioRoute != AudioRouteTarget.AUTO) {
+                    applyCallAudioRoute(command.audioRoute)
+                }
+                handleLocalTelecomCallUpdate(
+                    callId = "sim-dial-${System.currentTimeMillis()}",
+                    callState = CallSyncState.DIALING,
+                    phoneNumber = number
+                )
+                executeDialIntent(number)
+            }
+
+            CallActionType.ANSWER -> {
+                val activeInCall = BridgeInCallService.currentPrimaryCall
+                val answered = runCatching {
+                    if (activeInCall != null) {
+                        activeInCall.answer(Call.Details.CAPABILITY_SUPPORTS_VT_LOCAL_RX and 0)
+                        true
+                    } else if (hasPermission(Manifest.permission.ANSWER_PHONE_CALLS)) {
+                        telecomManager?.acceptRingingCall()
+                        true
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+
+                if (command.audioRoute != AudioRouteTarget.AUTO) {
+                    applyCallAudioRoute(command.audioRoute)
+                }
+                _state.value.activeCall?.let { current ->
+                    handleLocalTelecomCallUpdate(
+                        callId = current.callId,
+                        callState = CallSyncState.ACTIVE,
+                        phoneNumber = current.phoneNumber,
+                        cnapName = current.cnapName
+                    )
+                }
+                _state.value = _state.value.copy(
+                    isOnHold = false,
+                    lastControlStatus = if (answered) "Answered ringing call" else "Answer call failed (check permissions)"
+                )
+                answered
+            }
+
+            CallActionType.REJECT, CallActionType.HANGUP -> {
+                val activeInCall = BridgeInCallService.currentPrimaryCall
+                val ended = runCatching {
+                    if (activeInCall != null) {
+                        if (activeInCall.state == Call.STATE_RINGING) {
+                            activeInCall.reject(false, null)
+                        } else {
+                            activeInCall.disconnect()
+                        }
+                        true
+                    } else if (hasPermission(Manifest.permission.ANSWER_PHONE_CALLS)) {
+                        endCallCompat(telecomManager)
+                    } else {
+                        false
+                    }
+                }.getOrDefault(false)
+
+                _state.value.activeCall?.let { current ->
+                    handleLocalTelecomCallUpdate(
+                        callId = current.callId,
+                        callState = CallSyncState.DISCONNECTED,
+                        phoneNumber = current.phoneNumber,
+                        cnapName = current.cnapName
+                    )
+                }
+                stopDurationTicker()
+                _state.value = _state.value.copy(
+                    activeCall = null,
+                    isOnHold = false,
+                    callDurationSec = 0,
+                    lastControlStatus = if (ended) "Call terminated (${command.cmd})" else "End call dispatched"
+                )
+                ended
+            }
+
+            CallActionType.HOLD -> {
+                runCatching { BridgeInCallService.currentPrimaryCall?.hold() }
+                durationTickerJob?.cancel()
+                durationTickerJob = null
+                _state.value = _state.value.copy(
+                    isOnHold = true,
+                    lastControlStatus = "Call placed on hold"
+                )
+                _state.value.activeCall?.let { current ->
+                    handleLocalTelecomCallUpdate(
+                        callId = current.callId,
+                        callState = CallSyncState.HOLDING,
+                        phoneNumber = current.phoneNumber,
+                        cnapName = current.cnapName
+                    )
+                }
+                true
+            }
+
+            CallActionType.UNHOLD -> {
+                runCatching { BridgeInCallService.currentPrimaryCall?.unhold() }
+                _state.value = _state.value.copy(
+                    isOnHold = false,
+                    lastControlStatus = "Call resumed"
+                )
+                _state.value.activeCall?.let { current ->
+                    handleLocalTelecomCallUpdate(
+                        callId = current.callId,
+                        callState = CallSyncState.ACTIVE,
+                        phoneNumber = current.phoneNumber,
+                        cnapName = current.cnapName
+                    )
+                }
+                true
+            }
+
+            CallActionType.MUTE -> {
+                setMicrophoneMuted(true)
+                broadcastUpdatedHardwareFlags()
+                true
+            }
+
+            CallActionType.UNMUTE -> {
+                setMicrophoneMuted(false)
+                broadcastUpdatedHardwareFlags()
+                true
+            }
+
+            CallActionType.SWITCH_AUDIO_ROUTE -> {
+                applyCallAudioRoute(command.audioRoute)
+                broadcastUpdatedHardwareFlags()
+                true
+            }
+
+            CallActionType.SEND_DTMF -> {
+                val digit = command.dtmfDigit?.firstOrNull() ?: return false
+                val primaryCall = BridgeInCallService.currentPrimaryCall
+                if (primaryCall != null) {
+                    runCatching {
+                        primaryCall.playDtmfTone(digit)
+                        primaryCall.stopDtmfTone()
+                    }
+                } else {
+                    playLocalDtmfFeedback(digit)
+                }
+                _state.value = _state.value.copy(lastControlStatus = "DTMF '$digit' sent")
+                true
+            }
+        }
+    }
+
+    private fun playLocalDtmfFeedback(digit: Char) {
+        val toneType = when (digit) {
+            '0' -> ToneGenerator.TONE_DTMF_0
+            '1' -> ToneGenerator.TONE_DTMF_1
+            '2' -> ToneGenerator.TONE_DTMF_2
+            '3' -> ToneGenerator.TONE_DTMF_3
+            '4' -> ToneGenerator.TONE_DTMF_4
+            '5' -> ToneGenerator.TONE_DTMF_5
+            '6' -> ToneGenerator.TONE_DTMF_6
+            '7' -> ToneGenerator.TONE_DTMF_7
+            '8' -> ToneGenerator.TONE_DTMF_8
+            '9' -> ToneGenerator.TONE_DTMF_9
+            '*' -> ToneGenerator.TONE_DTMF_S
+            '#' -> ToneGenerator.TONE_DTMF_P
+            else -> return
+        }
+        runCatching {
+            synchronized(dtmfLock) {
+                if (dtmfToneGenerator == null) {
+                    dtmfToneGenerator = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 50)
+                }
+                dtmfToneGenerator?.startTone(toneType, 150)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun executeDialIntent(phoneNumber: String): Boolean {
+        val cleaned = phoneNumber.trim()
+        if (cleaned.isEmpty()) return false
+        if (!hasPermission(Manifest.permission.CALL_PHONE)) {
+            _state.value = _state.value.copy(
+                lastControlStatus = "SIM Host requires CALL_PHONE permission to place call to $cleaned"
+            )
+            return false
+        }
+        return runCatching {
+            val uri = Uri.fromParts("tel", cleaned, null)
+            if (telecomManager != null) {
+                telecomManager.placeCall(uri, android.os.Bundle())
+            } else {
+                val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(cleaned)}")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }
+            _state.value = _state.value.copy(
+                lastControlStatus = "SIM Host placing cellular call to $cleaned"
+            )
+            true
+        }.getOrElse { e ->
+            _state.value = _state.value.copy(
+                lastControlStatus = "SIM Host dial error: ${e.message}"
+            )
+            false
+        }
+    }
+
+    // =========================================================================
+    // 2. 3-Source Caller Name Harvester (Contacts + Indian CNAP + Truecaller Lite)
+    // =========================================================================
+
+    fun lookupContactName(phoneNumber: String): String? {
+        val cleaned = phoneNumber.trim()
+        if (cleaned.isEmpty() || !hasPermission(Manifest.permission.READ_CONTACTS)) return null
+        val lookupUri = Uri.withAppendedPath(
+            ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+            Uri.encode(cleaned)
+        )
+        return runCatching {
+            context.contentResolver.query(
+                lookupUri,
+                arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readHardwareAudioFlags(): Triple<Boolean, Boolean, Boolean> {
+        val am = audioManager ?: return Triple(
+            _state.value.isSpeakerphoneOn,
+            _state.value.isBluetoothScoOn,
+            _state.value.isMuted
+        )
+        val inCallAudio = BridgeInCallService.activeInstance?.callAudioState
+        val speaker = if (inCallAudio != null) {
+            inCallAudio.route == CallAudioState.ROUTE_SPEAKER
+        } else {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.communicationDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || am.isSpeakerphoneOn
+                } else {
+                    am.isSpeakerphoneOn
+                }
+            }.getOrDefault(_state.value.isSpeakerphoneOn)
+        }
+        val btSco = if (inCallAudio != null) {
+            inCallAudio.route == CallAudioState.ROUTE_BLUETOOTH
+        } else {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val type = am.communicationDevice?.type
+                    type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        am.isBluetoothScoOn
+                } else {
+                    am.isBluetoothScoOn
+                }
+            }.getOrDefault(_state.value.isBluetoothScoOn)
+        }
+        val muted = runCatching {
+            inCallAudio?.isMuted ?: am.isMicrophoneMute
+        }.getOrDefault(_state.value.isMuted)
+        return Triple(speaker, btSco, muted)
+    }
+
+    private fun broadcastUpdatedHardwareFlags() {
+        val current = _state.value.activeCall ?: return
+        val (speaker, btSco, muted) = readHardwareAudioFlags()
+        val updated = current.copy(
+            isSpeakerphoneOn = speaker,
+            isBluetoothScoOn = btSco,
+            isMuted = muted,
+            isOnHold = _state.value.isOnHold,
+            callDurationSec = _state.value.callDurationSec
+        )
+        onSendPacket(updated)
+        _state.value = _state.value.copy(
+            activeCall = updated,
+            isSpeakerphoneOn = speaker,
+            isBluetoothScoOn = btSco,
+            isMuted = muted
+        )
+    }
+
+    private fun ensureDurationTickerRunning() {
+        if (durationTickerJob?.isActive == true) return
+        durationTickerJob = scope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val currentCall = _state.value.activeCall
+                if (currentCall == null || currentCall.state != CallSyncState.ACTIVE) {
+                    break
+                }
+                val nextDuration = _state.value.callDurationSec + 1
+                _state.value = _state.value.copy(
+                    callDurationSec = nextDuration,
+                    activeCall = currentCall.copy(callDurationSec = nextDuration)
+                )
+            }
+        }
+    }
+
+    private fun stopDurationTicker() {
+        durationTickerJob?.cancel()
+        durationTickerJob = null
+    }
+
+    fun handleLocalTelecomCallUpdate(
+        callId: String,
+        callState: CallSyncState,
+        phoneNumber: String,
+        cnapName: String? = null,
+        truecallerOverride: String? = null,
+        isSpamOverride: Boolean? = null
+    ): ControlPacket.CallEventPacket {
+        val current = _state.value.activeCall
+        val resolvedNumber = phoneNumber.ifBlank { current?.phoneNumber.orEmpty() }
+        val contactName = lookupContactName(resolvedNumber) ?: current?.contactName
+        val resolvedCnap = cnapName?.takeIf { it.isNotBlank() } ?: current?.cnapName
+        val resolvedTruecaller = sanitizeTruecallerCandidateName(truecallerOverride)
+            ?: current?.truecallerName
+        val resolvedSpam = isSpamOverride ?: current?.isSpam ?: false
+
+        val (speaker, btSco, muted) = readHardwareAudioFlags()
+        val isOnHold = callState == CallSyncState.HOLDING
+        val isEnded = callState == CallSyncState.IDLE || callState == CallSyncState.DISCONNECTED
+        val durationSec = if (isEnded) 0 else _state.value.callDurationSec
+
+        if (isEnded) {
+            stopDurationTicker()
+        } else if (callState == CallSyncState.ACTIVE) {
+            ensureDurationTickerRunning()
+        } else if (callState == CallSyncState.HOLDING) {
+            durationTickerJob?.cancel()
+            durationTickerJob = null
+        }
+
+        val packet = ControlPacket.CallEventPacket(
+            state = callState,
+            phoneNumber = resolvedNumber.ifBlank { "Unknown" },
+            contactName = contactName,
+            cnapName = resolvedCnap,
+            truecallerName = resolvedTruecaller,
+            isSpam = resolvedSpam,
+            callId = callId.ifBlank { current?.callId ?: "call-${System.currentTimeMillis()}" },
+            timestampMs = System.currentTimeMillis(),
+            isSpeakerphoneOn = speaker,
+            isBluetoothScoOn = btSco,
+            isMuted = muted,
+            isOnHold = isOnHold,
+            callDurationSec = durationSec
+        )
+
+        onSendPacket(packet)
+        headphoneController.onCallStateUpdated(packet.callId, callState)
+
+        val updatedRecent = if (isEnded) {
+            onCallEnded()
+            (listOf(packet) + _state.value.recentCalls).distinctBy { it.callId }.take(15)
+        } else {
+            _state.value.recentCalls
+        }
+
+        val harvestSource = when {
+            !resolvedTruecaller.isNullOrBlank() -> "Source 3: Truecaller ($resolvedTruecaller)"
+            !resolvedCnap.isNullOrBlank() -> "Source 2: Telecom CNAP ($resolvedCnap)"
+            !contactName.isNullOrBlank() -> "Source 1: Contacts ($contactName)"
+            else -> "Raw Number (${packet.phoneNumber})"
+        }
+
+        _state.value = _state.value.copy(
+            activeCall = if (isEnded) null else packet,
+            recentCalls = updatedRecent,
+            isSpeakerphoneOn = speaker,
+            isBluetoothScoOn = btSco,
+            isMuted = muted,
+            isOnHold = isOnHold,
+            callDurationSec = durationSec,
+            contactSourceName = contactName,
+            cnapSourceName = resolvedCnap,
+            truecallerSourceName = resolvedTruecaller,
+            isSpamWarning = resolvedSpam,
+            truecallerSpamLabel = if (resolvedSpam) "SPAM WARNING" else null,
+            lastHarvestSource = harvestSource,
+            lastControlStatus = "Call ${callState.name}: ${resolveBestDisplayName(packet)}"
+        )
+
+        return packet
+    }
+
+    fun onTruecallerHarvested(event: TruecallerHarvestEvent) {
+        if (!truecallerHarvesterEnabled) return
+        val rawCandidate = sanitizeTruecallerCandidateName(event.callerName)
+        val isPhoneOnly = event.callerName.all { it.isDigit() || it == '+' || it == '-' || it == ' ' || it == '(' || it == ')' }
+        val active = _state.value.activeCall
+        val number = event.phoneNumber?.takeIf { it.isNotBlank() }
+            ?: (if (isPhoneOnly) event.callerName.trim() else null)
+            ?: active?.phoneNumber
+            ?: "Unknown"
+
+        val sanitizedCallerName = if (isPhoneOnly) null else rawCandidate
+        val callId = active?.callId ?: "tc-${event.timestampMs}"
+        val callState = event.detectedCallState.takeIf { it != CallSyncState.IDLE }
+            ?: active?.state
+            ?: CallSyncState.RINGING
+
+        val updatedPacket = ControlPacket.CallEventPacket(
+            state = callState,
+            phoneNumber = number,
+            contactName = active?.contactName ?: lookupContactName(number),
+            cnapName = active?.cnapName,
+            truecallerName = sanitizedCallerName,
+            isSpam = event.isSpam || (active?.isSpam == true),
+            callId = callId,
+            timestampMs = event.timestampMs,
+            isSpeakerphoneOn = active?.isSpeakerphoneOn ?: _state.value.isSpeakerphoneOn,
+            isBluetoothScoOn = active?.isBluetoothScoOn ?: _state.value.isBluetoothScoOn,
+            isMuted = active?.isMuted ?: _state.value.isMuted,
+            isOnHold = active?.isOnHold ?: _state.value.isOnHold,
+            callDurationSec = active?.callDurationSec ?: _state.value.callDurationSec,
+            isHostDefaultDialer = event.isHostDefaultDialer
+        )
+
+        onSendPacket(updatedPacket)
+
+        _state.value = _state.value.copy(
+            activeCall = updatedPacket,
+            truecallerSourceName = sanitizedCallerName,
+            isSpamWarning = updatedPacket.isSpam,
+            truecallerSpamLabel = if (updatedPacket.isSpam) "SPAM WARNING" else null,
+            lastHarvestSource = "${event.source}: ${sanitizedCallerName ?: number}" + if (updatedPacket.isSpam) " [SPAM]" else "",
+            lastControlStatus = "Caller ID: ${sanitizedCallerName ?: number}"
+        )
+    }
+
+    fun onRemoteCallEventReceived(packet: ControlPacket.CallEventPacket) {
+        headphoneController.onCompanionRemoteCallStateUpdated(packet.callId, packet.state)
+
+        val isEnded = packet.state == CallSyncState.IDLE || packet.state == CallSyncState.DISCONNECTED
+        val updatedRecent = if (isEnded) {
+            stopDurationTicker()
+            (listOf(packet) + _state.value.recentCalls).distinctBy { it.callId }.take(15)
+        } else {
+            if (packet.state == CallSyncState.ACTIVE) {
+                ensureDurationTickerRunning()
+            } else if (packet.state == CallSyncState.HOLDING) {
+                durationTickerJob?.cancel()
+                durationTickerJob = null
+            }
+            _state.value.recentCalls
+        }
+
+        val resolvedRoute = when {
+            packet.isSpeakerphoneOn -> AudioRouteTarget.SPEAKER
+            packet.isBluetoothScoOn -> AudioRouteTarget.BLUETOOTH_HEADSET
+            else -> _state.value.selectedAudioRoute
+        }
+
+        _state.value = _state.value.copy(
+            activeCall = if (isEnded) null else packet,
+            recentCalls = updatedRecent,
+            selectedAudioRoute = resolvedRoute,
+            isMuted = if (isEnded) false else packet.isMuted,
+            isSpeakerphoneOn = if (isEnded) false else packet.isSpeakerphoneOn,
+            isBluetoothScoOn = if (isEnded) false else packet.isBluetoothScoOn,
+            isOnHold = if (isEnded) false else packet.isOnHold || packet.state == CallSyncState.HOLDING,
+            callDurationSec = if (isEnded) 0 else maxOf(_state.value.callDurationSec, packet.callDurationSec),
+            contactSourceName = if (isEnded) null else packet.contactName,
+            cnapSourceName = if (isEnded) null else packet.cnapName,
+            truecallerSourceName = if (isEnded) null else packet.truecallerName,
+            isSpamWarning = if (isEnded) false else packet.isSpam,
+            truecallerSpamLabel = if (!isEnded && packet.isSpam) "SPAM WARNING" else null,
+            lastHarvestSource = when {
+                !packet.truecallerName.isNullOrBlank() -> "Truecaller: ${packet.truecallerName}"
+                !packet.cnapName.isNullOrBlank() -> "CNAP: ${packet.cnapName}"
+                !packet.contactName.isNullOrBlank() -> "Contacts: ${packet.contactName}"
+                else -> packet.phoneNumber
+            },
+            lastControlStatus = "Remote Call ${packet.state.name}: ${resolveBestDisplayName(packet)}"
+        )
+    }
+
+    // =========================================================================
+    // 3. 4-Mode Call Audio Routing
+    // =========================================================================
+
+    @Suppress("DEPRECATION")
+    fun applyCallAudioRoute(target: AudioRouteTarget) {
+        val nextSpeaker = target == AudioRouteTarget.SPEAKER
+        val nextBt = target == AudioRouteTarget.BLUETOOTH_HEADSET
+        _state.value = _state.value.copy(
+            selectedAudioRoute = target,
+            isSpeakerphoneOn = nextSpeaker,
+            isBluetoothScoOn = nextBt
+        )
+
+        val inCallService = BridgeInCallService.activeInstance
+        if (inCallService != null) {
+            val routeMask = when (target) {
+                AudioRouteTarget.BLUETOOTH_HEADSET -> CallAudioState.ROUTE_BLUETOOTH
+                AudioRouteTarget.SPEAKER -> CallAudioState.ROUTE_SPEAKER
+                AudioRouteTarget.EARPIECE -> CallAudioState.ROUTE_WIRED_OR_EARPIECE
+                AudioRouteTarget.BRIDGE_AUDIO_RELAY,
+                AudioRouteTarget.AUTO -> CallAudioState.ROUTE_BLUETOOTH or CallAudioState.ROUTE_WIRED_OR_EARPIECE
+            }
+            runCatching { inCallService.setAudioRoute(routeMask) }
+        }
+
+        val am = audioManager ?: return
+        runCatching {
+            when (target) {
+                AudioRouteTarget.SPEAKER -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val speaker = am.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        }
+                        if (speaker != null) am.setCommunicationDevice(speaker)
+                    } else {
+                        am.isSpeakerphoneOn = true
+                    }
+                }
+
+                AudioRouteTarget.EARPIECE -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val earpiece = am.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                        }
+                        if (earpiece != null) am.setCommunicationDevice(earpiece)
+                    } else {
+                        am.isSpeakerphoneOn = false
+                        am.stopBluetoothSco()
+                        am.isBluetoothScoOn = false
+                    }
+                }
+
+                AudioRouteTarget.BLUETOOTH_HEADSET,
+                AudioRouteTarget.AUTO,
+                AudioRouteTarget.BRIDGE_AUDIO_RELAY -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val btDevice = am.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        }
+                        if (btDevice != null) {
+                            am.setCommunicationDevice(btDevice)
+                        }
+                    } else {
+                        am.isSpeakerphoneOn = false
+                        am.startBluetoothSco()
+                        am.isBluetoothScoOn = true
+                    }
+                }
+            }
+        }
+    }
+
+    fun setMicrophoneMuted(muted: Boolean) {
+        runCatching {
+            BridgeInCallService.activeInstance?.setMuted(muted)
+            audioManager?.isMicrophoneMute = muted
+        }
+        _state.value = _state.value.copy(
+            isMuted = muted,
+            activeCall = _state.value.activeCall?.copy(isMuted = muted),
+            lastControlStatus = if (muted) "Call microphone muted" else "Call microphone unmuted"
+        )
+    }
+
+    private fun endCallCompat(telecom: TelecomManager?): Boolean {
+        if (telecom == null) return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { telecom.endCall() }.getOrDefault(false)
+        } else {
+            // Android 8.0/8.1 (API 26-27): Reflection fallback via ITelecomService / ITelephony
+            runCatching {
+                val getTelecomService = telecom.javaClass.getDeclaredMethod("getTelecomService")
+                getTelecomService.isAccessible = true
+                val iTelecomService = getTelecomService.invoke(telecom)
+                if (iTelecomService != null) {
+                    val endCallMethod = runCatching {
+                        iTelecomService.javaClass.getDeclaredMethod("endCall", String::class.java)
+                    }.getOrElse {
+                        iTelecomService.javaClass.getDeclaredMethod("endCall")
+                    }
+                    endCallMethod.isAccessible = true
+                    val res = if (endCallMethod.parameterTypes.size == 1) {
+                        endCallMethod.invoke(iTelecomService, context.packageName)
+                    } else {
+                        endCallMethod.invoke(iTelecomService)
+                    }
+                    (res as? Boolean) ?: true
+                } else false
+            }.recoverCatching {
+                val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+                if (tm != null) {
+                    val getITelephony = tm.javaClass.getDeclaredMethod("getITelephony")
+                    getITelephony.isAccessible = true
+                    val iTelephony = getITelephony.invoke(tm)
+                    if (iTelephony != null) {
+                        val endCall = iTelephony.javaClass.getDeclaredMethod("endCall")
+                        endCall.isAccessible = true
+                        (endCall.invoke(iTelephony) as? Boolean) ?: true
+                    } else false
+                } else false
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun hasPermission(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    companion object {
+        fun sanitizeTruecallerCandidateName(rawName: String?): String? {
+            val trimmed = rawName?.trim() ?: return null
+            val isPhoneOnly = trimmed.all { it.isDigit() || it == '+' || it == '-' || it == ' ' || it == '(' || it == ')' }
+            if (isPhoneOnly && trimmed.filter { it.isDigit() }.length >= 5) {
+                return trimmed
+            }
+            if (CallNotificationListener.isGenericNoiseLabel(trimmed)) return null
+            return trimmed
+        }
+
+        fun resolveBestDisplayName(packet: ControlPacket.CallEventPacket): String {
+            return packet.contactName?.takeIf { it.isNotBlank() }
+                ?: packet.truecallerName?.takeIf { it.isNotBlank() }
+                ?: packet.cnapName?.takeIf { it.isNotBlank() }
+                ?: packet.phoneNumber.ifBlank { "Unknown Caller" }
+        }
+    }
+}

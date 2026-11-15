@@ -1,0 +1,520 @@
+package com.omni.syncbridge
+
+import android.content.Context
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Coordinates incoming [ControlPacket] processing, peer state deduplication,
+ * saved-peer metadata enrichment, 512-byte Bluetooth [ControlPacket.HeartbeatBurstPing]
+ * echo/RTT handling, and Host/Receiver Hotspot password privacy flows for [TransportRouter].
+ */
+class TransportPacketCoordinator(
+    private val context: Context,
+    private val router: TransportRouter,
+    private val peerMap: ConcurrentHashMap<String, PeerDeviceState>
+) {
+
+    private val deduplicationCache = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+            return size > 256
+        }
+    }
+
+    private fun isDuplicatePacket(packet: ControlPacket): Boolean {
+        val dedupKey = when (packet) {
+            is ControlPacket.CallActionCommand -> "call_action:${packet.commandId}"
+            is ControlPacket.MediaSyncCommand -> "media_sync:${packet.commandId}"
+            is ControlPacket.NotificationActionCommand -> "notif_action:${packet.commandId}"
+            is ControlPacket.NotificationDismissCommand -> "notif_dismiss:${packet.commandId}"
+            is ControlPacket.ModeToggleCommand -> "mode_toggle:${packet.commandId}"
+            is ControlPacket.SendSmsCommand -> "send_sms:${packet.requestId.ifBlank { packet.recipient + ":" + packet.body.hashCode() }}"
+            else -> return false
+        }
+        val now = System.currentTimeMillis()
+        synchronized(deduplicationCache) {
+            val lastSeen = deduplicationCache[dedupKey]
+            if (lastSeen != null && (now - lastSeen) < DEDUPLICATION_WINDOW_MS) {
+                return true
+            }
+            deduplicationCache[dedupKey] = now
+            return false
+        }
+    }
+
+    fun canAcceptPeer(canonicalId: String): Boolean {
+        if (peerMap.containsKey(canonicalId)) return true
+        return peerMap.size < MAX_CONNECTED_PEERS
+    }
+
+    fun verifyPeerAuth(canonicalId: String, incomingToken: String): Boolean {
+        if (!canAcceptPeer(canonicalId)) return false
+        val saved = router.settingsStore.getSavedPeer(canonicalId) ?: return true
+        if (saved.sessionAuthToken.isNotBlank() &&
+            incomingToken.isNotBlank() &&
+            saved.sessionAuthToken != incomingToken
+        ) {
+            return false
+        }
+        return true
+    }
+
+    fun upsertDiscoveredPeer(
+        peerId: String,
+        host: String,
+        tcpPort: Int,
+        transport: TransportType
+    ) {
+        if (peerId.isBlank() || peerId == router.localDeviceId) return
+        val staleLanEntry = peerMap.remove("lan-$host")
+        if (!canAcceptPeer(peerId)) {
+            router.refreshHealthInternal("Rejected $peerId: max $MAX_CONNECTED_PEERS peers already connected")
+            return
+        }
+        val existing = peerMap[peerId] ?: staleLanEntry
+        val base = (existing ?: PeerDeviceState(
+            deviceId = peerId,
+            deviceName = peerId,
+            batteryPct = 100,
+            tempCelsius = 28.0f,
+            isCharging = false,
+            isBackpackMode = false,
+            activeTransport = transport
+        )).copy(
+            deviceId = peerId,
+            ipAddress = host,
+            httpStreamPort = existing?.httpStreamPort ?: RemoteFileAndStreamServer.HTTP_PORT,
+            activeTransport = pickHigherTransport(existing?.activeTransport, transport),
+            lastSeenEpochMs = System.currentTimeMillis()
+        )
+        val updated = enrichPeerWithSavedRecord(base, btAddress = null)
+        peerMap[peerId] = updated
+        autoPersistConnectedPeer(updated, btAddress = null)
+        router.publishPeersInternal()
+        if (router.fileAndStreamServer.state.value.isTransportElevating) {
+            router.ensureFileServerStarted()
+            router.fileAndStreamServer.onFileExplorerOpened(router.peers.value, router.health.value)
+        }
+    }
+
+    fun handleIncomingPacket(
+        peerKey: String,
+        btAddress: String?,
+        fallbackName: String?,
+        rawPacket: ControlPacket,
+        transport: TransportType
+    ): ControlPacket {
+        if (isDuplicatePacket(rawPacket)) {
+            return rawPacket
+        }
+        val now = System.currentTimeMillis()
+        var effectivePacket = rawPacket
+
+        // Keep passive receiver devices awake on incoming media, file, comms, or action packets
+        if (rawPacket !is ControlPacket.HeartbeatPacket &&
+            rawPacket !is ControlPacket.HeartbeatBurstPing &&
+            rawPacket !is ControlPacket.ClockPingPong
+        ) {
+            router.idlePowerController.notifyUserActivity()
+        }
+
+        when (rawPacket) {
+            is ControlPacket.HandshakeHelloPacket -> {
+                val canonicalId = rawPacket.deviceId.takeIf { it.isNotBlank() } ?: peerKey
+                val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
+                if (mergedExisting == null && !canAcceptPeer(canonicalId)) {
+                    router.refreshHealthInternal("Rejected handshake from $canonicalId: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
+                    return effectivePacket
+                }
+                router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
+                val base = (mergedExisting ?: PeerDeviceState(
+                    deviceId = canonicalId,
+                    deviceName = rawPacket.deviceName.ifBlank { fallbackName ?: canonicalId },
+                    batteryPct = 100,
+                    tempCelsius = 28.0f,
+                    isCharging = false,
+                    isBackpackMode = false,
+                    activeTransport = transport,
+                    isTablet = rawPacket.isTablet,
+                    hasSimCard = rawPacket.capabilities.hasSimCard,
+                    capabilities = rawPacket.capabilities
+                )).copy(
+                    deviceId = canonicalId,
+                    deviceName = rawPacket.deviceName.ifBlank {
+                        mergedExisting?.deviceName ?: fallbackName ?: canonicalId
+                    },
+                    isTablet = rawPacket.isTablet,
+                    hasSimCard = rawPacket.capabilities.hasSimCard || (mergedExisting?.hasSimCard == true),
+                    capabilities = rawPacket.capabilities,
+                    activeTransport = pickHigherTransport(mergedExisting?.activeTransport, transport),
+                    lastSeenEpochMs = now
+                )
+                val updated = enrichPeerWithSavedRecord(base, btAddress)
+                peerMap[canonicalId] = updated
+                autoPersistConnectedPeer(updated, btAddress, rawPacket.capabilities.sessionAuthToken)
+                router.publishPeersInternal()
+            }
+
+            is ControlPacket.HeartbeatPacket -> {
+                val canonicalId = rawPacket.state.deviceId.takeIf { it.isNotBlank() } ?: peerKey
+                val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
+                if (mergedExisting == null && !canAcceptPeer(canonicalId)) {
+                    router.refreshHealthInternal("Rejected heartbeat from $canonicalId: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
+                    return effectivePacket
+                }
+                router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
+                val resolvedIp = rawPacket.state.ipAddress?.takeIf { it.isNotBlank() } ?: mergedExisting?.ipAddress
+                val measuredBtPct = router.signalMonitor.getPeerBtSignalPercent(btAddress ?: canonicalId)
+                val localBtPct = when {
+                    measuredBtPct > 0 -> measuredBtPct
+                    rawPacket.state.btSignalPercent > 0 -> rawPacket.state.btSignalPercent
+                    else -> router.bluetoothTransport.getPeerBtSignalPercent(btAddress ?: canonicalId)
+                }
+                val base = rawPacket.state.copy(
+                    deviceId = canonicalId,
+                    ipAddress = resolvedIp,
+                    btSignalPercent = localBtPct.coerceIn(0, 100),
+                    activeTransport = pickHigherTransport(
+                        pickHigherTransport(mergedExisting?.activeTransport, rawPacket.state.activeTransport),
+                        transport
+                    ),
+                    lastSeenEpochMs = now
+                )
+                val state = enrichPeerWithSavedRecord(base, btAddress)
+                peerMap[canonicalId] = state
+                if (rawPacket.meshTelemetry.isNotEmpty()) {
+                    rawPacket.meshTelemetry.forEach { peer ->
+                        if (peer.deviceId.isNotBlank() && peer.deviceId != router.localDeviceId && !peerMap.containsKey(peer.deviceId)) {
+                            peerMap[peer.deviceId] = peer.copy(lastSeenEpochMs = now)
+                        }
+                    }
+                }
+                autoPersistConnectedPeer(state, btAddress, rawPacket.state.capabilities.sessionAuthToken)
+                router.publishPeersInternal()
+                if (router.fileAndStreamServer.state.value.isTransportElevating && !state.ipAddress.isNullOrBlank()) {
+                    router.ensureFileServerStarted()
+                    router.fileAndStreamServer.onFileExplorerOpened(router.peers.value, router.health.value)
+                }
+            }
+
+            is ControlPacket.HeartbeatBurstPing -> {
+                if (!rawPacket.isEcho) {
+                    val echo = router.signalMonitor.createBurstEcho(rawPacket)
+                    router.sendPacket(echo, targetDeviceId = peerKey, preferLowPowerBt = true)
+                } else {
+                    val smoothedPct = router.signalMonitor.onBurstEchoReceived(
+                        peerKey = peerKey,
+                        btAddress = btAddress,
+                        echoPacket = rawPacket
+                    )
+                    val metrics = router.signalMonitor.getPeerBurstMetrics(peerKey)
+                    peerMap[peerKey]?.let { existing ->
+                        peerMap[peerKey] = existing.copy(
+                            btSignalPercent = smoothedPct,
+                            rttMs = metrics?.lastRttMs ?: existing.rttMs,
+                            lastSeenEpochMs = now
+                        )
+                        router.publishPeersInternal()
+                    }
+                }
+            }
+
+            is ControlPacket.ClockPingPong -> {
+                if (rawPacket.t2 == 0L) {
+                    val pong = rawPacket.copy(t2 = now, t3 = System.currentTimeMillis())
+                    router.sendPacket(
+                        pong,
+                        targetDeviceId = peerKey,
+                        preferLowPowerBt = transport == TransportType.BLUETOOTH_RFCOMM
+                    )
+                } else {
+                    val completed = rawPacket.copy(t4 = now)
+                    effectivePacket = completed
+                    router.emitIncomingPongInternal(peerKey to completed)
+                    peerMap[peerKey]?.let { existing ->
+                        peerMap[peerKey] = existing.copy(
+                            clockOffsetMs = completed.clockOffsetMs,
+                            rttMs = completed.roundTripDelayMs,
+                            lastSeenEpochMs = now
+                        )
+                        router.publishPeersInternal()
+                    }
+                }
+            }
+
+            is ControlPacket.HotspotWakeCommand -> handleHotspotWakePacket(peerKey, btAddress, rawPacket)
+            is ControlPacket.HotspotPasswordRequestPacket -> handleHotspotPasswordRequest(peerKey, rawPacket)
+            is ControlPacket.HotspotPasswordResponsePacket -> handleHotspotPasswordResponse(peerKey, btAddress, rawPacket)
+            is ControlPacket.StudioGroupInvitePacket -> router.audioEngine.handleIncomingStudioGroupInvite(rawPacket)
+            is ControlPacket.StudioGroupJoinResponsePacket -> router.audioEngine.handleIncomingStudioGroupJoinResponse(rawPacket)
+            is ControlPacket.BtFileListPacket -> {
+                if (rawPacket.listing != null) {
+                    router.fileAndStreamServer.onBtDirectoryListingReceived(rawPacket.listing)
+                } else {
+                    val listing = router.fileAndStreamServer.buildLocalDirectoryListing(rawPacket.requestPath)
+                    router.sendPacket(ControlPacket.BtFileListPacket(listing = listing), targetDeviceId = peerKey, preferLowPowerBt = true)
+                }
+            }
+            is ControlPacket.BtSmallFileTransferPacket -> {
+                router.fileAndStreamServer.handleIncomingBtSmallFilePacket(rawPacket) { reply ->
+                    router.sendPacket(reply, targetDeviceId = peerKey, preferLowPowerBt = true)
+                }
+            }
+            is ControlPacket.ModeToggleCommand -> router.backpackManager.applyRemoteModeCommand(rawPacket)
+            is ControlPacket.MediaSyncCommand -> router.audioEngine.handleIncomingMediaSyncCommand(rawPacket)
+            is ControlPacket.CallActionCommand -> router.telecomBridge.handleIncomingCallAction(rawPacket)
+            is ControlPacket.CallEventPacket -> router.telecomBridge.onRemoteCallEventReceived(rawPacket)
+            is ControlPacket.HeadsetHandoffCommand -> router.headphoneController.handleRemoteHandoffCommand(rawPacket)
+            is ControlPacket.ContactsSyncPacket -> router.personalDataSyncManager.onRemoteContactsReceived(rawPacket)
+            is ControlPacket.CallHistorySyncPacket -> router.personalDataSyncManager.onRemoteCallHistoryReceived(rawPacket)
+            is ControlPacket.SmsSyncPacket -> router.personalDataSyncManager.onRemoteSmsSyncReceived(rawPacket)
+            is ControlPacket.SendSmsCommand -> router.personalDataSyncManager.handleIncomingSendSmsCommand(rawPacket)
+            is ControlPacket.DataSyncRequest -> router.personalDataSyncManager.handleDataSyncRequest(rawPacket)
+            is ControlPacket.DeltaSyncRequestPacket -> router.personalDataSyncManager.handleDeltaSyncRequest(rawPacket)
+            is ControlPacket.MirroredNotificationPacket -> {
+                val fallbackSource = peerKey.takeUnless {
+                    it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+                }.orEmpty()
+                router.notificationFilterManager.onRemoteNotificationReceived(rawPacket, fallbackSource)
+            }
+            is ControlPacket.NotificationActionCommand -> {
+                CallNotificationListener.executeNotificationAction(context.applicationContext, rawPacket)
+                if (rawPacket.dismiss) router.notificationFilterManager.removeLocalNotification(rawPacket.notifKey)
+            }
+            is ControlPacket.NotificationDismissCommand -> {
+                val action = ControlPacket.NotificationActionCommand(notifKey = rawPacket.notificationKey, dismiss = true)
+                CallNotificationListener.executeNotificationAction(context.applicationContext, action)
+                router.notificationFilterManager.removeLocalNotification(rawPacket.notificationKey)
+            }
+            is ControlPacket.StudioMemberMuteCommand -> router.audioEngine.handleIncomingMemberMuteCommand(rawPacket)
+            is ControlPacket.SystemAlertPacket -> router.handleIncomingSystemAlert(peerKey, rawPacket)
+            else -> Unit
+        }
+
+        val isSyntheticKey = peerKey.startsWith("bt-", ignoreCase = true) || peerKey.startsWith("lan-", ignoreCase = true)
+        if (!isSyntheticKey &&
+            peerMap[peerKey] == null &&
+            canAcceptPeer(peerKey) &&
+            rawPacket !is ControlPacket.HeartbeatPacket &&
+            rawPacket !is ControlPacket.HandshakeHelloPacket &&
+            rawPacket !is ControlPacket.HeartbeatBurstPing
+        ) {
+            val base = PeerDeviceState(
+                deviceId = peerKey,
+                deviceName = fallbackName ?: peerKey,
+                batteryPct = 100,
+                tempCelsius = 28.0f,
+                isCharging = false,
+                isBackpackMode = false,
+                activeTransport = transport,
+                lastSeenEpochMs = now
+            )
+            peerMap[peerKey] = enrichPeerWithSavedRecord(base, btAddress)
+            router.publishPeersInternal()
+        }
+
+        return effectivePacket
+    }
+
+    private fun handleHotspotWakePacket(
+        peerKey: String,
+        btAddress: String?,
+        rawPacket: ControlPacket.HotspotWakeCommand
+    ) {
+        if (rawPacket.enableHotspot && !rawPacket.preferredSsid.isNullOrBlank()) {
+            val expectedPeerId = peerKey.takeUnless {
+                it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+            }
+            val savedRecord = expectedPeerId?.let { router.settingsStore.getSavedPeer(it) }
+                ?: btAddress?.let { mac ->
+                    router.settingsStore.savedPeers.value.firstOrNull { it.btMac.equals(mac, ignoreCase = true) }
+                }
+            val effectivePassphrase = rawPacket.preferredPassphrase?.takeIf { it.isNotBlank() }
+                ?: savedRecord?.savedHotspotPassword?.takeIf { it.isNotBlank() }
+
+            if (effectivePassphrase != null) {
+                if (savedRecord != null) {
+                    router.settingsStore.upsertSavedPeer(
+                        savedRecord.copy(
+                            savedHotspotSsid = rawPacket.preferredSsid,
+                            savedHotspotPassword = effectivePassphrase
+                        )
+                    )
+                }
+                router.joinHostHotspotAndConnectTcpInternal(
+                    ssid = rawPacket.preferredSsid,
+                    passphrase = effectivePassphrase,
+                    targetIp = rawPacket.targetIp,
+                    preferredBand = rawPacket.preferredBand,
+                    expectedPeerId = expectedPeerId
+                )
+            } else {
+                router.hotspotWakeController.markPasswordRequiredFromHost(
+                    ssid = rawPacket.preferredSsid,
+                    targetIp = rawPacket.targetIp,
+                    preferredBand = rawPacket.preferredBand
+                )
+                router.refreshHealthInternal("Host Hotspot '${rawPacket.preferredSsid}' active — password required")
+            }
+        } else {
+            if (!rawPacket.enableHotspot || router.settingsStore.hotspotAutoWakeEnabled.value) {
+                val connectedPeers = router.peers.value
+                val allPeersSupport5Ghz = connectedPeers.isEmpty() || connectedPeers.all { it.capabilities.supports5Ghz }
+                router.hotspotWakeController.handleWakeCommand(rawPacket, allPeersSupport5Ghz = allPeersSupport5Ghz)
+            } else {
+                router.refreshHealthInternal("Blocked remote Hotspot Wake (disabled in Settings)")
+            }
+        }
+    }
+
+    private fun handleHotspotPasswordRequest(
+        peerKey: String,
+        rawPacket: ControlPacket.HotspotPasswordRequestPacket
+    ) {
+        val allowed = router.settingsStore.allowHotspotPasswordSharing.value
+        val wakeState = router.hotspotWakeController.state.value
+        val response = if (allowed) {
+            ControlPacket.HotspotPasswordResponsePacket(
+                allowed = true,
+                ssid = wakeState.ssid ?: "SyncBridge-AP",
+                passphrase = wakeState.passphrase.orEmpty(),
+                preferredBand = wakeState.activeBand,
+                targetIp = router.getPrimaryLocalIpv4Internal() ?: "192.168.43.1",
+                reason = "Hotspot credentials shared by Host"
+            )
+        } else {
+            ControlPacket.HotspotPasswordResponsePacket(
+                allowed = false,
+                ssid = null,
+                passphrase = null,
+                preferredBand = wakeState.activeBand,
+                targetIp = null,
+                reason = "Password sharing is OFF in Host Settings. Connect before Backpack Mode or enable sharing on Host."
+            )
+        }
+        router.sendPacket(response, targetDeviceId = peerKey, preferLowPowerBt = true)
+        router.refreshHealthInternal(
+            if (allowed) "Shared Hotspot password with ${rawPacket.requesterName}"
+            else "Denied Hotspot password request from ${rawPacket.requesterName} (sharing OFF)"
+        )
+    }
+
+    private fun handleHotspotPasswordResponse(
+        peerKey: String,
+        btAddress: String?,
+        rawPacket: ControlPacket.HotspotPasswordResponsePacket
+    ) {
+        val expectedPeerId = peerKey.takeUnless {
+            it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+        }
+        if (rawPacket.allowed && !rawPacket.ssid.isNullOrBlank() && !rawPacket.passphrase.isNullOrBlank()) {
+            val savedRecord = expectedPeerId?.let { router.settingsStore.getSavedPeer(it) }
+                ?: btAddress?.let { mac ->
+                    router.settingsStore.savedPeers.value.firstOrNull { it.btMac.equals(mac, ignoreCase = true) }
+                }
+            if (savedRecord != null) {
+                router.settingsStore.upsertSavedPeer(
+                    savedRecord.copy(
+                        savedHotspotSsid = rawPacket.ssid,
+                        savedHotspotPassword = rawPacket.passphrase
+                    )
+                )
+            }
+            router.hotspotWakeController.handlePasswordResponse(rawPacket) { boundTargetIp ->
+                router.connectTcpOverJoinedHotspotInternal(
+                    boundTargetIp = boundTargetIp,
+                    fallbackTargetIp = rawPacket.targetIp,
+                    ssid = rawPacket.ssid,
+                    preferredBand = rawPacket.preferredBand,
+                    expectedPeerId = expectedPeerId
+                )
+            }
+        } else {
+            router.hotspotWakeController.handlePasswordResponse(rawPacket)
+            router.refreshHealthInternal(rawPacket.reason)
+        }
+    }
+
+    fun enrichPeerWithSavedRecord(state: PeerDeviceState, btAddress: String?): PeerDeviceState {
+        val saved = router.settingsStore.getSavedPeer(state.deviceId)
+            ?: btAddress?.let { mac ->
+                router.settingsStore.savedPeers.value.firstOrNull { it.btMac.equals(mac, ignoreCase = true) }
+            }
+        val defaultId = router.settingsStore.defaultPeerId.value
+        val measuredBt = router.signalMonitor.getPeerBtSignalPercent(btAddress ?: state.deviceId)
+        val btPct = when {
+            measuredBt > 0 -> measuredBt
+            state.btSignalPercent > 0 -> state.btSignalPercent
+            else -> router.bluetoothTransport.getPeerBtSignalPercent(btAddress ?: state.deviceId)
+        }
+        return state.copy(
+            isSavedPeer = saved != null,
+            isDefaultPeer = (!defaultId.isNullOrBlank() && defaultId == state.deviceId) || (saved?.isDefault == true),
+            customAliasName = saved?.customName?.takeIf { it.isNotBlank() },
+            hasSimCard = state.hasSimCard || (saved?.hasSimCard == true),
+            btSignalPercent = btPct.coerceIn(0, 100)
+        )
+    }
+
+    fun autoPersistConnectedPeer(
+        peerState: PeerDeviceState,
+        btAddress: String?,
+        sessionAuthToken: String = ""
+    ) {
+        val resolvedBtMac = btAddress?.trim()?.uppercase()
+            ?: router.bluetoothTransport.getPeerMacAddress(peerState.deviceId)
+            ?: router.settingsStore.getSavedPeer(peerState.deviceId)?.btMac
+            ?: ""
+        val existing = router.settingsStore.getSavedPeer(peerState.deviceId)
+        if (resolvedBtMac.isBlank() && existing == null && peerState.ipAddress.isNullOrBlank()) return
+
+        val isFirstSaved = router.settingsStore.savedPeers.value.isEmpty()
+        router.settingsStore.upsertSavedPeer(
+            SavedPeerRecord(
+                deviceId = peerState.deviceId,
+                customName = existing?.customName?.ifBlank { peerState.deviceName } ?: peerState.deviceName,
+                btMac = resolvedBtMac.ifBlank { existing?.btMac.orEmpty() },
+                wifiDirectMac = existing?.wifiDirectMac.orEmpty(),
+                lastIp = peerState.ipAddress ?: existing?.lastIp,
+                isDefault = existing?.isDefault ?: isFirstSaved,
+                savedHotspotSsid = existing?.savedHotspotSsid,
+                savedHotspotPassword = existing?.savedHotspotPassword,
+                hasSimCard = peerState.hasSimCard || (existing?.hasSimCard == true),
+                sessionAuthToken = sessionAuthToken.ifBlank { existing?.sessionAuthToken.orEmpty() }
+            )
+        )
+    }
+
+    private fun mergeAndRemoveStaleEntries(
+        canonicalId: String,
+        peerKey: String,
+        btAddress: String?
+    ): PeerDeviceState? {
+        var existing = peerMap[canonicalId]
+        if (peerKey != canonicalId) {
+            val fromPeerKey = peerMap.remove(peerKey)
+            if (existing == null) existing = fromPeerKey
+        }
+        if (!btAddress.isNullOrBlank()) {
+            val btSynthetic = peerMap.remove("bt-${btAddress.uppercase()}")
+            if (existing == null) existing = btSynthetic
+        }
+        return existing
+    }
+
+    fun pickHigherTransport(a: TransportType?, b: TransportType): TransportType {
+        fun rank(t: TransportType?): Int = when (t) {
+            TransportType.LAN_MDNS -> 5
+            TransportType.HOTSPOT_AP -> 4
+            TransportType.WIFI_DIRECT -> 3
+            TransportType.BLUETOOTH_RFCOMM -> 2
+            TransportType.BLE_GATT -> 1
+            TransportType.NONE, null -> 0
+        }
+        return if (rank(a) >= rank(b) && a != null) a else b
+    }
+
+    companion object {
+        private const val DEDUPLICATION_WINDOW_MS = 5000L
+    }
+}
+
