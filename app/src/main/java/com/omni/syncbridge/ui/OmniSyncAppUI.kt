@@ -80,6 +80,7 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -104,7 +105,9 @@ import com.omni.syncbridge.HotspotBand
 import com.omni.syncbridge.MediaSyncAction
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.R
+import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.TransportType
+import com.omni.syncbridge.network.CompanionInternetVpnService
 import com.omni.syncbridge.security.BankingAppPauseGuard
 import com.omni.syncbridge.service.AudioCaptureForegroundService
 import com.omni.syncbridge.ui.onboarding.PermissionOnboardingScreen
@@ -128,6 +131,7 @@ fun OmniSyncAppUI(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val connectedPeers by viewModel.connectedPeers.collectAsStateWithLifecycle()
+    val pendingVpnIntent by CompanionInternetVpnService.pendingPrepareIntent.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     val isLocalDefaultDialerOrSms by viewModel.isLocalDefaultDialerOrSms.collectAsStateWithLifecycle()
@@ -137,22 +141,56 @@ fun OmniSyncAppUI(
     }
     var showPeerQuickSheet by remember { mutableStateOf(false) }
     var showQrPairingModal by remember { mutableStateOf(false) }
+    var previousConnectedCount by remember { mutableIntStateOf(connectedPeers.size) }
+
+    // Auto-dismiss QR pairing modal when a new peer connects
+    LaunchedEffect(connectedPeers.size) {
+        if (showQrPairingModal && connectedPeers.size > previousConnectedCount) {
+            showQrPairingModal = false
+        }
+        previousConnectedCount = connectedPeers.size
+    }
+
+    val vpnConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        CompanionInternetVpnService.onVpnConsentResult(
+            context = context,
+            granted = result.resultCode == Activity.RESULT_OK
+        )
+    }
+
+    LaunchedEffect(pendingVpnIntent) {
+        val intent = pendingVpnIntent
+        if (intent != null) {
+            runCatching { vpnConsentLauncher.launch(intent) }
+        }
+    }
 
     val activeTargetPeer: PeerDeviceState? = connectedPeers.singleOrNull()
         ?: connectedPeers.find { it.deviceId == uiState.defaultPeerId || it.isDefaultPeer }
     val hasDefaultSavedPeer = uiState.savedPeers.any {
         it.isDefault || (uiState.defaultPeerId.isNotBlank() && it.deviceId == uiState.defaultPeerId)
     }
-    val hasLinkedPeerOrDefault = activeTargetPeer != null || (connectedPeers.isEmpty() && hasDefaultSavedPeer) || isLocalDefaultDialerOrSms
-    val visibleTabs = remember(hasLinkedPeerOrDefault) {
+    val hasLinkedPeerOrDefault = activeTargetPeer != null ||
+        (connectedPeers.isEmpty() && hasDefaultSavedPeer) ||
+        isLocalDefaultDialerOrSms ||
+        uiState.fileExplorer.transferRecords.isNotEmpty()
+
+    val peerHasSim = activeTargetPeer?.capabilities?.hasSimCard
+        ?: uiState.savedPeers.firstOrNull { it.isDefault }?.capabilities?.hasSimCard
+        ?: true
+    val visibleTabs = remember(hasLinkedPeerOrDefault, uiState.topologyMode, peerHasSim, isLocalDefaultDialerOrSms) {
         if (hasLinkedPeerOrDefault) {
-            listOf(
-                PrimaryTab.DEVICES,
-                PrimaryTab.STUDIO,
-                PrimaryTab.COMMS,
-                PrimaryTab.FILES,
-                PrimaryTab.SETTINGS
-            )
+            buildList {
+                add(PrimaryTab.DEVICES)
+                add(PrimaryTab.STUDIO)
+                if (peerHasSim || isLocalDefaultDialerOrSms || uiState.topologyMode != TopologyMode.RECEIVER) {
+                    add(PrimaryTab.COMMS)
+                }
+                add(PrimaryTab.FILES)
+                add(PrimaryTab.SETTINGS)
+            }
         } else {
             listOf(
                 PrimaryTab.DEVICES,
@@ -162,8 +200,8 @@ fun OmniSyncAppUI(
         }
     }
 
-    LaunchedEffect(hasLinkedPeerOrDefault, currentTab, isLocalDefaultDialerOrSms) {
-        if (!hasLinkedPeerOrDefault && !isLocalDefaultDialerOrSms && (currentTab == PrimaryTab.COMMS || currentTab == PrimaryTab.FILES)) {
+    LaunchedEffect(visibleTabs, currentTab) {
+        if (!visibleTabs.contains(currentTab)) {
             currentTab = PrimaryTab.DEVICES
         }
     }
@@ -315,7 +353,7 @@ fun OmniSyncAppUI(
                         }
                     }
 
-                    if (isCallActive && uiState.isCallOverlayDismissed && activeCall != null) {
+                    if (isCallActive && uiState.isCallOverlayDismissed) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer,
                             modifier = Modifier
@@ -329,7 +367,7 @@ fun OmniSyncAppUI(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Active Call: ${activeCall.contactName ?: activeCall.phoneNumber} (${activeCall.state.name})",
+                                    text = "Active Call: ${activeCall?.contactName ?: activeCall?.phoneNumber.orEmpty()} (${activeCall?.state?.name.orEmpty()})",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -361,6 +399,7 @@ fun OmniSyncAppUI(
                             },
                             onStop = {
                                 when {
+                                    uiState.audioEngine.isLiveMicCapturing -> viewModel.stopLiveMicCapture()
                                     uiState.audioEngine.isCapturing -> viewModel.stopSystemAudioCapture()
                                     uiState.audioEngine.isReceiving -> viewModel.toggleSecondaryReceiver()
                                     else -> viewModel.dispatchMediaSyncAction(MediaSyncAction.STOP)
@@ -496,7 +535,6 @@ fun OmniSyncAppUI(
                                 }
 
                                 if (isExpanded) {
-                                    // Tablet / Desktop: 38% Left Devices List | 62% Right Device Workspace
                                     val detailPeerId = selectedWorkspacePeerId
                                         ?: connectedPeers.firstOrNull { it.isDefaultPeer }?.deviceId
                                         ?: connectedPeers.firstOrNull()?.deviceId
@@ -531,6 +569,7 @@ fun OmniSyncAppUI(
                                                     }
                                                 },
                                                 onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
+                                                onConnectLanPeer = { viewModel.connectLanPeer(it) },
                                                 onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
                                                 onOpenBatteryOptimizationSettings = openBattery,
                                                 onOpenHotspotSettings = openHotspot,
@@ -577,7 +616,6 @@ fun OmniSyncAppUI(
                                         }
                                     }
                                 } else if (selectedWorkspacePeerId != null) {
-                                    // Phone Full-Screen Dedicated Device Workspace (main NavigationBar hidden)
                                     WorkspacePaneForPeer(
                                         peerId = selectedWorkspacePeerId,
                                         uiState = uiState,
@@ -608,6 +646,7 @@ fun OmniSyncAppUI(
                                             }
                                         },
                                         onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
+                                        onConnectLanPeer = { viewModel.connectLanPeer(it) },
                                         onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
                                         onOpenBatteryOptimizationSettings = openBattery,
                                         onOpenHotspotSettings = openHotspot,
@@ -633,6 +672,10 @@ fun OmniSyncAppUI(
                                 localDeviceId = uiState.localNode.deviceId,
                                 localDeviceName = uiState.localNode.deviceName,
                                 isHubRole = uiState.isHubRole,
+                                topologyMode = uiState.topologyMode,
+                                allowReceiverStudioBroadcast = uiState.allowReceiverStudioBroadcast,
+                                localSpeakerMonitorEnabled = uiState.localSpeakerMonitorEnabled,
+                                autoPlayOpenGroupAudio = uiState.autoPlayOpenGroupAudio,
                                 isExpanded = isExpanded,
                                 exoPlayer = viewModel.getExoPlayerOrNull(),
                                 onRequestMediaProjection = {
@@ -680,6 +723,21 @@ fun OmniSyncAppUI(
                                         groupPassword = password
                                     )
                                 },
+                                onCreateNamedBroadcastGroup = { streamType, peerIds, isLocked, password, groupName ->
+                                    viewModel.createStudioBroadcastGroup(
+                                        streamType = streamType,
+                                        targetPeerIds = peerIds,
+                                        isPasswordProtected = isLocked,
+                                        groupPassword = password,
+                                        customGroupName = groupName
+                                    )
+                                },
+                                onRenameBroadcastGroup = { newName ->
+                                    viewModel.renameStudioBroadcastGroup(newName)
+                                },
+                                onLeaveOrCloseGroup = {
+                                    viewModel.leaveOrCloseBroadcastGroup()
+                                },
                                 onRespondToGroupInvite = { accepted ->
                                     viewModel.respondToStudioGroupInvite(accepted)
                                 },
@@ -688,6 +746,21 @@ fun OmniSyncAppUI(
                                 },
                                 onToggleSpeakerMember = { peerId, enabled ->
                                     viewModel.toggleGroupMemberAudio(peerId, enabled)
+                                },
+                                onSetSpeakerVolume = { peerId, volume ->
+                                    viewModel.setGroupMemberVolume(peerId, volume)
+                                },
+                                onSetSpeakerPosition = { peerId, position ->
+                                    viewModel.setGroupMemberPosition(peerId, position)
+                                },
+                                onApplyAutoSurround = {
+                                    viewModel.applyAutoSurroundLayout()
+                                },
+                                onUpdateSpatialStagePosition = { x, y ->
+                                    viewModel.setSpatialSourcePosition(x, y)
+                                },
+                                onToggle8dOrbit = { enabled ->
+                                    viewModel.set8dOrbitEnabled(enabled)
                                 },
                                 onDispatchMediaAction = { viewModel.dispatchMediaSyncAction(it) },
                                 onSeekToPositionMs = { viewModel.seekToPositionMs(it) },
@@ -699,17 +772,28 @@ fun OmniSyncAppUI(
                                 onSetSpeakerDelayMs = { viewModel.setMasterSpeakerDelayMs(it) },
                                 onSetPeerSpeakerDelayMs = { peerId, delayMs ->
                                     viewModel.setPerDeviceAcousticOffsetMs(peerId, delayMs)
-                                }
+                                },
+                                onSetLocalSpeakerMonitor = { viewModel.setLocalSpeakerMonitorEnabled(it) },
+                                onSetAudioQualityPreset = { viewModel.setAudioQualityPreset(it) },
+                                onSetAudioEqPreset = { viewModel.setAudioEqPreset(it) },
+                                onSetMicGainBoostDb = { viewModel.setMicGainBoostDb(it) },
+                                onSetAllowReceiverBroadcast = { viewModel.setAllowReceiverStudioBroadcast(it) },
+                                onSetAutoPlayOpenGroupAudio = { viewModel.setAutoPlayOpenGroupAudio(it) }
                             )
 
                             PrimaryTab.COMMS -> {
                                 val activePeer = activeTargetPeer
                                     ?: connectedPeers.firstOrNull { it.isDefaultPeer }
                                     ?: connectedPeers.firstOrNull()
+                                val savedDefaultPeer = uiState.savedPeers.firstOrNull { it.isDefault }
+                                    ?: uiState.savedPeers.firstOrNull()
                                 val peerLabel = activePeer?.customAliasName?.takeIf { it.isNotBlank() }
                                     ?: activePeer?.deviceName
-                                    ?: uiState.savedPeers.firstOrNull { it.isDefault }?.customName
+                                    ?: savedDefaultPeer?.customName
                                     ?: "SIM Host"
+                                val simSlotLabels = activePeer?.capabilities?.simSlotLabels?.takeIf { it.isNotEmpty() }
+                                    ?: savedDefaultPeer?.capabilities?.simSlotLabels?.takeIf { it.isNotEmpty() }
+                                    ?: uiState.localNode.capabilities.simSlotLabels
                                 CommsHubScreen(
                                     callState = uiState.callBridge,
                                     personalData = uiState.personalData,
@@ -717,9 +801,15 @@ fun OmniSyncAppUI(
                                     isExpanded = isExpanded,
                                     dismissedCapabilityNotice = uiState.dismissedCommsCapabilityNotice,
                                     onDismissCapabilityNotice = { viewModel.dismissCommsCapabilityNotice() },
-                                    onDialNumber = { viewModel.dialFromCompanion(it) },
+                                    onDialNumber = { viewModel.dialFromCompanion(it, uiState.preferredOutgoingSimSlot) },
                                     onSendSms = { addr, body, threadId ->
-                                        viewModel.sendSmsReply(addr, body, threadId)
+                                        viewModel.sendSmsReply(addr, body, threadId, uiState.preferredOutgoingSimSlot)
+                                    },
+                                    onDialNumberWithSim = { number, simSlot ->
+                                        viewModel.dialFromCompanion(number, simSlot)
+                                    },
+                                    onSendSmsWithSim = { addr, body, threadId, simSlot ->
+                                        viewModel.sendSmsReply(addr, body, threadId, simSlot)
                                     },
                                     onSelectSmsThread = { threadId, address ->
                                         viewModel.loadSmsThreadMessages(threadId, address)
@@ -732,16 +822,25 @@ fun OmniSyncAppUI(
                                     activeCommsSource = activeCommsSource,
                                     isLocalDefaultDialerOrSms = isLocalDefaultDialerOrSms,
                                     topologyMode = uiState.topologyMode,
-                                    onSelectCommsSource = { viewModel.setActiveCommsSource(it) }
+                                    onSelectCommsSource = { viewModel.setActiveCommsSource(it) },
+                                    simSlotLabels = simSlotLabels,
+                                    preferredSimSlot = uiState.preferredOutgoingSimSlot,
+                                    onSelectPreferredSimSlot = { viewModel.setPreferredOutgoingSimSlot(it) }
                                 )
                             }
 
                             PrimaryTab.FILES -> FileExplorerScreen(
-                                fileState = uiState.fileExplorer,
+                                fileState = uiState.fileExplorer.copy(
+                                    requireFileAcceptConfirmation = uiState.requireFileAcceptConfirmation
+                                ),
                                 peers = connectedPeers,
                                 isExpanded = isExpanded,
                                 exoPlayer = viewModel.getRemoteStreamExoPlayer(),
                                 playbackProgressFraction = uiState.audioEngine.playbackProgressFraction,
+                                onToggleRequireFileAcceptConfirmation = { viewModel.setRequireFileAcceptConfirmation(it) },
+                                onApproveIncomingTransfer = { viewModel.approveIncomingFileTransfer(it) },
+                                onCancelOrRemoveTransfer = { viewModel.cancelOrRemoveFileTransfer(it) },
+                                onClearCompletedTransfers = { viewModel.clearCompletedFileTransfers() },
                                 onRefreshDirectory = {
                                     viewModel.navigateRemotePath(uiState.fileExplorer.currentPath)
                                 },
@@ -795,7 +894,20 @@ fun OmniSyncAppUI(
                                 onDeveloperDiagnosticsChange = { viewModel.setDeveloperDiagnosticsEnabled(it) },
                                 onSelectPacketKind = { viewModel.inspectPacket(it) },
                                 onRequestRuntimePermissions = {
-                                    runtimePermissionsLauncher.launch(viewModel.runtimePermissionsToRequest())
+                                    val missing = viewModel.runtimePermissionsToRequest()
+                                    if (missing.isNotEmpty()) {
+                                        runtimePermissionsLauncher.launch(missing)
+                                    } else {
+                                        viewModel.refreshSystemStatus()
+                                    }
+                                },
+                                onRequestCapabilityPermissions = { capId ->
+                                    val perms = viewModel.permissionsForCapability(capId)
+                                    if (perms.isNotEmpty()) {
+                                        runtimePermissionsLauncher.launch(perms)
+                                    } else {
+                                        viewModel.refreshSystemStatus()
+                                    }
                                 },
                                 onRefreshReadiness = { viewModel.refreshSystemStatus() },
                                 onLoadNotificationApps = { viewModel.loadInstalledAppsForNotifications() },
@@ -808,6 +920,21 @@ fun OmniSyncAppUI(
                                 },
                                 onPauseForBankingAppsChange = { enabled ->
                                     viewModel.setPauseForBankingAppsEnabled(enabled)
+                                },
+                                onAllowReceiverStudioBroadcastChange = { allowed ->
+                                    viewModel.setAllowReceiverStudioBroadcast(allowed)
+                                },
+                                onAutoCopyIncomingOtpChange = { enabled ->
+                                    viewModel.setAutoCopyIncomingOtp(enabled)
+                                },
+                                onTwoWayNotificationDismissSyncChange = { enabled ->
+                                    viewModel.setTwoWayNotificationDismissSync(enabled)
+                                },
+                                onRequireFileAcceptConfirmationChange = { required ->
+                                    viewModel.setRequireFileAcceptConfirmation(required)
+                                },
+                                onAutoPlayOpenGroupAudioChange = { enabled ->
+                                    viewModel.setAutoPlayOpenGroupAudio(enabled)
                                 }
                             )
                         }
@@ -818,7 +945,7 @@ fun OmniSyncAppUI(
 
         if (showQrPairingModal) {
             QrPairingModal(
-                localPayload = viewModel.buildLocalQrPairingPayload(),
+                localPayload = uiState.localQrPairingPayload ?: viewModel.buildLocalQrPairingPayload(),
                 isScanningCamera = uiState.isQrCameraScanning,
                 scanStatus = uiState.qrScanStatus,
                 onStartCameraScan = { viewModel.startCameraQrScanner() },
@@ -895,7 +1022,6 @@ fun OmniSyncAppUI(
             )
         }
 
-        // Pre-Connection Permission Diff Bottom Sheet
         val preConnectScope = uiState.preConnectScope
         if (uiState.missingPreConnectItems.isNotEmpty() && preConnectScope != null) {
             PreConnectPermissionSheet(
@@ -907,7 +1033,6 @@ fun OmniSyncAppUI(
             )
         }
 
-        // Full-Screen Pitch-Black AMOLED Backpack Lock Mode when Local Backpack Mode is active
         if (uiState.backpackScopeMode == BackpackScopeMode.LOCAL || uiState.localNode.isBackpackMode) {
             BackpackLockOverlay(
                 batteryPercent = uiState.localNode.batteryPct,
@@ -932,8 +1057,6 @@ private fun UltraSlimTopAppBar(
     onOpenPeerQuickSheet: () -> Unit,
     onQuickBackpackToggle: () -> Unit
 ) {
-    // Only show a single peer's battery/temperature in the top bar when 1 device is connected
-    // or a specific default peer is selected. Never show local host battery %.
     val singleOrDefaultPeer: PeerDeviceState? = remember(peers, defaultPeerId) {
         peers.singleOrNull()
             ?: peers.find { it.deviceId == defaultPeerId || it.isDefaultPeer }
@@ -943,11 +1066,11 @@ private fun UltraSlimTopAppBar(
             activeTransport == TransportType.HOTSPOT_AP ||
                 activeTransport == TransportType.WIFI_DIRECT ||
                 activeTransport == TransportType.LAN_MDNS
-            ) -> Color(0xFF22C55E) // Green = Connected via Wi-Fi / Hotspot
+            ) -> Color(0xFF22C55E)
         peers.isNotEmpty() ||
             activeTransport == TransportType.BLUETOOTH_RFCOMM ||
-            activeTransport == TransportType.BLE_GATT -> Color(0xFF3B82F6) // Blue = Bluetooth Connected
-        else -> MaterialTheme.colorScheme.outline // Grey = Standby
+            activeTransport == TransportType.BLE_GATT -> Color(0xFF3B82F6)
+        else -> MaterialTheme.colorScheme.outline
     }
 
     TopAppBar(
@@ -1427,19 +1550,28 @@ private fun WorkspacePaneForPeer(
     val peerNotifications = workspace.mirroredNotifications.filter {
         it.sourceDeviceId == peerId
     }
+    val peerTransfers = uiState.fileExplorer.transferRecords.filter {
+        it.peerId == peerId || it.peerId.isBlank() || it.peerId == "remote"
+    }
 
     DeviceWorkspaceScreen(
         peerId = peerId,
         peer = peer,
         savedPeer = savedPeer,
         isHubRole = uiState.isHubRole,
+        topologyMode = uiState.topologyMode,
         health = uiState.transportHealth,
         hotspotState = uiState.transportHealth.hotspotWakeState,
         allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
+        allowReceiverStudioBroadcast = uiState.allowReceiverStudioBroadcast,
+        selectedSimSlotIndex = uiState.preferredOutgoingSimSlot,
         callState = uiState.callBridge,
         personalData = workspace.personalData,
         dismissedCommsCapabilityNotice = uiState.dismissedCommsCapabilityNotice,
-        fileState = workspace.fileState,
+        fileState = workspace.fileState.copy(
+            transferRecords = peerTransfers,
+            requireFileAcceptConfirmation = uiState.requireFileAcceptConfirmation
+        ),
         peers = connectedPeers,
         exoPlayer = viewModel.getRemoteStreamExoPlayer(),
         playbackProgressFraction = uiState.audioEngine.playbackProgressFraction,
@@ -1448,14 +1580,15 @@ private fun WorkspacePaneForPeer(
         showBackButton = showBackButton,
         onBack = onBack,
         onDismissCommsNotice = { viewModel.dismissCommsCapabilityNotice() },
-        onDialNumber = { num -> viewModel.dialNumberForPeer(peerId, num) },
-        onSendSms = { addr, body, threadId -> viewModel.sendSmsForPeer(peerId, addr, body, threadId) },
+        onDialNumber = { num -> viewModel.dialNumberForPeer(peerId, num, uiState.preferredOutgoingSimSlot) },
+        onSendSms = { addr, body, threadId -> viewModel.sendSmsForPeer(peerId, addr, body, threadId, uiState.preferredOutgoingSimSlot) },
         onSelectSmsThread = { threadId, addr -> viewModel.selectSmsThreadForPeer(peerId, threadId, addr) },
         onSyncContacts = { viewModel.syncContactsForPeer(peerId) },
         onSyncCallHistory = { viewModel.syncCallHistoryForPeer(peerId) },
         onSyncSmsThreads = { viewModel.syncSmsThreadsForPeer(peerId) },
         onLoadOlderCommsPage = { scope -> viewModel.loadOlderCommsPage(scope) },
         onCopyOtp = { viewModel.copyOtpToClipboard(it) },
+        onSelectSimSlotIndex = { viewModel.setPreferredOutgoingSimSlot(it) },
         onRefreshDirectory = { viewModel.openDirectoryForPeer(peerId, workspace.currentDirectoryPath) },
         onOpenDirectory = { path -> viewModel.openDirectoryForPeer(peerId, path) },
         onNavigateUp = {
@@ -1468,6 +1601,10 @@ private fun WorkspacePaneForPeer(
         onCloseStreamEntry = { viewModel.clearRemoteMediaStream() },
         onDownloadEntry = { entry -> viewModel.downloadEntryForPeer(peerId, entry) },
         onRequestUploadFile = onRequestUploadFile,
+        onToggleRequireFileAcceptConfirmation = { viewModel.setRequireFileAcceptConfirmation(it) },
+        onApproveIncomingTransfer = { viewModel.approveIncomingFileTransfer(it) },
+        onCancelOrRemoveTransfer = { viewModel.cancelOrRemoveFileTransfer(it) },
+        onClearCompletedTransfers = { viewModel.clearCompletedFileTransfers() },
         onTriggerTransportElevation = {
             val wokeViaBt = viewModel.wakeRemoteHotspotViaBluetooth(targetPeerKey = peerId)
             if (!wokeViaBt) {
@@ -1495,6 +1632,7 @@ private fun WorkspacePaneForPeer(
         onToggleBtOnHotspot = { enabled -> viewModel.setBluetoothEnabledWhileOnHotspot(enabled, peerId) },
         onToggleRemoteBackpackMode = { enabled -> viewModel.toggleRemoteBackpackMode(peerId, enabled) },
         onSetAllowHotspotPasswordSharing = { allowed -> viewModel.setAllowHotspotPasswordSharing(allowed) },
+        onSetAllowReceiverStudioBroadcast = { allowed -> viewModel.setAllowReceiverStudioBroadcast(allowed) },
         onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(peerId) },
         onRenamePeer = { alias -> viewModel.renameSavedPeer(peerId, alias) },
         onDisconnectKeepSaved = { viewModel.disconnectPeerKeepSaved(peerId) },

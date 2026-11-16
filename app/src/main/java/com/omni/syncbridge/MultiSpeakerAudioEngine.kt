@@ -4,7 +4,9 @@ import android.content.Context
 import android.media.projection.MediaProjection
 import android.net.Uri
 import androidx.media3.exoplayer.ExoPlayer
+import com.omni.syncbridge.audio.AdaptiveSyncTuner
 import com.omni.syncbridge.audio.LiveMicAndSystemCaptureEngine
+import com.omni.syncbridge.audio.SpatialMixer
 import com.omni.syncbridge.audio.StudioGroupCoordinator
 import com.omni.syncbridge.audio.SynchronizedMediaPlayerController
 import com.omni.syncbridge.audio.UdpAndBtAudioTransport
@@ -14,13 +16,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.cos
+import kotlin.math.sin
 
 enum class AudioTransportMode {
     IDLE,
@@ -48,18 +54,28 @@ data class AudioEngineState(
     val isLocalVideoStream: Boolean = false,
     val isClockSyncing: Boolean = false,
     val activeGroupId: String? = null,
+    val groupName: String = "",
     val activeStreamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO,
     val isGroupPasswordProtected: Boolean = false,
     val groupPassword: String = "",
     val invitedGroupPeerIds: Set<String> = emptySet(),
     val joinedGroupMemberIds: Set<String> = emptySet(),
     val mutedGroupMemberIds: Set<String> = emptySet(),
+    val speakerConfigs: Map<String, SpeakerConfig> = emptyMap(),
+    val ongoingGroups: List<StudioGroupSummary> = emptyList(),
+    val spatialSourceX: Float = 0f,
+    val spatialSourceY: Float = 0f,
+    val is8dOrbitEnabled: Boolean = false,
+    val localSpeakerMonitorEnabled: Boolean = true,
+    val audioQualityPreset: AudioQualityPreset = AudioQualityPreset.LOSSLESS_48KHZ,
+    val audioEqPreset: AudioEqPreset = AudioEqPreset.FLAT,
+    val micGainBoostDb: Float = 0f,
     val incomingGroupInvite: ControlPacket.StudioGroupInvitePacket? = null,
     val activeTransportMode: AudioTransportMode = AudioTransportMode.IDLE,
     val syncedClockOffsetMs: Long = 0L,
     val bestRttMs: Long = 0L,
-    val masterSpeakerDelayMs: Long = 120L,
-    val actionDelayMs: Long = 200L,
+    val masterSpeakerDelayMs: Long = 45L,
+    val actionDelayMs: Long = 60L,
     val perDeviceOffsetsMs: Map<String, Long> = emptyMap(),
     val peerClockResults: Map<String, PeerClockSyncResult> = emptyMap(),
     val expectedReadyPeerIds: Set<String> = emptySet(),
@@ -86,6 +102,8 @@ data class AudioEngineState(
         AudioTransportMode.BLUETOOTH_RFCOMM_MONO16 -> "BT RFCOMM 16kHz Mono"
         AudioTransportMode.IDLE -> statusMessage
     }
+    val connectionLatencyHint: String
+        get() = AdaptiveSyncTuner.buildConnectionLatencyHint(activeTransportMode, bestRttMs)
     val peerClockMetrics: Map<String, PeerClockSyncResult> get() = peerClockResults
     val transmittedFrames: Long get() = txFramesSent
     val receivedFrames: Long get() = rxFramesPlayed
@@ -142,13 +160,6 @@ class SenderAudioRingBuffer(capacityFrames: Int = 64) {
     fun size(): Int = synchronized(lock) { queue.size }
 }
 
-/**
- * Modular MultiSpeakerAudioEngine facade delegating to:
- * - [StudioGroupCoordinator]: Group lifecycle and member mute commands
- * - [LiveMicAndSystemCaptureEngine]: 48kHz Stereo / Mono-fallback live mic & MediaProjection system capture
- * - [UdpAndBtAudioTransport]: UDP multicast 239.255.45.56 + BT RFCOMM streaming and NTP 5-ping time sync
- * - [SynchronizedMediaPlayerController]: Unified ExoPlayer HTTP 206 streaming and drift correction
- */
 class MultiSpeakerAudioEngine(
     private val context: Context,
     private val localDeviceId: String,
@@ -166,6 +177,7 @@ class MultiSpeakerAudioEngine(
     private var engineEnabled: Boolean = true
 
     private var routerEventsJob: Job? = null
+    private var orbit8dJob: Job? = null
 
     private inline fun updateState(transform: AudioEngineState.() -> AudioEngineState) {
         _state.value = _state.value.transform()
@@ -177,12 +189,20 @@ class MultiSpeakerAudioEngine(
         getSyncedTimeMs = { transport.getSyncedTimeMs() },
         stateReader = { _state.value },
         stateUpdater = { updateState(it) },
-        onLocalMuteChanged = { isMuted ->
-            captureEngine.setLocalMonitorMuted(isMuted)
-            playerController.setPlayerVolume(if (isMuted) 0f else 1f)
-            transport.setReceiverTrackVolume(if (isMuted) 0f else 1f)
+        onLocalSpeakerConfigChanged = { cfg ->
+            val effectiveVol = if (cfg.isMuted || (!_state.value.localSpeakerMonitorEnabled && _state.value.activeGroupId != null && !_state.value.isReceiving)) {
+                0f
+            } else {
+                cfg.volume.coerceIn(0f, 1f)
+            }
+            captureEngine.setLocalMonitorMuted(cfg.isMuted || !_state.value.localSpeakerMonitorEnabled)
+            playerController.setPlayerVolume(effectiveVol)
+            transport.setReceiverTrackVolume(effectiveVol)
         },
-        onStartSecondaryReceiverRequested = { transport.startSecondaryReceiver(engineEnabled) },
+        onStartSecondaryReceiverRequested = {
+            transport.startSecondaryReceiver(engineEnabled)
+            transport.clockSyncController.startPeriodicClockSync(scope)
+        },
         onPushLoadUrlToPeer = { peerId, proxyUrl -> playerController.pushLoadUrlToPeer(peerId, proxyUrl) },
         onAllPeersReady = { cmd -> playerController.onAllPeersReadyStartPlayback(cmd) }
     )
@@ -243,6 +263,8 @@ class MultiSpeakerAudioEngine(
     fun setEngineEnabled(enabled: Boolean) {
         engineEnabled = enabled
         if (!enabled) {
+            set8dOrbitEnabled(false)
+            transport.clockSyncController.stopPeriodicClockSync()
             captureEngine.stopSystemAudioCapture()
             captureEngine.stopLiveMicCapture()
             transport.stopReceiverPipeline()
@@ -263,49 +285,184 @@ class MultiSpeakerAudioEngine(
         }
     }
 
+    fun setLocalSpeakerMonitorEnabled(enabled: Boolean) {
+        updateState {
+            copy(
+                localSpeakerMonitorEnabled = enabled,
+                statusMessage = if (enabled) "Host local speaker monitor ON" else "Host local speaker muted (streaming to receivers only)"
+            )
+        }
+        val localCfg = groupCoordinator.getLocalSpeakerConfig()
+        captureEngine.setLocalMonitorMuted(!enabled || localCfg.isMuted)
+        playerController.setPlayerVolume(if (enabled && !localCfg.isMuted) localCfg.volume else 0f)
+    }
+
+    fun setAudioQualityPreset(preset: AudioQualityPreset) {
+        updateState {
+            copy(
+                audioQualityPreset = preset,
+                statusMessage = "Stream quality: ${preset.label}"
+            )
+        }
+    }
+
+    fun setAudioEqPreset(preset: AudioEqPreset) {
+        transport.mixerRuntimeState.eqPreset = preset
+        updateState {
+            copy(
+                audioEqPreset = preset,
+                statusMessage = "Acoustic EQ: ${preset.label}"
+            )
+        }
+    }
+
+    fun setMicGainBoostDb(boostDb: Float) {
+        val clamped = boostDb.coerceIn(0f, 12f)
+        updateState {
+            copy(
+                micGainBoostDb = clamped,
+                statusMessage = "Live Mic Gain Boost: +${String.format("%.1f", clamped)} dB"
+            )
+        }
+    }
+
     fun getSyncedTimeMs(): Long = transport.getSyncedTimeMs()
+
+    fun generateDefaultGroupName12Hr(): String = groupCoordinator.generateDefaultGroupName12Hr()
 
     fun createStudioBroadcastGroup(
         streamType: StudioStreamType,
         mediaTitle: String? = _state.value.currentMediaTitle,
         targetPeerIds: Set<String>? = null,
         isPasswordProtected: Boolean = false,
-        groupPassword: String = ""
-    ): String = groupCoordinator.createBroadcastGroup(
-        streamType = streamType,
-        mediaTitle = mediaTitle,
-        targetPeerIds = targetPeerIds,
-        isPasswordProtected = isPasswordProtected,
-        groupPassword = groupPassword
-    )
+        groupPassword: String = "",
+        customGroupName: String? = null
+    ): String {
+        val id = groupCoordinator.createBroadcastGroup(
+            streamType = streamType,
+            mediaTitle = mediaTitle,
+            targetPeerIds = targetPeerIds,
+            isPasswordProtected = isPasswordProtected,
+            groupPassword = groupPassword,
+            customGroupName = customGroupName
+        )
+        scope.launch { syncClocksWithPeers() }
+        transport.clockSyncController.startPeriodicClockSync(scope)
+        return id
+    }
 
     fun createBroadcastGroup(
         streamType: StudioStreamType,
         mediaTitle: String? = _state.value.currentMediaTitle,
         targetPeerIds: Set<String>? = null,
         isPasswordProtected: Boolean = false,
-        groupPassword: String = ""
-    ): String = groupCoordinator.createBroadcastGroup(
+        groupPassword: String = "",
+        customGroupName: String? = null
+    ): String = createStudioBroadcastGroup(
         streamType = streamType,
         mediaTitle = mediaTitle,
         targetPeerIds = targetPeerIds,
         isPasswordProtected = isPasswordProtected,
-        groupPassword = groupPassword
+        groupPassword = groupPassword,
+        customGroupName = customGroupName
     )
 
-    fun leaveOrCloseBroadcastGroup() = groupCoordinator.leaveOrCloseBroadcastGroup()
-    fun handleIncomingStudioGroupInvite(invite: ControlPacket.StudioGroupInvitePacket) = groupCoordinator.handleIncomingStudioGroupInvite(invite, engineEnabled)
-    fun respondToStudioGroupInvite(accept: Boolean, enteredPassword: String = ""): Boolean =
-        groupCoordinator.respondToStudioGroupInvite(accept, enteredPassword)
-    fun handleIncomingStudioGroupJoinResponse(response: ControlPacket.StudioGroupJoinResponsePacket) = groupCoordinator.handleIncomingStudioGroupJoinResponse(response)
-    fun onConnectedPeersUpdated(connectedPeerIds: Set<String>) = groupCoordinator.onConnectedPeersUpdated(connectedPeerIds)
-    fun setGroupMemberActive(peerId: String, active: Boolean) = groupCoordinator.setGroupMemberMuted(peerId, isMuted = !active)
-    fun setGroupMemberMuted(peerId: String, isMuted: Boolean) = groupCoordinator.setGroupMemberMuted(peerId, isMuted)
-    fun handleIncomingMemberMuteCommand(command: ControlPacket.StudioMemberMuteCommand) = groupCoordinator.handleIncomingMemberMuteCommand(command)
+    fun renameBroadcastGroup(newName: String) = groupCoordinator.renameBroadcastGroup(newName)
+    fun handleIncomingStudioGroupUpdate(packet: ControlPacket.StudioGroupUpdatePacket) =
+        groupCoordinator.handleIncomingStudioGroupUpdate(packet)
+    fun leaveOrCloseBroadcastGroup() {
+        transport.clockSyncController.stopPeriodicClockSync()
+        groupCoordinator.leaveOrCloseBroadcastGroup()
+    }
+    fun handleIncomingStudioGroupInvite(invite: ControlPacket.StudioGroupInvitePacket) =
+        groupCoordinator.handleIncomingStudioGroupInvite(invite, engineEnabled)
+    fun respondToStudioGroupInvite(
+        accept: Boolean,
+        enteredPassword: String = "",
+        targetGroupId: String? = null
+    ): Boolean {
+        val ok = groupCoordinator.respondToStudioGroupInvite(accept, enteredPassword, targetGroupId)
+        if (ok && accept) {
+            scope.launch { syncClocksWithPeers() }
+            transport.clockSyncController.startPeriodicClockSync(scope)
+        }
+        return ok
+    }
+    fun handleIncomingStudioGroupJoinResponse(response: ControlPacket.StudioGroupJoinResponsePacket) =
+        groupCoordinator.handleIncomingStudioGroupJoinResponse(response)
+    fun onConnectedPeersUpdated(connectedPeerIds: Set<String>) =
+        groupCoordinator.onConnectedPeersUpdated(connectedPeerIds)
+
+    fun setGroupMemberActive(peerId: String, active: Boolean) =
+        groupCoordinator.setGroupMemberMuted(peerId, isMuted = !active)
+    fun setGroupMemberMuted(peerId: String, isMuted: Boolean) =
+        groupCoordinator.setGroupMemberMuted(peerId, isMuted)
+    fun setGroupMemberVolume(peerId: String, volume: Float) =
+        groupCoordinator.setGroupMemberVolume(peerId, volume)
+    fun setGroupMemberPosition(peerId: String, position: SpeakerPosition) =
+        groupCoordinator.setGroupMemberPosition(peerId, position)
+    fun applyAutoSurroundLayout() = groupCoordinator.applyAutoSurroundLayout()
+    fun handleIncomingSpeakerConfigCommand(command: ControlPacket.StudioSpeakerConfigCommand) =
+        groupCoordinator.handleIncomingSpeakerConfigCommand(command)
+    fun handleIncomingMemberMuteCommand(command: ControlPacket.StudioMemberMuteCommand) =
+        groupCoordinator.handleIncomingMemberMuteCommand(command)
+
+    /**
+     * Updates the BeatSync 2D Virtual Room Stage source coordinates `(-1f..1f)` and dynamically
+     * scales the effective output gain of every connected speaker in the room without overwriting
+     * the user's manual per-device slider setting.
+     */
+    fun setSpatialSourcePosition(x: Float, y: Float) {
+        val cx = x.coerceIn(-1f, 1f)
+        val cy = y.coerceIn(-1f, 1f)
+        updateState { copy(spatialSourceX = cx, spatialSourceY = cy) }
+
+        val peers = routerProvider()?.peers?.value.orEmpty()
+        val allIds = listOf(localDeviceId) + peers.map { it.deviceId }.filter { it != localDeviceId }
+        allIds.forEachIndexed { idx, id ->
+            val stageGain = if (cx == 0f && cy == 0f) 1f else SpatialMixer.computeSpatialStageGain(idx, allIds.size, cx, cy)
+            if (id == localDeviceId) {
+                transport.mixerRuntimeState.spatialStageMultiplier = stageGain
+                val baseVol = groupCoordinator.getLocalSpeakerConfig().volume
+                playerController.setPlayerVolume((baseVol * stageGain).coerceIn(0f, 1f))
+            } else {
+                groupCoordinator.applySpatialStageGainToPeer(id, stageGain)
+            }
+        }
+    }
+
+    /**
+     * Toggles BeatSync-style 8D Rotating Audio Orbit around all connected speakers in the room.
+     */
+    fun set8dOrbitEnabled(enabled: Boolean) {
+        orbit8dJob?.cancel()
+        orbit8dJob = null
+        updateState {
+            copy(
+                is8dOrbitEnabled = enabled,
+                statusMessage = if (enabled) "8D Spatial Orbit Active — rotating sound around devices" else "8D Spatial Orbit stopped"
+            )
+        }
+        if (enabled) {
+            orbit8dJob = scope.launch {
+                var angleDeg = 0.0
+                while (isActive && _state.value.is8dOrbitEnabled) {
+                    val rad = Math.toRadians(angleDeg)
+                    val sx = (cos(rad) * 0.72).toFloat()
+                    val sy = (sin(rad) * 0.72).toFloat()
+                    setSpatialSourcePosition(sx, sy)
+                    angleDeg = (angleDeg + 9.0) % 360.0
+                    delay(180L)
+                }
+            }
+        } else {
+            setSpatialSourcePosition(0f, 0f)
+        }
+    }
 
     fun startSystemAudioCapture(mediaProjection: MediaProjection): Boolean = captureEngine.startSystemAudioCapture(mediaProjection, engineEnabled)
     fun stopSystemAudioCapture() = captureEngine.stopSystemAudioCapture()
-    fun startLiveMicCapture(enableLocalMonitor: Boolean = true): Boolean = captureEngine.startLiveMicCapture(enableLocalMonitor, engineEnabled)
+    fun startLiveMicCapture(enableLocalMonitor: Boolean = _state.value.localSpeakerMonitorEnabled): Boolean = captureEngine.startLiveMicCapture(enableLocalMonitor, engineEnabled)
     fun stopLiveMicCapture() = captureEngine.stopLiveMicCapture()
     fun setLocalMonitorMuted(muted: Boolean) = captureEngine.setLocalMonitorMuted(muted)
 
@@ -333,13 +490,15 @@ class MultiSpeakerAudioEngine(
     fun seekToExactPositionMs(positionMs: Long): ControlPacket.MediaSyncCommand = playerController.seekToExactPositionMs(positionMs)
     fun skipForward10s(): ControlPacket.MediaSyncCommand = playerController.skipForward10s()
     fun skipBackward10s(): ControlPacket.MediaSyncCommand = playerController.skipBackward10s()
-    fun dispatchMediaSyncCommand(action: MediaSyncAction, mediaPositionMs: Long = 0L, mediaUrl: String? = null, mediaTitle: String? = null): ControlPacket.MediaSyncCommand =
+    fun dispatchMediaSyncCommand(action: MediaSyncAction, mediaPositionMs: Long = -1L, mediaUrl: String? = null, mediaTitle: String? = null): ControlPacket.MediaSyncCommand =
         playerController.dispatchMediaSyncCommand(action, mediaPositionMs, mediaUrl, mediaTitle)
     fun handleIncomingMediaSyncCommand(command: ControlPacket.MediaSyncCommand) = playerController.handleIncomingMediaSyncCommand(command, engineEnabled)
     fun checkAndCorrectPlayerDrift(player: ExoPlayer, expectedSyncedPos: Long): Boolean = playerController.checkAndCorrectPlayerDrift(player, expectedSyncedPos)
 
     fun release() {
+        orbit8dJob?.cancel()
         routerEventsJob?.cancel()
+        transport.clockSyncController.stopPeriodicClockSync()
         captureEngine.stopSystemAudioCapture()
         captureEngine.stopLiveMicCapture()
         transport.release()
@@ -364,11 +523,11 @@ class MultiSpeakerAudioEngine(
         const val NTP_INTER_PING_DELAY_MS = 25L
 
         const val DRIFT_THRESHOLD_MS = 35L
-        const val DRIFT_CHECK_INTERVAL_MS = 5_000L
+        const val DRIFT_CHECK_INTERVAL_MS = 3_500L
         const val PROGRESS_POLL_INTERVAL_MS = 250L
         const val READY_FALLBACK_TIMEOUT_MS = 400L
         const val MAX_MASTER_DELAY_MS = 500L
-        const val MAX_PER_DEVICE_OFFSET_MS = 100L
+        const val MAX_PER_DEVICE_OFFSET_MS = 300L
         const val MAX_JITTER_QUEUE_FRAMES = 96
 
         private val VIDEO_EXTENSIONS = listOf(".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v")
@@ -379,8 +538,8 @@ class MultiSpeakerAudioEngine(
         }
 
         fun formatStreamTypeLabel(type: StudioStreamType): String = when (type) {
-            StudioStreamType.LOCAL_AUDIO -> "Audio"
-            StudioStreamType.LOCAL_VIDEO -> "Video"
+            StudioStreamType.LOCAL_AUDIO -> "Live Play (Audio)"
+            StudioStreamType.LOCAL_VIDEO -> "Live Play (Video)"
             StudioStreamType.LIVE_MIC -> "Live Mic"
             StudioStreamType.SYSTEM_AUDIO -> "System Audio"
         }

@@ -21,6 +21,8 @@ fun CommsHubScreen(
     onDismissCapabilityNotice: () -> Unit = {},
     onDialNumber: (String) -> Unit,
     onSendSms: (String, String, Long?) -> Unit,
+    onDialNumberWithSim: ((String, Int) -> Unit)? = null,
+    onSendSmsWithSim: ((String, String, Long?, Int) -> Unit)? = null,
     onSelectSmsThread: (Long, String?) -> Unit = { _, _ -> },
     onSyncContacts: () -> Unit,
     onSyncCallHistory: () -> Unit,
@@ -31,8 +33,14 @@ fun CommsHubScreen(
     activeCommsSource: CommsSourceTarget = CommsSourceTarget.RemotePeer("", peerName),
     isLocalDefaultDialerOrSms: Boolean = false,
     topologyMode: TopologyMode = TopologyMode.SIMULTANEOUS,
+    simSlotLabels: List<String> = emptyList(),
+    selectedSimSlotIndex: Int = -1,
+    preferredSimSlot: Int = selectedSimSlotIndex,
+    onSelectSimSlotIndex: (Int) -> Unit = {},
+    onSelectPreferredSimSlot: (Int) -> Unit = onSelectSimSlotIndex,
     onSelectCommsSource: (CommsSourceTarget) -> Unit = {}
 ) {
+    val activeSlot = if (selectedSimSlotIndex != -1) selectedSimSlotIndex else preferredSimSlot
     DelegateCommsHubScreen(
         callState = callState,
         personalData = personalData,
@@ -41,8 +49,12 @@ fun CommsHubScreen(
         workspaceMode = workspaceMode,
         dismissedCapabilityNotice = dismissedCapabilityNotice,
         onDismissCapabilityNotice = onDismissCapabilityNotice,
-        onDialNumber = onDialNumber,
-        onSendSms = onSendSms,
+        onDialNumber = { number ->
+            if (onDialNumberWithSim != null) onDialNumberWithSim(number, activeSlot) else onDialNumber(number)
+        },
+        onSendSms = { addr, body, threadId ->
+            if (onSendSmsWithSim != null) onSendSmsWithSim(addr, body, threadId, activeSlot) else onSendSms(addr, body, threadId)
+        },
         onSelectSmsThread = onSelectSmsThread,
         onSyncContacts = onSyncContacts,
         onSyncCallHistory = onSyncCallHistory,
@@ -53,6 +65,12 @@ fun CommsHubScreen(
         activeCommsSource = activeCommsSource,
         isLocalDefaultDialerOrSms = isLocalDefaultDialerOrSms,
         topologyMode = topologyMode,
+        simSlotLabels = simSlotLabels,
+        selectedSimSlotIndex = activeSlot,
+        onSelectSimSlotIndex = { slot ->
+            onSelectSimSlotIndex(slot)
+            onSelectPreferredSimSlot(slot)
+        },
         onSelectCommsSource = onSelectCommsSource
     )
 }

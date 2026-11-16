@@ -2,18 +2,23 @@ package com.omni.syncbridge.audio
 
 import android.content.Context
 import android.net.Uri
+import android.os.Looper
 import android.provider.OpenableColumns
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.omni.syncbridge.AudioEngineState
 import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.MediaSyncAction
 import com.omni.syncbridge.MultiSpeakerAudioEngine
 import com.omni.syncbridge.RemoteFileAndStreamServer
+import com.omni.syncbridge.SpeakerConfig
 import com.omni.syncbridge.StudioStreamType
 import com.omni.syncbridge.transport.TransportRouter
 import kotlinx.coroutines.CoroutineScope
@@ -26,12 +31,12 @@ import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import kotlin.math.abs
 
-
 /**
  * Wraps the unified Media3 [ExoPlayer] for `LOCAL_AUDIO`, `LOCAL_VIDEO` (`/api/proxy-uri` HTTP 206),
- * and File Explorer remote HTTP 206 streams, with exact `SEEK_TO` scrubbing, 250ms slider polling,
- * and 5-second drift correction (`>35ms` threshold).
+ * and File Explorer remote HTTP 206 streams, with [SpatialAudioProcessor] DSP matrixing,
+ * exact `SEEK_TO` scrubbing, 250ms slider polling, and fast 1.5s initial / 5s steady-state drift alignment.
  */
+@OptIn(UnstableApi::class)
 internal class SynchronizedMediaPlayerController(
     private val context: Context,
     private val localDeviceId: String,
@@ -58,6 +63,29 @@ internal class SynchronizedMediaPlayerController(
     @Volatile
     private var syncPlaybackAnchorPositionMs: Long = 0L
 
+    private val spatialAudioProcessor = SpatialAudioProcessor(
+        configProvider = {
+            val s = stateReader()
+            val cfg = groupCoordinator.getSpeakerConfig(localDeviceId)
+            val isHostMutedByMonitor = !s.localSpeakerMonitorEnabled &&
+                s.activeGroupId != null &&
+                !s.isReceiving
+            if (isHostMutedByMonitor) cfg.copy(isMuted = true) else cfg
+        },
+        stageMultiplierProvider = {
+            val s = stateReader()
+            val allMembers = (listOf(localDeviceId) + s.joinedGroupMemberIds).distinct()
+            val idx = allMembers.indexOf(localDeviceId).coerceAtLeast(0)
+            SpatialMixer.computeSpatialStageGain(
+                speakerIndex = idx,
+                totalSpeakers = allMembers.size.coerceAtLeast(1),
+                sourceX = s.spatialSourceX,
+                sourceY = s.spatialSourceY
+            )
+        },
+        eqPresetProvider = { stateReader().audioEqPreset }
+    )
+
     private val executionHelper = MediaSyncExecutionHelper(
         localDeviceId = localDeviceId,
         scope = scope,
@@ -76,10 +104,26 @@ internal class SynchronizedMediaPlayerController(
         onDriftCheckRequested = { player, expectedPos -> checkAndCorrectPlayerDrift(player, expectedPos) }
     )
 
+    @Synchronized
     fun getOrCreateExoPlayer(): ExoPlayer {
         val existing = exoPlayer
         if (existing != null) return existing
-        val created = ExoPlayer.Builder(context.applicationContext).build()
+        val renderersFactory = object : DefaultRenderersFactory(context.applicationContext) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(spatialAudioProcessor))
+                    .build()
+            }
+        }
+        val created = ExoPlayer.Builder(context.applicationContext, renderersFactory)
+            .setLooper(Looper.getMainLooper())
+            .build()
         exoPlayer = created
         return created
     }
@@ -88,7 +132,9 @@ internal class SynchronizedMediaPlayerController(
 
     fun setPlayerVolume(volume: Float) {
         scope.launch(Dispatchers.Main.immediate) {
-            runCatching { exoPlayer?.volume = volume }
+            val s = stateReader()
+            val monitorMuted = !s.localSpeakerMonitorEnabled && s.activeGroupId != null && !s.isReceiving
+            runCatching { exoPlayer?.volume = if (monitorMuted) 0f else volume.coerceIn(0f, 1f) }
         }
     }
 
@@ -284,7 +330,9 @@ internal class SynchronizedMediaPlayerController(
                 val player = getOrCreateExoPlayer()
                 exoReadyListener?.let { player.removeListener(it) }
                 exoReadyListener = null
-                player.volume = if (groupCoordinator.isLocalMuted()) 0f else 1f
+                val s = stateReader()
+                val monitorMuted = !s.localSpeakerMonitorEnabled && s.activeGroupId != null && !s.isReceiving
+                player.volume = if (groupCoordinator.isLocalMuted() || monitorMuted) 0f else 1f
                 player.setMediaItem(MediaItem.fromUri(uri))
                 player.prepare()
             }
@@ -370,15 +418,25 @@ internal class SynchronizedMediaPlayerController(
 
     fun dispatchMediaSyncCommand(
         action: MediaSyncAction,
-        mediaPositionMs: Long = 0L,
+        mediaPositionMs: Long = -1L,
         mediaUrl: String? = stateReader().currentProxyStreamUrl ?: stateReader().currentMediaUri,
         mediaTitle: String? = stateReader().currentMediaTitle
     ): ControlPacket.MediaSyncCommand {
         val s = stateReader()
+        val livePosMs = when {
+            mediaPositionMs >= 0L -> mediaPositionMs
+            action == MediaSyncAction.STOP -> 0L
+            else -> runCatching { exoPlayer?.currentPosition?.coerceAtLeast(0L) }.getOrNull()
+                ?: s.playbackPositionMs.coerceAtLeast(0L)
+        }
+        val autoLeadMs = AdaptiveSyncTuner.computeActionLeadTimeMs(
+            bestRttMs = s.bestRttMs,
+            isBluetooth = s.activeTransportMode == com.omni.syncbridge.AudioTransportMode.BLUETOOTH_RFCOMM_MONO16
+        )
         val command = ControlPacket.MediaSyncCommand(
             action = action,
-            executeAtSyncedTimeMs = transport.getSyncedTimeMs() + s.actionDelayMs,
-            mediaPositionMs = mediaPositionMs,
+            executeAtSyncedTimeMs = transport.getSyncedTimeMs() + autoLeadMs,
+            mediaPositionMs = livePosMs,
             masterDelayMs = s.masterSpeakerDelayMs,
             perDeviceOffsetMs = s.perDeviceOffsetsMs,
             mediaUrl = mediaUrl,
@@ -416,8 +474,6 @@ internal class SynchronizedMediaPlayerController(
                 MultiSpeakerAudioEngine.MAX_PER_DEVICE_OFFSET_MS
             )
         }
-        // If this node is the Broadcast Host and a Secondary device triggered PLAY/PAUSE/SEEK,
-        // relay the synchronized command to all other joined secondary devices in the group.
         val router = routerProvider()
         if (router != null &&
             router.health.value.isHubRole &&
@@ -443,7 +499,7 @@ internal class SynchronizedMediaPlayerController(
         val absDrift = abs(drift)
 
         return when {
-            absDrift < 25L -> {
+            absDrift < 20L -> {
                 if (player.playbackParameters.speed != 1.0f) {
                     player.playbackParameters = PlaybackParameters.DEFAULT
                 }
@@ -454,7 +510,7 @@ internal class SynchronizedMediaPlayerController(
                 player.playbackParameters = PlaybackParameters(speed)
                 speedResetJob?.cancel()
                 speedResetJob = scope.launch {
-                    delay(1500L)
+                    delay(1200L)
                     withContext(Dispatchers.Main.immediate) {
                         runCatching {
                             if (player.playbackParameters.speed != 1.0f) {
@@ -533,8 +589,11 @@ internal class SynchronizedMediaPlayerController(
     private fun startDriftCorrectionLoop() {
         if (driftCorrectionJob?.isActive == true) return
         driftCorrectionJob = scope.launch {
+            var checksRun = 0
             while (isActive && stateReader().isPlayingLocalMedia && !stateReader().isStreamingRemoteFile) {
-                delay(MultiSpeakerAudioEngine.DRIFT_CHECK_INTERVAL_MS)
+                val intervalMs = if (checksRun < 20) 1_500L else MultiSpeakerAudioEngine.DRIFT_CHECK_INTERVAL_MS
+                delay(intervalMs)
+                checksRun++
                 if (!isActive || !stateReader().isPlayingLocalMedia) break
                 withContext(Dispatchers.Main.immediate) {
                     runCatching {

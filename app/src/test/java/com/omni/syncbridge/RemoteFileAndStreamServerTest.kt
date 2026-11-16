@@ -222,7 +222,7 @@ class RemoteFileAndStreamServerTest {
         assertFalse(server.state.value.isTransportElevating)
         assertTrue(server.state.value.entries.isEmpty())
         assertEquals(
-            "Connect to a device to browse its files",
+            PeerOfflineException.DEFAULT_MESSAGE,
             server.state.value.statusNote
         )
 
@@ -234,7 +234,7 @@ class RemoteFileAndStreamServerTest {
         assertTrue(browseResult.isFailure)
         assertTrue(browseResult.exceptionOrNull() is PeerOfflineException)
         assertEquals(
-            "Connect to a device to browse its files",
+            PeerOfflineException.DEFAULT_MESSAGE,
             server.state.value.statusNote
         )
     }

@@ -38,6 +38,7 @@ class ExampleRobolectricTest {
                 composeRule.waitForIdle()
             }
         }
-        composeRule.onNodeWithTag("local_node_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("persistent_status_bar").assertIsDisplayed()
+        composeRule.onNodeWithTag("overview_screen_list").assertIsDisplayed()
     }
 }

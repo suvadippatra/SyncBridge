@@ -9,8 +9,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import java.io.BufferedReader
@@ -35,15 +39,26 @@ data class UdpDiscoveryBeacon(
     val deviceName: String,
     val tcpPort: Int = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
     val isHubRole: Boolean = true,
+    val topologyMode: TopologyMode = TopologyMode.SIMULTANEOUS,
     val timestampMs: Long = System.currentTimeMillis()
+)
+
+data class DiscoveredLanPeer(
+    val deviceId: String,
+    val deviceName: String,
+    val host: String,
+    val tcpPort: Int = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+    val topologyMode: TopologyMode = TopologyMode.SIMULTANEOUS,
+    val isHubRole: Boolean = true,
+    val lastSeenEpochMs: Long = System.currentTimeMillis()
 )
 
 /**
  * Layer 1 LAN / Hotspot / Wi-Fi Direct TCP Transport:
- * - Strictly enforces `activeConnections.size < MAX_CONNECTED_PEERS` (2) inside [startTcpServer]
- *   and [handleConnectedSocket], immediately closing any 3rd peer socket or unauthenticated socket.
- * - Broadcasts immediate sub-second UDP + NSD discovery beacons so two devices on the same Wi-Fi
- *   Hotspot auto-link in `<1 second` using their saved `sessionAuthToken`.
+ * - Role-filtered discovery (Receiver sees Hosts/Simultaneous; Host sees Receivers/Simultaneous).
+ * - Quick Share / Mi Share style: NEVER auto-connects on UDP beacon or NSD discovery;
+ *   publishes available peers in [discoveredLanPeers] for explicit 1-tap connect.
+ * - Deterministic TCP tie-breaking keeps the exact same socket on both devices when dual-connecting.
  */
 class LanDiscoveryAndTcpTransport(
     private val context: Context,
@@ -74,17 +89,27 @@ class LanDiscoveryAndTcpTransport(
 
     private val activeConnections = ConcurrentHashMap<String, PeerTcpConnection>()
     private val connectingHosts = ConcurrentHashMap.newKeySet<String>()
+    private val discoveredLanMap = ConcurrentHashMap<String, DiscoveredLanPeer>()
+    private val _discoveredLanPeers = MutableStateFlow<List<DiscoveredLanPeer>>(emptyList())
+    val discoveredLanPeers: StateFlow<List<DiscoveredLanPeer>> = _discoveredLanPeers.asStateFlow()
 
     @Volatile
     var isHubRole: Boolean = true
 
     @Volatile
+    var localTopologyMode: TopologyMode = TopologyMode.SIMULTANEOUS
+
+    @Volatile
     var isRunning: Boolean = false
         private set
+
+    @Volatile
+    private var fastBeaconWindowUntilMs: Long = 0L
 
     private data class PeerTcpConnection(
         @Volatile var peerId: String,
         val remoteIp: String,
+        val isInbound: Boolean,
         val socket: Socket,
         val writer: BufferedWriter,
         val readerJob: Job,
@@ -110,9 +135,14 @@ class LanDiscoveryAndTcpTransport(
         }
     }
 
-    fun start(hubMode: Boolean = true) {
+    fun start(hubMode: Boolean = true, topologyMode: TopologyMode = localTopologyMode) {
         isHubRole = hubMode
-        if (isRunning) return
+        localTopologyMode = topologyMode
+        fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
+        if (isRunning) {
+            publishDiscoveredLanPeers()
+            return
+        }
         isRunning = true
         acquireMulticastLock()
         startTcpServer()
@@ -141,34 +171,83 @@ class LanDiscoveryAndTcpTransport(
         udpSocket = null
 
         connectingHosts.clear()
+        discoveredLanMap.clear()
+        _discoveredLanPeers.value = emptyList()
         activeConnections.values.forEach { it.close() }
         activeConnections.clear()
+    }
+
+    fun updateRoleFilter(hubMode: Boolean, topologyMode: TopologyMode) {
+        isHubRole = hubMode
+        localTopologyMode = topologyMode
+        publishDiscoveredLanPeers()
+    }
+
+    private fun isRoleCompatible(remoteMode: TopologyMode): Boolean {
+        return when (localTopologyMode) {
+            TopologyMode.HOST -> remoteMode == TopologyMode.RECEIVER || remoteMode == TopologyMode.SIMULTANEOUS
+            TopologyMode.RECEIVER -> remoteMode == TopologyMode.HOST || remoteMode == TopologyMode.SIMULTANEOUS
+            TopologyMode.SIMULTANEOUS -> true
+        }
+    }
+
+    private fun publishDiscoveredLanPeers() {
+        val cutoff = System.currentTimeMillis() - LAN_DISCOVERY_STALE_MS
+        discoveredLanMap.entries.removeIf { it.value.lastSeenEpochMs < cutoff }
+        _discoveredLanPeers.value = discoveredLanMap.values
+            .filter { peer ->
+                isRoleCompatible(peer.topologyMode) &&
+                    !activeConnections.containsKey(peer.deviceId)
+            }
+            .sortedBy { it.deviceName.lowercase() }
+    }
+
+    suspend fun tryFastConnectToHost(
+        host: String,
+        port: Int = TCP_CONTROL_PORT,
+        expectedPeerId: String? = null,
+        timeoutMs: Int = 450
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (host.isBlank() || isLocalAddress(host)) return@withContext false
+        if (expectedPeerId != null && activeConnections.containsKey(expectedPeerId)) return@withContext true
+        if (activeConnections.values.any { it.remoteIp == host }) return@withContext true
+
+        var rawSocket: Socket? = null
+        try {
+            val socket = Socket()
+            rawSocket = socket
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.connect(InetSocketAddress(host, port), timeoutMs)
+            handleConnectedSocket(socket, fallbackPeerId = expectedPeerId ?: "lan-$host", isInbound = false)
+            rawSocket = null
+            true
+        } catch (_: Exception) {
+            runCatching { rawSocket?.close() }
+            false
+        }
     }
 
     fun connectToHost(host: String, port: Int = TCP_CONTROL_PORT, expectedPeerId: String? = null) {
         if (host.isBlank() || isLocalAddress(host)) return
         if (expectedPeerId != null && activeConnections.containsKey(expectedPeerId)) return
         if (activeConnections.values.any { it.remoteIp == host }) return
-        if (activeConnections.size >= MAX_CONNECTED_PEERS) {
-            Log.w(TAG, "Rejecting outgoing TCP connect to $host: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
-            return
-        }
         if (!connectingHosts.add(host)) return
 
         scope.launch {
             var rawSocket: Socket? = null
             try {
-                if (activeConnections.size >= MAX_CONNECTED_PEERS || !isRunning) return@launch
+                if (!isRunning) return@launch
                 val socket = Socket()
                 rawSocket = socket
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
                 socket.connect(InetSocketAddress(host, port), 3_000)
-                if (!isRunning || activeConnections.size >= MAX_CONNECTED_PEERS) {
+                if (!isRunning) {
                     runCatching { socket.close() }
                     return@launch
                 }
-                handleConnectedSocket(socket, fallbackPeerId = expectedPeerId ?: "lan-$host")
+                handleConnectedSocket(socket, fallbackPeerId = expectedPeerId ?: "lan-$host", isInbound = false)
                 rawSocket = null
             } catch (e: Exception) {
                 Log.d(TAG, "TCP connect to $host:$port failed: ${e.message}")
@@ -184,7 +263,7 @@ class LanDiscoveryAndTcpTransport(
         if (targetPeerId != null) {
             val conn = activeConnections[targetPeerId] ?: return false
             val sent = conn.sendLine(raw)
-            if (!sent) removeConnection(targetPeerId)
+            if (!sent) removeConnection(targetPeerId, expectedConn = conn)
             return sent
         }
         if (activeConnections.isEmpty()) return false
@@ -193,7 +272,7 @@ class LanDiscoveryAndTcpTransport(
             if (conn.sendLine(raw)) {
                 anySent = true
             } else {
-                removeConnection(id)
+                removeConnection(id, expectedConn = conn)
             }
         }
         return anySent
@@ -215,6 +294,7 @@ class LanDiscoveryAndTcpTransport(
                 false
             }
         }
+        publishDiscoveredLanPeers()
     }
 
     private fun startTcpServer() {
@@ -227,16 +307,10 @@ class LanDiscoveryAndTcpTransport(
                 tcpServerSocket = server
                 while (isActive && isRunning) {
                     val client = server.accept()
-                    val remoteIp = client.inetAddress?.hostAddress.orEmpty()
-                    val alreadyConnectedIp = activeConnections.values.any { it.remoteIp == remoteIp }
-                    if (!alreadyConnectedIp && activeConnections.size >= MAX_CONNECTED_PEERS) {
-                        Log.w(TAG, "Closing 3rd peer TCP socket from $remoteIp: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) enforced")
-                        runCatching { client.close() }
-                        continue
-                    }
                     client.tcpNoDelay = true
                     client.keepAlive = true
-                    handleConnectedSocket(client, fallbackPeerId = "lan-$remoteIp")
+                    val remoteIp = client.inetAddress?.hostAddress.orEmpty()
+                    handleConnectedSocket(client, fallbackPeerId = "lan-$remoteIp", isInbound = true)
                 }
             }.onFailure { e ->
                 Log.w(TAG, "TCP server stopped: ${e.message}")
@@ -244,14 +318,13 @@ class LanDiscoveryAndTcpTransport(
         }
     }
 
-    private fun handleConnectedSocket(socket: Socket, fallbackPeerId: String) {
+    private fun handleConnectedSocket(socket: Socket, fallbackPeerId: String, isInbound: Boolean) {
         val remoteIp = socket.inetAddress?.hostAddress ?: fallbackPeerId
-        val existingForIp = activeConnections.values.firstOrNull { it.remoteIp == remoteIp }
-        if (existingForIp == null && activeConnections.size >= MAX_CONNECTED_PEERS) {
+        val existingForIp = activeConnections.values.firstOrNull { it.remoteIp == remoteIp && !it.socket.isClosed }
+        if (existingForIp != null && existingForIp.isAuthenticated) {
             runCatching { socket.close() }
             return
         }
-
         val initialKey = existingForIp?.peerId ?: fallbackPeerId
         val writer = BufferedWriter(OutputStreamWriter(socket.outputStream, StandardCharsets.UTF_8))
         val reader = BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8))
@@ -268,7 +341,6 @@ class LanDiscoveryAndTcpTransport(
         val readerJob = scope.launch {
             var currentKey = initialKey
             try {
-                // Require initial handshake or heartbeat within HANDSHAKE_AUTH_TIMEOUT_MS
                 val firstLine = withTimeoutOrNull(HANDSHAKE_AUTH_TIMEOUT_MS) {
                     reader.readLine()
                 }
@@ -289,13 +361,14 @@ class LanDiscoveryAndTcpTransport(
             } catch (e: Exception) {
                 Log.d(TAG, "TCP reader closed for $currentKey: ${e.message}")
             } finally {
-                removeConnection(currentKey)
+                removeConnection(currentKey, expectedConn = connRef)
             }
         }
 
         val conn = PeerTcpConnection(
             peerId = initialKey,
             remoteIp = remoteIp,
+            isInbound = isInbound,
             socket = socket,
             writer = writer,
             readerJob = readerJob
@@ -312,6 +385,7 @@ class LanDiscoveryAndTcpTransport(
         connRef: PeerTcpConnection
     ): String {
         val packet = runCatching { PacketCodec.decodePacket(line) }.getOrNull() ?: return currentKey
+        if (packet is ControlPacket.UnknownControlPacket) return currentKey
         val canonicalId = when (packet) {
             is ControlPacket.HandshakeHelloPacket -> packet.deviceId
             is ControlPacket.HeartbeatPacket -> packet.state.deviceId
@@ -329,25 +403,22 @@ class LanDiscoveryAndTcpTransport(
             if (!allowed) {
                 Log.w(TAG, "Closing unauthenticated TCP socket from $canonicalId ($remoteIp)")
                 runCatching { socket.close() }
-                removeConnection(currentKey)
+                removeConnection(currentKey, expectedConn = connRef)
                 return currentKey
             }
             connRef.isAuthenticated = true
             if (canonicalId != currentKey) {
-                if (!activeConnections.containsKey(canonicalId) &&
-                    activeConnections.keys.count { it != currentKey } >= MAX_CONNECTED_PEERS
-                ) {
-                    runCatching { socket.close() }
-                    removeConnection(currentKey)
-                    return currentKey
-                }
                 rekeyTcpConnection(oldKey = currentKey, newKey = canonicalId, conn = connRef)
                 updatedKey = canonicalId
             }
+            if (remoteIp.isNotBlank() && !remoteIp.startsWith("lan-")) {
+                onPeerEndpointDiscovered(canonicalId, remoteIp, TCP_CONTROL_PORT, TransportType.LAN_MDNS)
+            }
+            publishDiscoveredLanPeers()
         } else if (!connRef.isAuthenticated) {
-            Log.w(TAG, "Closing unauthenticated TCP socket from $remoteIp: first packet must authenticate with session token")
+            Log.w(TAG, "Closing unauthenticated TCP socket from $remoteIp: first packet must authenticate")
             runCatching { socket.close() }
-            removeConnection(currentKey)
+            removeConnection(currentKey, expectedConn = connRef)
             return currentKey
         }
 
@@ -357,19 +428,34 @@ class LanDiscoveryAndTcpTransport(
 
     private fun rekeyTcpConnection(oldKey: String, newKey: String, conn: PeerTcpConnection) {
         conn.peerId = newKey
-        activeConnections.remove(oldKey)
+        activeConnections.remove(oldKey, conn)
+        val existing = activeConnections[newKey]
+        if (existing != null && existing !== conn && !existing.socket.isClosed && existing.isAuthenticated) {
+            // Both sides deterministically agree: the peer with smaller deviceId keeps its OUTBOUND socket;
+            // the peer with larger deviceId keeps its INBOUND socket -> same physical TCP connection!
+            val shouldKeepInbound = localDeviceId > newKey
+            if (conn.isInbound != shouldKeepInbound) {
+                conn.close()
+                return
+            }
+        }
         val displaced = activeConnections.put(newKey, conn)
         if (displaced != null && displaced !== conn) {
             displaced.close()
         }
     }
 
-    private fun removeConnection(peerId: String) {
-        val removed = activeConnections.remove(peerId)
-        removed?.close()
-        if (removed != null) {
-            onPeerDisconnected(peerId, TransportType.LAN_MDNS)
+    private fun removeConnection(peerId: String, expectedConn: PeerTcpConnection? = null) {
+        if (expectedConn != null) {
+            val removed = activeConnections.remove(peerId, expectedConn)
+            if (!removed) return
+            expectedConn.close()
+        } else {
+            val removed = activeConnections.remove(peerId) ?: return
+            removed.close()
         }
+        publishDiscoveredLanPeers()
+        onPeerDisconnected(peerId, TransportType.LAN_MDNS)
     }
 
     private fun startUdpListener() {
@@ -394,12 +480,17 @@ class LanDiscoveryAndTcpTransport(
                     }.getOrNull() ?: continue
                     if (beacon.deviceId == localDeviceId) continue
 
-                    onPeerEndpointDiscovered(beacon.deviceId, remoteHost, beacon.tcpPort, TransportType.LAN_MDNS)
-                    if (!activeConnections.containsKey(beacon.deviceId) &&
-                        activeConnections.size < MAX_CONNECTED_PEERS
-                    ) {
-                        connectToHost(remoteHost, beacon.tcpPort, expectedPeerId = beacon.deviceId)
-                    }
+                    // Quick Share / Mi Share style: publish available peer (filtered by role) without auto-connecting!
+                    discoveredLanMap[beacon.deviceId] = DiscoveredLanPeer(
+                        deviceId = beacon.deviceId,
+                        deviceName = beacon.deviceName.ifBlank { beacon.deviceId },
+                        host = remoteHost,
+                        tcpPort = beacon.tcpPort,
+                        topologyMode = beacon.topologyMode,
+                        isHubRole = beacon.isHubRole,
+                        lastSeenEpochMs = System.currentTimeMillis()
+                    )
+                    publishDiscoveredLanPeers()
                 }
             }
         }
@@ -408,41 +499,51 @@ class LanDiscoveryAndTcpTransport(
     private fun startUdpBeaconSender() {
         udpBeaconJob?.cancel()
         udpBeaconJob = scope.launch {
-            // Immediate sub-second broadcasts so peers on the same Wi-Fi Hotspot auto-link in <1s
             while (isActive && isRunning) {
-                broadcastDiscoveryBeaconOnce()
-                val interval = if (activeConnections.isEmpty()) FAST_HOTSPOT_BEACON_MS else STEADY_BEACON_MS
+                sendUdpDiscoveryBeaconInternal()
+                val now = System.currentTimeMillis()
+                val interval = when {
+                    activeConnections.isNotEmpty() -> STEADY_BEACON_MS
+                    now < fastBeaconWindowUntilMs -> FAST_HOTSPOT_BEACON_MS
+                    else -> IDLE_BEACON_MS
+                }
                 delay(interval)
             }
         }
     }
 
     fun broadcastDiscoveryBeaconOnce() {
+        fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         scope.launch {
-            runCatching {
-                val beacon = UdpDiscoveryBeacon(
-                    deviceId = localDeviceId,
-                    deviceName = localDeviceName,
-                    tcpPort = TCP_CONTROL_PORT,
-                    isHubRole = isHubRole
-                )
-                val bytes = PacketCodec.json.encodeToString(UdpDiscoveryBeacon.serializer(), beacon)
-                    .toByteArray(StandardCharsets.UTF_8)
-                val sock = udpSocket ?: DatagramSocket().apply { broadcast = true }
-                getBroadcastAddresses().forEach { addr ->
-                    runCatching {
-                        sock.send(DatagramPacket(bytes, bytes.size, InetSocketAddress(addr, UDP_DISCOVERY_PORT)))
-                    }
+            sendUdpDiscoveryBeaconInternal()
+        }
+    }
+
+    private fun sendUdpDiscoveryBeaconInternal() {
+        runCatching {
+            val beacon = UdpDiscoveryBeacon(
+                deviceId = localDeviceId,
+                deviceName = localDeviceName,
+                tcpPort = TCP_CONTROL_PORT,
+                isHubRole = isHubRole,
+                topologyMode = localTopologyMode
+            )
+            val bytes = PacketCodec.json.encodeToString(UdpDiscoveryBeacon.serializer(), beacon)
+                .toByteArray(StandardCharsets.UTF_8)
+            val sock = udpSocket ?: DatagramSocket().apply { broadcast = true }
+            getBroadcastAddresses().forEach { addr ->
+                runCatching {
+                    sock.send(DatagramPacket(bytes, bytes.size, InetSocketAddress(addr, UDP_DISCOVERY_PORT)))
                 }
-                if (udpSocket == null) sock.close()
             }
+            if (udpSocket == null) sock.close()
         }
     }
 
     private fun registerNsdService() {
         val manager = nsdManager ?: return
         val info = NsdServiceInfo().apply {
-            serviceName = "OmniSync-$localDeviceId"
+            serviceName = "OmniSync-$localDeviceId-${localTopologyMode.name.take(1)}"
             serviceType = NSD_SERVICE_TYPE
             port = TCP_CONTROL_PORT
         }
@@ -477,13 +578,33 @@ class LanDiscoveryAndTcpTransport(
                             @Suppress("DEPRECATION")
                             val host = resolved.host?.hostAddress ?: return
                             if (isLocalAddress(host)) return
-                            val peerId = resolved.serviceName.removePrefix("OmniSync-")
-                            onPeerEndpointDiscovered(peerId, host, resolved.port, TransportType.LAN_MDNS)
-                            if (!activeConnections.containsKey(peerId) &&
-                                activeConnections.size < MAX_CONNECTED_PEERS
-                            ) {
-                                connectToHost(host, resolved.port, expectedPeerId = peerId)
+                            val rawName = resolved.serviceName.removePrefix("OmniSync-")
+                            val parts = rawName.split("-")
+                            val roleTag = parts.lastOrNull()
+                            val parsedMode = when (roleTag) {
+                                "H" -> TopologyMode.HOST
+                                "R" -> TopologyMode.RECEIVER
+                                "S" -> TopologyMode.SIMULTANEOUS
+                                else -> TopologyMode.SIMULTANEOUS
                             }
+                            val peerId = if (roleTag in listOf("H", "R", "S") && parts.size >= 2) {
+                                parts.dropLast(1).joinToString("-")
+                            } else {
+                                rawName
+                            }
+                            discoveredLanMap.putIfAbsent(
+                                peerId,
+                                DiscoveredLanPeer(
+                                    deviceId = peerId,
+                                    deviceName = peerId,
+                                    host = host,
+                                    tcpPort = resolved.port,
+                                    topologyMode = parsedMode,
+                                    isHubRole = parsedMode != TopologyMode.RECEIVER,
+                                    lastSeenEpochMs = System.currentTimeMillis()
+                                )
+                            )
+                            publishDiscoveredLanPeers()
                         }
                     })
                 }
@@ -529,10 +650,30 @@ class LanDiscoveryAndTcpTransport(
     private fun getLocalIpv4Addresses(): List<String> {
         return runCatching {
             Collections.list(NetworkInterface.getNetworkInterfaces())
-                .filter { it.isUp && !it.isLoopback }
+                .filter { ni ->
+                    if (!ni.isUp || ni.isLoopback) return@filter false
+                    val name = ni.name.lowercase()
+                    !name.startsWith("tun") &&
+                        !name.startsWith("tap") &&
+                        !name.startsWith("ppp") &&
+                        !name.startsWith("rmnet") &&
+                        !name.startsWith("ccmni") &&
+                        !name.startsWith("dummy")
+                }
+                .sortedByDescending { ni ->
+                    val name = ni.name.lowercase()
+                    when {
+                        name.startsWith("p2p") -> 4
+                        name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("wlan1") -> 3
+                        name.startsWith("wlan") -> 2
+                        name.startsWith("eth") || name.startsWith("rndis") -> 1
+                        else -> 0
+                    }
+                }
                 .flatMap { Collections.list(it.inetAddresses) }
                 .filterIsInstance<Inet4Address>()
                 .mapNotNull { it.hostAddress }
+                .filter { !it.startsWith("10.215.173.") }
         }.getOrDefault(emptyList())
     }
 
@@ -540,7 +681,10 @@ class LanDiscoveryAndTcpTransport(
         val set = mutableSetOf("255.255.255.255", "192.168.43.255", "192.168.49.255")
         runCatching {
             Collections.list(NetworkInterface.getNetworkInterfaces())
-                .filter { it.isUp && !it.isLoopback }
+                .filter { ni ->
+                    val name = ni.name.lowercase()
+                    ni.isUp && !ni.isLoopback && !name.startsWith("tun") && !name.startsWith("rmnet") && !name.startsWith("ccmni")
+                }
                 .flatMap { it.interfaceAddresses }
                 .mapNotNull { it.broadcast?.hostAddress }
                 .forEach { set.add(it) }
@@ -555,6 +699,9 @@ class LanDiscoveryAndTcpTransport(
         const val NSD_SERVICE_TYPE = "_omnisync._tcp."
         const val HANDSHAKE_AUTH_TIMEOUT_MS = 4_000L
         private const val FAST_HOTSPOT_BEACON_MS = 650L
-        private const val STEADY_BEACON_MS = 2_500L
+        private const val FAST_BEACON_WINDOW_MS = 20_000L
+        private const val STEADY_BEACON_MS = 10_000L
+        private const val IDLE_BEACON_MS = 25_000L
+        private const val LAN_DISCOVERY_STALE_MS = 45_000L
     }
 }

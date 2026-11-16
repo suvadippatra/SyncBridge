@@ -18,7 +18,6 @@ import android.os.Parcelable
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,15 +62,11 @@ data class DiscoveredBtDevice(
 /**
  * Layer 3 Transport: Dedicated Bluetooth Classic RFCOMM Management Module.
  *
- * - Enforces [MAX_CONNECTED_PEERS] (maximum 2 connected companion peers simultaneously).
- * - Exposes [discoveredDevices] StateFlow with device class icons (Phone / Tablet / Audio),
- *   live RSSI percentage, and connection status (Disconnected / Connecting / Connected).
- * - Prevents aggressive RFCOMM connection attempts to Bluetooth headphones, speakers, or watches
- *   by validating [BluetoothClass.Device.Major] (`PHONE` or `COMPUTER`) or SDP UUIDs
- *   ([CONTROL_UUID] / [AUDIO_UUID]) via `fetchUuidsWithSdp()`, unless explicitly selected by the user.
- * - Enforces runtime permission checks for `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT`.
- * - Exchanges [ControlPacket.HandshakeHelloPacket] immediately on socket connect to deduplicate
- *   peer identity and supports sending [ControlPacket.HotspotWakeCommand] over Bluetooth.
+ * - Strictly Quick Share / Mi Share style: NEVER auto-connects on discovery, SDP, or startup;
+ *   connections happen only on explicit single-tap user selection or incoming peer accept.
+ * - Eliminates connection flickering by guarding [removeControlSession] with identity checks
+ *   (`controlSessions[peerKey] === expectedSession`) and deduplicating concurrent connect attempts
+ *   per MAC address via [connectingMacs].
  */
 @SuppressLint("MissingPermission")
 class BluetoothRfcommTransport(
@@ -99,7 +94,7 @@ class BluetoothRfcommTransport(
     private val macToPeerKey = ConcurrentHashMap<String, String>()
     private val peerKeyToMac = ConcurrentHashMap<String, String>()
     private val manuallySelectedMacs = ConcurrentHashMap.newKeySet<String>()
-    private val sdpRequestedMacs = ConcurrentHashMap.newKeySet<String>()
+    private val connectingMacs = ConcurrentHashMap.newKeySet<String>()
 
     private val discoveredMap = ConcurrentHashMap<String, DiscoveredBtDevice>()
     private val _discoveredDevices = MutableStateFlow<List<DiscoveredBtDevice>>(emptyList())
@@ -199,13 +194,6 @@ class BluetoothRfcommTransport(
                             rssi = existing?.rssi ?: -65,
                             forceSupportsUuid = hasBridgeUuid
                         )
-                        if (hasBridgeUuid &&
-                            device.bondState == BluetoothDevice.BOND_BONDED &&
-                            !hasMacConnected(device.address) &&
-                            controlSessions.size < MAX_CONNECTED_PEERS
-                        ) {
-                            openRfcommSocketsToDevice(device, manualSelection = false)
-                        }
                     }
                 }
             }
@@ -226,6 +214,7 @@ class BluetoothRfcommTransport(
         stopDiscoveryScan()
         unregisterStateReceiver()
         closeAllServers()
+        connectingMacs.clear()
         controlSessions.values.forEach { it.close() }
         controlSessions.clear()
         audioSockets.values.forEach { runCatching { it.close() } }
@@ -296,11 +285,6 @@ class BluetoothRfcommTransport(
         }
     }
 
-    /**
-     * Starts an active Bluetooth inquiry scan (`startDiscovery()`) after verifying
-     * `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT` permissions, populating [discoveredDevices]
-     * without blindly opening RFCOMM sockets on audio/wearable devices.
-     */
     fun startDiscoveryScan(): Boolean {
         val adapter = bluetoothAdapter ?: return false
         if (!adapter.isEnabled || !hasScanPermission() || !hasConnectPermission()) return false
@@ -313,9 +297,6 @@ class BluetoothRfcommTransport(
         }.getOrDefault(false)
     }
 
-    /**
-     * Stops any ongoing Bluetooth inquiry scan (`cancelDiscovery()`).
-     */
     fun stopDiscoveryScan() {
         val adapter = bluetoothAdapter ?: return
         if (!hasScanPermission()) return
@@ -326,17 +307,9 @@ class BluetoothRfcommTransport(
         }
     }
 
-    /**
-     * Connects to a specific Bluetooth peer by MAC address (`AA:BB:CC:DD:EE:FF`).
-     * Marks the device as manually selected by the user and opens the Control & Audio RFCOMM sockets.
-     */
     fun connectToDevice(macAddress: String) {
         val normalizedMac = macAddress.trim().uppercase()
         if (normalizedMac.isBlank() || !isBluetoothEnabled() || !hasConnectPermission()) return
-        if (!hasMacConnected(normalizedMac) && controlSessions.size >= MAX_CONNECTED_PEERS) {
-            Log.w(TAG, "Rejecting BT connect to $normalizedMac: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
-            return
-        }
         val adapter = bluetoothAdapter ?: return
         val device = runCatching { adapter.getRemoteDevice(normalizedMac) }.getOrNull() ?: return
         manuallySelectedMacs.add(normalizedMac)
@@ -344,11 +317,9 @@ class BluetoothRfcommTransport(
         openRfcommSocketsToDevice(device, manualSelection = true)
     }
 
-    /**
-     * Disconnects active Control and Audio RFCOMM sockets for a specific MAC address or peerId.
-     */
     fun disconnectDevice(macAddress: String) {
         val normalized = macAddress.trim().uppercase()
+        connectingMacs.remove(normalized)
         val peerKey = macToPeerKey.remove(normalized) ?: peerKeyToMac.entries
             .firstOrNull { it.key.equals(macAddress, ignoreCase = true) || it.value.equals(normalized, ignoreCase = true) }
             ?.key
@@ -374,28 +345,12 @@ class BluetoothRfcommTransport(
     }
 
     /**
-     * Connects only to bonded Phone / Tablet / Computer peers (never headphones, speakers, or watches),
-     * respecting [MAX_CONNECTED_PEERS].
+     * Populates paired Phone/Tablet devices in [discoveredDevices] without auto-connecting.
      */
     fun connectToPairedDevices() {
-        if (!isBluetoothEnabled() || !hasConnectPermission()) return
-        val bonded = runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }.getOrDefault(emptySet())
-        bonded.forEach { device ->
-            upsertDiscoveredBtDevice(device, rssi = -55)
-            if (controlSessions.size < MAX_CONNECTED_PEERS &&
-                isEligibleBondPeer(device) &&
-                !hasMacConnected(device.address)
-            ) {
-                openRfcommSocketsToDevice(device, manualSelection = false)
-            }
-        }
+        refreshPairedDevicesInList()
     }
 
-    /**
-     * Fundamental Bluetooth-to-Hotspot Bridge:
-     * Sends a [ControlPacket.HotspotWakeCommand] over the connected Bluetooth RFCOMM control link
-     * to turn on the remote device's Wi-Fi Hotspot (or return active hotspot credentials).
-     */
     fun sendHotspotWake(
         targetPeerKey: String? = null,
         enableHotspot: Boolean = true,
@@ -421,7 +376,7 @@ class BluetoothRfcommTransport(
                 ?: macToPeerKey[targetPeerKey.uppercase()]?.let { controlSessions[it] }
                 ?: return false
             val ok = session.sendLine(raw)
-            if (!ok) removeControlSession(session.peerKey)
+            if (!ok) removeControlSession(session.peerKey, session.macAddress, expectedSession = session)
             return ok
         }
         if (controlSessions.isEmpty()) return false
@@ -430,7 +385,7 @@ class BluetoothRfcommTransport(
             if (session.sendLine(raw)) {
                 sentAny = true
             } else {
-                removeControlSession(session.peerKey)
+                removeControlSession(session.peerKey, session.macAddress, expectedSession = session)
             }
         }
         return sentAny
@@ -447,70 +402,48 @@ class BluetoothRfcommTransport(
     private fun hasMacConnected(macAddress: String): Boolean {
         val normalized = macAddress.uppercase()
         val peerKey = macToPeerKey[normalized]
-        if (peerKey != null && controlSessions.containsKey(peerKey)) return true
-        return controlSessions.values.any { it.macAddress.equals(normalized, ignoreCase = true) }
-    }
-
-    private fun isEligibleBondPeer(device: BluetoothDevice): Boolean {
-        val btClass = runCatching { device.bluetoothClass }.getOrNull()
-        val major = btClass?.majorDeviceClass
-        val cachedUuids = runCatching { device.uuids?.mapNotNull { it.uuid } }.getOrNull()
-
-        if (isRfcommEligiblePeer(
-                majorClass = major,
-                sdpUuids = cachedUuids,
-                manuallySelected = manuallySelectedMacs.contains(device.address.uppercase())
-            )
-        ) {
-            return true
+        if (peerKey != null) {
+            val session = controlSessions[peerKey]
+            if (session != null && session.socket.isConnected) return true
         }
-
-        // If device class is uncategorized and SDP UUIDs are not cached yet, query SDP asynchronously
-        if (major == BluetoothClass.Device.Major.UNCATEGORIZED &&
-            cachedUuids.isNullOrEmpty() &&
-            sdpRequestedMacs.add(device.address.uppercase())
-        ) {
-            runCatching { device.fetchUuidsWithSdp() }
-        }
-        return false
+        return controlSessions.values.any { it.macAddress.equals(normalized, ignoreCase = true) && it.socket.isConnected }
     }
 
     private fun openRfcommSocketsToDevice(device: BluetoothDevice, manualSelection: Boolean) {
         val mac = device.address.uppercase()
-        if (!manualSelection && !isEligibleBondPeer(device)) {
-            return
-        }
+        if (!manualSelection) return
         if (hasMacConnected(mac)) return
-        if (controlSessions.size >= MAX_CONNECTED_PEERS) {
-            Log.w(TAG, "Skipping RFCOMM connect to $mac: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
-            return
-        }
+        if (!connectingMacs.add(mac)) return
 
         updateDeviceConnectionStatus(mac, BtConnectionStatus.CONNECTING)
         val initialPeerKey = macToPeerKey[mac] ?: "bt-$mac"
 
         scope.launch {
-            runCatching {
-                stopDiscoveryScan()
-                val ctrlSocket = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
-                ctrlSocket.connect()
-                handleControlSocket(ctrlSocket, fallbackKey = initialPeerKey)
-            }.onFailure { e ->
-                Log.d(TAG, "BT Control connect failed for $mac: ${e.message}")
-                if (!hasMacConnected(mac)) {
-                    updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
-                }
-            }
-
-            val resolvedPeerKey = macToPeerKey[mac] ?: initialPeerKey
-            if (!audioSockets.containsKey(resolvedPeerKey)) {
+            try {
                 runCatching {
-                    val audioSocket = device.createInsecureRfcommSocketToServiceRecord(AUDIO_UUID)
-                    audioSocket.connect()
-                    handleAudioSocket(audioSocket, fallbackKey = resolvedPeerKey)
+                    stopDiscoveryScan()
+                    val ctrlSocket = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
+                    ctrlSocket.connect()
+                    handleControlSocket(ctrlSocket, fallbackKey = initialPeerKey)
                 }.onFailure { e ->
-                    Log.d(TAG, "BT Audio connect skipped for $mac: ${e.message}")
+                    Log.d(TAG, "BT Control connect failed for $mac: ${e.message}")
+                    if (!hasMacConnected(mac)) {
+                        updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
+                    }
                 }
+
+                val resolvedPeerKey = macToPeerKey[mac] ?: initialPeerKey
+                if (hasMacConnected(mac) && !audioSockets.containsKey(resolvedPeerKey)) {
+                    runCatching {
+                        val audioSocket = device.createInsecureRfcommSocketToServiceRecord(AUDIO_UUID)
+                        audioSocket.connect()
+                        handleAudioSocket(audioSocket, fallbackKey = resolvedPeerKey)
+                    }.onFailure { e ->
+                        Log.d(TAG, "BT Audio connect skipped for $mac: ${e.message}")
+                    }
+                }
+            } finally {
+                connectingMacs.remove(mac)
             }
         }
     }
@@ -562,8 +495,11 @@ class BluetoothRfcommTransport(
     private fun handleControlSocket(socket: BluetoothSocket, fallbackKey: String?) {
         val remoteDevice = socket.remoteDevice
         val mac = (remoteDevice?.address ?: "UNKNOWN").uppercase()
-        if (!hasMacConnected(mac) && controlSessions.size >= MAX_CONNECTED_PEERS) {
-            Log.w(TAG, "Rejecting incoming BT control socket from $mac: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
+
+        val existingForMac = controlSessions.values.firstOrNull {
+            it.macAddress.equals(mac, ignoreCase = true) && it.socket.isConnected
+        }
+        if (existingForMac != null && existingForMac.socket !== socket) {
             runCatching { socket.close() }
             return
         }
@@ -579,7 +515,6 @@ class BluetoothRfcommTransport(
         val writer = BufferedWriter(OutputStreamWriter(socket.outputStream, StandardCharsets.UTF_8))
         val reader = BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8))
 
-        // Immediately send our canonical HandshakeHelloPacket and an initial 512-byte timed probe burst
         localHandshakeProvider?.invoke()?.let { hello ->
             runCatching {
                 writer.write(PacketCodec.encodePacket(hello))
@@ -619,7 +554,7 @@ class BluetoothRfcommTransport(
             } catch (e: Exception) {
                 Log.d(TAG, "BT Control socket closed for $currentKey ($mac): ${e.message}")
             } finally {
-                removeControlSession(currentKey, mac)
+                removeControlSession(currentKey, mac, expectedSession = sessionRef)
             }
         }
 
@@ -634,7 +569,10 @@ class BluetoothRfcommTransport(
         sessionRef = session
         macToPeerKey[mac] = initialKey
         peerKeyToMac[initialKey] = mac
-        controlSessions.put(initialKey, session)?.close()
+        val displaced = controlSessions.put(initialKey, session)
+        if (displaced != null && displaced !== session) {
+            displaced.close()
+        }
     }
 
     private fun rekeySession(
@@ -644,12 +582,12 @@ class BluetoothRfcommTransport(
         session: BtControlSession
     ) {
         session.peerKey = newKey
-        controlSessions.remove(oldKey)
+        controlSessions.remove(oldKey, session)
         val displaced = controlSessions.put(newKey, session)
         if (displaced != null && displaced !== session) {
             displaced.close()
         }
-        peerKeyToMac.remove(oldKey)
+        peerKeyToMac.remove(oldKey, macAddress)
         peerKeyToMac[newKey] = macAddress
         macToPeerKey[macAddress] = newKey
         signalMonitor?.bindPeerAlias(newKey, macAddress)
@@ -671,10 +609,24 @@ class BluetoothRfcommTransport(
         }
     }
 
-    private fun removeControlSession(peerKey: String, macAddress: String? = null) {
-        val removed = controlSessions.remove(peerKey)
-        removed?.close()
-        val mac = (macAddress ?: removed?.macAddress ?: peerKeyToMac.remove(peerKey))?.uppercase()
+    private fun removeControlSession(
+        peerKey: String,
+        macAddress: String? = null,
+        expectedSession: BtControlSession? = null
+    ) {
+        if (expectedSession != null) {
+            val removed = controlSessions.remove(peerKey, expectedSession)
+            if (!removed) {
+                // This socket was already displaced by a newer healthy session; do NOT drop the peer!
+                return
+            }
+            expectedSession.close()
+        } else {
+            val removed = controlSessions.remove(peerKey) ?: return
+            removed.close()
+        }
+
+        val mac = (macAddress ?: expectedSession?.macAddress ?: peerKeyToMac.remove(peerKey))?.uppercase()
         if (mac != null) {
             macToPeerKey.remove(mac, peerKey)
             updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
@@ -702,7 +654,7 @@ class BluetoothRfcommTransport(
         }.getOrDefault(false)
         val currentStatus = when {
             hasMacConnected(mac) -> BtConnectionStatus.CONNECTED
-            discoveredMap[mac]?.connectionStatus == BtConnectionStatus.CONNECTING -> BtConnectionStatus.CONNECTING
+            connectingMacs.contains(mac) -> BtConnectionStatus.CONNECTING
             else -> BtConnectionStatus.DISCONNECTED
         }
         val isPaired = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
@@ -785,9 +737,6 @@ class BluetoothRfcommTransport(
         val CONTROL_UUID: UUID = UUID.fromString("8c6e4b20-7f1a-4b1e-9d2a-010203040501")
         val AUDIO_UUID: UUID = UUID.fromString("8c6e4b20-7f1a-4b1e-9d2a-010203040502")
 
-        /**
-         * Classifies a Bluetooth device into Phone, Tablet/Computer, or Audio/Wearable icon type.
-         */
         fun classifyBtDevice(majorClass: Int?, deviceClass: Int? = null): BtDeviceClassIcon {
             return when (majorClass) {
                 BluetoothClass.Device.Major.AUDIO_VIDEO,
@@ -815,11 +764,6 @@ class BluetoothRfcommTransport(
             }
         }
 
-        /**
-         * Determines whether a Bluetooth peer is eligible for automatic RFCOMM Control/Audio connection.
-         * Explicitly rejects Bluetooth headphones, speakers, wearables, and peripherals unless
-         * [manuallySelected] is true or the peer advertises [CONTROL_UUID] / [AUDIO_UUID].
-         */
         fun isRfcommEligiblePeer(
             majorClass: Int?,
             sdpUuids: List<UUID>? = null,

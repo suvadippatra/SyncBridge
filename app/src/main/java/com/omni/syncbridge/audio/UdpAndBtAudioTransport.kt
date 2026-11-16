@@ -7,12 +7,11 @@ import android.media.AudioTrack
 import android.net.wifi.WifiManager
 import com.omni.syncbridge.AudioEngineState
 import com.omni.syncbridge.AudioTransportMode
-import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.MultiSpeakerAudioEngine
 import com.omni.syncbridge.PeerClockSyncResult
 import com.omni.syncbridge.TimestampedAudioFrame
-import com.omni.syncbridge.transport.TransportRouter
 import com.omni.syncbridge.TransportType
+import com.omni.syncbridge.transport.TransportRouter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,12 +29,11 @@ import java.net.InetSocketAddress
 import java.net.MulticastSocket
 import java.util.PriorityQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Manages NTP 5-ping clock synchronization, UDP Multicast (`239.255.45.56:45456` with
  * `WifiManager.MulticastLock` acquisition/release) / Unicast transport, Bluetooth RFCOMM
- * 16kHz Mono fallback streaming, and jitter-buffer `AudioTrack` playout.
+ * 16kHz Mono fallback streaming, Packet-Loss Concealment (PLC), and jitter-buffer `AudioTrack` playout.
  */
 internal class UdpAndBtAudioTransport(
     private val context: Context,
@@ -50,6 +48,8 @@ internal class UdpAndBtAudioTransport(
     val perDeviceOffsetsMs: ConcurrentHashMap<String, Long> get() = clockSyncController.perDeviceOffsetsMs
 
     private val receiverJitterQueue = PriorityQueue<TimestampedAudioFrame>()
+    private val cachedInetAddresses = ConcurrentHashMap<String, InetAddress>()
+    val mixerRuntimeState = SpatialMixer.MixerRuntimeState()
     private val jitterLock = Any()
 
     private var udpTxSocket: DatagramSocket? = null
@@ -74,6 +74,7 @@ internal class UdpAndBtAudioTransport(
         udpTxSocket = DatagramSocket().apply {
             broadcast = true
             reuseAddress = true
+            runCatching { trafficClass = 0xB8 }
         }
     }
 
@@ -109,8 +110,13 @@ internal class UdpAndBtAudioTransport(
         val router = routerProvider()
         val coordinator = groupCoordinatorProvider()
         val allowedTargets = coordinator.resolveActiveBroadcastTargetIds()
+        val isPasswordGroup = stateReader().isGroupPasswordProtected
+        // Strictly block unjoined peers when password protection is enabled!
+        if (isPasswordGroup && allowedTargets.isEmpty()) {
+            return
+        }
         val peers = router?.peers?.value.orEmpty().filter { peer ->
-            (coordinator.joinedGroupMembers.isEmpty() || allowedTargets.contains(peer.deviceId)) &&
+            allowedTargets.contains(peer.deviceId) &&
                 !coordinator.mutedGroupMembers.contains(peer.deviceId)
         }
         val wifiPeers = peers.filter {
@@ -118,7 +124,7 @@ internal class UdpAndBtAudioTransport(
         }
         val sock = udpTxSocket
 
-        if (sock != null && (wifiPeers.isNotEmpty() || router?.health?.value?.localIpv4 != null)) {
+        if (sock != null && (wifiPeers.isNotEmpty() || (!isPasswordGroup && router?.health?.value?.localIpv4 != null))) {
             if (wifiPeers.isNotEmpty()) {
                 for (peer in wifiPeers) {
                     val host = peer.ipAddress ?: continue
@@ -132,36 +138,37 @@ internal class UdpAndBtAudioTransport(
                         val dp = DatagramPacket(
                             packetBytes,
                             packetBytes.size,
-                            InetAddress.getByName(host),
+                            cachedInetAddresses.getOrPut(host) { InetAddress.getByName(host) },
                             MultiSpeakerAudioEngine.UDP_AUDIO_PORT
                         )
                         sock.send(dp)
                     }
                 }
-            } else {
+            } else if (!isPasswordGroup) {
                 val packetBytes = MultiSpeakerAudioEngine.encodeWireAudioFrame(
                     playAtSyncedTimestampMs = basePlayAtSyncedMs,
                     sequence = sequence,
                     pcmBytes = pcm48kStereoBytes
                 )
                 runCatching {
-                    val group = InetAddress.getByName(MultiSpeakerAudioEngine.UDP_AUDIO_MULTICAST_GROUP)
+                    val group = cachedInetAddresses.getOrPut(MultiSpeakerAudioEngine.UDP_AUDIO_MULTICAST_GROUP) {
+                        InetAddress.getByName(MultiSpeakerAudioEngine.UDP_AUDIO_MULTICAST_GROUP)
+                    }
                     sock.send(DatagramPacket(packetBytes, packetBytes.size, group, MultiSpeakerAudioEngine.UDP_AUDIO_PORT))
                 }
             }
             val txCount = stateReader().txFramesSent + 1L
-            if (txCount % 25L == 0L) {
+            if (txCount % 100L == 0L) {
                 stateUpdater {
                     copy(txFramesSent = txCount, activeTransportMode = AudioTransportMode.WIFI_UDP_PCM48)
                 }
-            } else {
-                stateUpdater { copy(txFramesSent = txCount) }
             }
             return
         }
 
         if (router != null && router.getActiveBtAudioStreams().isNotEmpty()) {
             val btPeer = peers.firstOrNull { it.activeTransport == TransportType.BLUETOOTH_RFCOMM }
+            if (isPasswordGroup && btPeer == null) return
             val peerOffset = btPeer?.let { perDeviceOffsetsMs[it.deviceId] } ?: 0L
             val downsampledMono16k = MultiSpeakerAudioEngine.downsample48kStereoTo16kMono(pcm48kStereoBytes)
             val btPayload = MultiSpeakerAudioEngine.encodeBluetoothStreamFrame(
@@ -169,15 +176,12 @@ internal class UdpAndBtAudioTransport(
                 sequence = sequence,
                 pcmBytes = downsampledMono16k
             )
-            val allowedBtSet = if (coordinator.joinedGroupMembers.isNotEmpty() || coordinator.mutedGroupMembers.isNotEmpty()) {
-                allowedTargets
-            } else {
-                null
-            }
-            if (router.sendBtAudioFrame(btPayload, allowedBtSet)) {
+            if (router.sendBtAudioFrame(btPayload, allowedTargets)) {
                 val txCount = stateReader().txFramesSent + 1L
-                stateUpdater {
-                    copy(txFramesSent = txCount, activeTransportMode = AudioTransportMode.BLUETOOTH_RFCOMM_MONO16)
+                if (txCount % 100L == 0L) {
+                    stateUpdater {
+                        copy(txFramesSent = txCount, activeTransportMode = AudioTransportMode.BLUETOOTH_RFCOMM_MONO16)
+                    }
                 }
             }
         }
@@ -351,6 +355,7 @@ internal class UdpAndBtAudioTransport(
         receiverPlayoutJob = scope.launch(Dispatchers.IO) {
             var activeSampleRate = 0
             var activeChannels = 0
+            var lastPlayedBytes: ByteArray? = null
             val coordinator = groupCoordinatorProvider()
 
             while (isActive) {
@@ -366,6 +371,13 @@ internal class UdpAndBtAudioTransport(
                 if (deltaMs < -MultiSpeakerAudioEngine.DRIFT_THRESHOLD_MS) {
                     val dropped = synchronized(jitterLock) { receiverJitterQueue.poll() }
                     if (dropped != null) {
+                        // Packet-Loss Concealment (PLC): play attenuated (-6dB) last frame to prevent clicks
+                        val plcSource = lastPlayedBytes
+                        if (plcSource != null && receiverTrack != null && !coordinator.isLocalMuted()) {
+                            val plcFrame = SpatialMixer.attenuateFrameForPlc(plcSource)
+                            receiverTrack?.write(plcFrame, 0, plcFrame.size)
+                            lastPlayedBytes = null
+                        }
                         stateUpdater {
                             copy(
                                 rxLateFramesDropped = rxLateFramesDropped + 1L,
@@ -406,11 +418,20 @@ internal class UdpAndBtAudioTransport(
                     activeChannels = frameToPlay.channelCount
                 }
 
-                if (!coordinator.isLocalMuted()) {
-                    receiverTrack?.write(frameToPlay.pcmBytes, 0, frameToPlay.pcmBytes.size)
+                val localConfig = coordinator.getLocalSpeakerConfig()
+                mixerRuntimeState.eqPreset = stateReader().audioEqPreset
+                if (!localConfig.isMuted && !coordinator.isLocalMuted()) {
+                    val mixedBytes = SpatialMixer.processPcm16Frame(
+                        pcmBytes = frameToPlay.pcmBytes,
+                        channelCount = frameToPlay.channelCount,
+                        config = localConfig,
+                        runtimeState = mixerRuntimeState
+                    )
+                    lastPlayedBytes = mixedBytes
+                    receiverTrack?.write(mixedBytes, 0, mixedBytes.size)
                 }
                 val played = stateReader().rxFramesPlayed + 1L
-                if (played % 25L == 0L) {
+                if (played % 100L == 0L) {
                     stateUpdater {
                         copy(
                             rxFramesPlayed = played,
@@ -418,8 +439,6 @@ internal class UdpAndBtAudioTransport(
                             lastDriftCorrectionMs = deltaMs
                         )
                     }
-                } else {
-                    stateUpdater { copy(rxFramesPlayed = played) }
                 }
             }
         }

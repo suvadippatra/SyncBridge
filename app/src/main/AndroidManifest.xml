@@ -113,21 +113,42 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Required so Android RoleManager allows optional Default Dialer role for BridgeInCallService -->
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
-        <!-- Primary Hybrid P2P Multi-Transport Foreground Service -->
+        <!-- Primary Hybrid P2P Multi-Transport Foreground Service (uses connectedDevice|mediaPlayback so Android 14+ never crashes on startup before mic/call permissions) -->
         <service
             android:name=".HybridTransportService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice|mediaPlayback|phoneCall|microphone" />
+            android:foregroundServiceType="connectedDevice|mediaPlayback" />
 
-        <!-- Dedicated MediaProjection Foreground Service for AudioPlaybackCapture (Android 10+) -->
+        <!-- Dedicated MediaProjection & Live Mic Foreground Service (Android 10+) -->
         <service
             android:name=".service.AudioCaptureForegroundService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
+
+        <!-- Companion Internet Sharing Proxy VPN Tunnel Service -->
+        <service
+            android:name=".network.CompanionInternetVpnService"
+            android:enabled="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
 
         <!-- Telecom InCallService for Call State Mirroring, CNAP/Truecaller Metadata & Remote Routing -->
         <service

@@ -15,4 +15,9 @@
     <string name="nav_settings">Settings</string>
     <string name="nav_protocol">Protocol</string>
     <string name="nav_readiness">Readiness</string>
+    <string name="about_version_label">SyncBridge Version</string>
+    <string name="studio_live_play">Live Play</string>
+    <string name="studio_live_mic">Live Mic</string>
+    <string name="studio_system_audio">System Audio</string>
+    <string name="studio_create_group">Create Group</string>
 </resources>

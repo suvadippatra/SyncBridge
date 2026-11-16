@@ -1,21 +1,31 @@
 package com.omni.syncbridge.audio
 
+import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import com.omni.syncbridge.AudioEngineState
 import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.MultiSpeakerAudioEngine
 import com.omni.syncbridge.PeerClockSyncResult
 import com.omni.syncbridge.TransportType
 import com.omni.syncbridge.transport.TransportRouter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Controller (<200 lines) dedicated to NTP 5-ping round-trip clock offset measurement,
- * per-device acoustic delay calibration, and master speaker lead-delay adjustments.
+ * Controller dedicated to NTP 5-ping round-trip clock offset measurement,
+ * automatic periodic 30-second clock drift re-alignment during active streams,
+ * hardware output latency detection (`PROPERTY_OUTPUT_LATENCY` + Bluetooth A2DP compensation),
+ * and per-device acoustic delay calibration.
  */
 class AudioClockSyncController(
     private val routerProvider: () -> TransportRouter?,
@@ -25,10 +35,59 @@ class AudioClockSyncController(
     val bestRttAtomicMs = AtomicLong(0L)
     val perDeviceOffsetsMs = ConcurrentHashMap<String, Long>()
     val peerClockOffsets = ConcurrentHashMap<String, PeerClockSyncResult>()
+    private var periodicSyncJob: Job? = null
 
     fun getSyncedTimeMs(): Long = System.currentTimeMillis() + clockOffsetAtomicMs.get()
 
     fun getPerDeviceOffsetMs(deviceId: String): Long = perDeviceOffsetsMs[deviceId] ?: 0L
+
+    fun startPeriodicClockSync(scope: CoroutineScope, intervalMs: Long = 30_000L) {
+        if (periodicSyncJob?.isActive == true) return
+        periodicSyncJob = scope.launch {
+            while (isActive) {
+                delay(intervalMs)
+                val router = routerProvider()
+                if (router != null && router.peers.value.isNotEmpty()) {
+                    syncClocksWithPeers(pingCount = 4)
+                }
+            }
+        }
+    }
+
+    fun stopPeriodicClockSync() {
+        periodicSyncJob?.cancel()
+        periodicSyncJob = null
+    }
+
+    /**
+     * Queries Android's hardware audio output latency and detects if a Bluetooth A2DP speaker
+     * or headset is active so the engine can automatically compensate for hardware buffer lag.
+     */
+    fun detectLocalHardwareOutputLatencyMs(context: Context): Long {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 45L
+        val propLatency = runCatching {
+            am.getProperty("android.media.property.OUTPUT_LATENCY")?.toLongOrNull()
+        }.getOrNull() ?: 45L
+
+        val isBtAudioOutput = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isBluetoothA2dpOn
+            }
+        }.getOrDefault(false)
+
+        return if (isBtAudioOutput) {
+            (propLatency + 140L).coerceIn(120L, 260L)
+        } else {
+            propLatency.coerceIn(20L, 90L)
+        }
+    }
 
     fun setMasterSpeakerDelayMs(delayMs: Long) {
         val clamped = delayMs.coerceIn(0L, MultiSpeakerAudioEngine.MAX_MASTER_DELAY_MS)
@@ -137,13 +196,23 @@ class AudioClockSyncController(
             val primaryBest = results.values.minByOrNull { it.bestRttMs } ?: results.values.first()
             clockOffsetAtomicMs.set(primaryBest.clockOffsetMs)
             bestRttAtomicMs.set(primaryBest.bestRttMs)
+            val autoMasterDelay = AdaptiveSyncTuner.computeMasterSpeakerDelayMs(
+                bestRttMs = primaryBest.bestRttMs,
+                isBluetooth = false
+            )
+            val autoActionLead = AdaptiveSyncTuner.computeActionLeadTimeMs(
+                bestRttMs = primaryBest.bestRttMs,
+                isBluetooth = false
+            )
             stateUpdater {
                 copy(
                     isClockSyncing = false,
                     syncedClockOffsetMs = primaryBest.clockOffsetMs,
                     bestRttMs = primaryBest.bestRttMs,
+                    masterSpeakerDelayMs = autoMasterDelay,
+                    actionDelayMs = autoActionLead,
                     peerClockResults = peerClockOffsets.toMap(),
-                    statusMessage = "NTP synced (${results.size} peer(s), RTT ${primaryBest.bestRttMs}ms, offset ${primaryBest.clockOffsetMs}ms)"
+                    statusMessage = "Auto-synced (${results.size} peer(s), RTT ${primaryBest.bestRttMs}ms)"
                 )
             }
         } else {

@@ -37,8 +37,10 @@ data class CachedReplyTarget(
  * Source 3A of the 3-Source Caller Name Harvester + Opt-in Host Notification Mirroring Listener.
  * - Watches incoming notifications from `com.truecaller` and system dialers to harvest caller ID/spam
  *   and ongoing dialer state (for non-default dialer hosts).
+ * - Caches incoming call Answer & Decline/Hang-Up action [PendingIntent]s so Android 8.0–15 devices
+ *   can answer or end calls reliably without requiring Root or the Default Dialer role!
  * - Forwards user-approved app notifications as [ControlPacket.MirroredNotificationPacket] and executes
- *   remote inline [RemoteInput] replies or dismissals via [executeNotificationAction].
+ *   remote inline [RemoteInput] replies or two-way dismissals via [executeNotificationAction].
  */
 class CallNotificationListener : NotificationListenerService() {
 
@@ -75,6 +77,7 @@ class CallNotificationListener : NotificationListenerService() {
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
 
         if (isTruecallerPackage(pkg)) {
+            cacheDialerCallActionIntents(notification.actions)
             val parsed = parseTruecallerNotification(
                 title = title,
                 text = text,
@@ -86,6 +89,7 @@ class CallNotificationListener : NotificationListenerService() {
         }
 
         if (isDialerPackage(pkg)) {
+            cacheDialerCallActionIntents(notification.actions)
             val parsedDialer = parseDialerNotification(
                 title = title,
                 text = text,
@@ -151,7 +155,10 @@ class CallNotificationListener : NotificationListenerService() {
         replyTargetCache.remove(key)
         val pkg = statusBarNotif.packageName.orEmpty()
         if (isDialerPackage(pkg)) {
+            latestDialerAnswerIntent = null
+            latestDialerHangupIntent = null
             val tm = applicationContext.getSystemService(android.telephony.TelephonyManager::class.java)
+            @Suppress("DEPRECATION")
             val callState = runCatching { tm?.callState }.getOrDefault(android.telephony.TelephonyManager.CALL_STATE_IDLE)
             if (callState == android.telephony.TelephonyManager.CALL_STATE_IDLE) {
                 onCallEndedCallback?.invoke()
@@ -159,6 +166,12 @@ class CallNotificationListener : NotificationListenerService() {
             return
         }
         if (pkg == applicationContext.packageName || isTruecallerPackage(pkg)) {
+            return
+        }
+        if (!::settingsStore.isInitialized) {
+            settingsStore = SyncBridgeSettingsStore(applicationContext)
+        }
+        if (!settingsStore.twoWayNotificationDismissSync.value) {
             return
         }
         emitMirroredNotification(
@@ -178,6 +191,14 @@ class CallNotificationListener : NotificationListenerService() {
     companion object {
         @Volatile
         var activeInstance: CallNotificationListener? = null
+            private set
+
+        @Volatile
+        var latestDialerAnswerIntent: PendingIntent? = null
+            private set
+
+        @Volatile
+        var latestDialerHangupIntent: PendingIntent? = null
             private set
 
         private val _isConnected = MutableStateFlow(false)
@@ -213,7 +234,10 @@ class CallNotificationListener : NotificationListenerService() {
             "com.samsung.android.dialer",
             "com.samsung.android.incallui",
             "com.android.incallui",
-            "com.oneplus.dialer"
+            "com.oneplus.dialer",
+            "com.miui.incallui",
+            "com.oppo.dialer",
+            "com.vivo.dialer"
         )
 
         private val SPAM_KEYWORDS = listOf(
@@ -273,6 +297,45 @@ class CallNotificationListener : NotificationListenerService() {
             "dismiss",
             "close"
         )
+
+        /**
+         * Caches the Answer/Accept and Decline/Hangup [PendingIntent]s from the active system
+         * dialer notification so Android 8.0–15 devices can answer or end calls without root
+         * even when SyncBridge is not the Default Dialer app.
+         */
+        fun cacheDialerCallActionIntents(actions: Array<Notification.Action>?) {
+            if (actions.isNullOrEmpty()) return
+            actions.forEach { action ->
+                val pi = action.actionIntent ?: return@forEach
+                val label = action.title?.toString()?.lowercase()?.trim().orEmpty()
+                when {
+                    label.contains("answer") || label.contains("accept") -> {
+                        latestDialerAnswerIntent = pi
+                    }
+                    label.contains("decline") || label.contains("reject") ||
+                        label.contains("hang up") || label.contains("hangup") ||
+                        label.contains("end") || label.contains("disconnect") -> {
+                        latestDialerHangupIntent = pi
+                    }
+                }
+            }
+        }
+
+        fun triggerCachedDialerAnswer(): Boolean {
+            val pi = latestDialerAnswerIntent ?: return false
+            return runCatching {
+                pi.send()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun triggerCachedDialerHangup(): Boolean {
+            val pi = latestDialerHangupIntent ?: return false
+            return runCatching {
+                pi.send()
+                true
+            }.getOrDefault(false)
+        }
 
         fun isTruecallerPackage(packageName: String): Boolean {
             val lower = packageName.lowercase()
@@ -341,6 +404,7 @@ class CallNotificationListener : NotificationListenerService() {
             actions: Array<Notification.Action>? = null,
             context: Context? = null
         ): TruecallerHarvestEvent? {
+            cacheDialerCallActionIntents(actions)
             val base = parseCallerNotification(
                 title = title,
                 text = text,
@@ -358,6 +422,7 @@ class CallNotificationListener : NotificationListenerService() {
             val isOngoing = allText.contains("ongoing") || allText.contains("active call") || allText.contains("in call") || (allText.contains("call") && !hasAnswerAction && !allText.contains("incoming"))
 
             val tm = context?.getSystemService(android.telephony.TelephonyManager::class.java)
+            @Suppress("DEPRECATION")
             val tmState = runCatching { tm?.callState }.getOrNull()
 
             val callState = when {

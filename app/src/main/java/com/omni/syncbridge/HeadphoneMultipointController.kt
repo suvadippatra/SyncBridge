@@ -28,12 +28,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.lang.reflect.InvocationTargetException
 
-enum class HeadphoneRoutingMode {
-    MULTIPOINT,
-    SINGLE_POINT_BYPASS,
-    DISABLED
-}
-
 enum class HeadphoneHandoffPhase {
     IDLE,
     RELEASING_COMPANION,
@@ -376,7 +370,8 @@ class HeadphoneMultipointController(
 
         scope.launch {
             when (command.action) {
-                HeadsetHandoffAction.RELEASE_FROM_CALL -> {
+                HeadsetHandoffAction.RELEASE_FROM_CALL,
+                HeadsetHandoffAction.RELEASE_TO_COMPANION -> {
                     // Received on Companion: disconnect our A2DP/HFP so SIM Host can grab it
                     updateState {
                         copy(
@@ -396,7 +391,8 @@ class HeadphoneMultipointController(
                     )
                 }
 
-                HeadsetHandoffAction.CONNECT_FOR_CALL -> {
+                HeadsetHandoffAction.CONNECT_FOR_CALL,
+                HeadsetHandoffAction.CLAIM_FOR_SIM_CALL -> {
                     // Received on SIM Host: Companion released the earbud; connect HFP + A2DP immediately
                     updateState {
                         copy(
@@ -439,6 +435,8 @@ class HeadphoneMultipointController(
                         )
                     }
                 }
+
+                HeadsetHandoffAction.QUERY_STATUS -> Unit
             }
             refreshBondedDevices()
         }

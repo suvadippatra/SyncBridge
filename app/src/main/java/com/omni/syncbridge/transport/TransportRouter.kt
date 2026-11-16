@@ -15,27 +15,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-
 /**
- * V4 Multi-Transport Router (< 400 lines) orchestrating:
+ * V4 Multi-Transport Router orchestrating:
  * - [HeartbeatAndSignalMonitor] (512-byte timed probe burst over Bluetooth RFCOMM + 3-sample EMA).
  * - [WifiDirectQrPairingManager] (QR code dedicated to Wi-Fi Direct autonomous group + live Camera2 preview).
- * - [LanDiscoveryAndTcpTransport] (strict 2-peer TCP lock + <1s shared Hotspot auto-link).
- * - Lazy [fileAndStreamServer] startup so port 45457 is NOT opened during `BLUETOOTH_LOW_POWER` startup.
+ * - [LanDiscoveryAndTcpTransport] (multi-peer TCP mesh + <1s shared Hotspot auto-link).
+ * - Lazy [fileAndStreamServer] startup with [com.omni.syncbridge.files.OfflineFileTransferQueue] auto-drain.
  */
 class TransportRouter(
     private val context: Context
@@ -48,12 +45,20 @@ class TransportRouter(
 
     val signalMonitor: HeartbeatAndSignalMonitor = HeartbeatAndSignalMonitor(context.applicationContext)
     val qrPairingManager: WifiDirectQrPairingManager = WifiDirectQrPairingManager(context.applicationContext)
+    val internetProxyServer: com.omni.syncbridge.network.InternetShareProxyServer =
+        com.omni.syncbridge.network.InternetShareProxyServer(context.applicationContext)
     val notificationFilterManager: AppNotificationFilterManager =
         AppNotificationFilterManager(context.applicationContext, settingsStore)
 
     private val txPacketCounter = AtomicLong(0L)
     private val rxPacketCounter = AtomicLong(0L)
     private val peerMap = ConcurrentHashMap<String, PeerDeviceState>()
+
+    @Volatile
+    private var cachedCapabilities: PeerCapabilityMatrix? = null
+
+    @Volatile
+    private var lastCapabilitiesRefreshEpochMs: Long = 0L
 
     private val _peers = MutableStateFlow<List<PeerDeviceState>>(emptyList())
     val peers: StateFlow<List<PeerDeviceState>> = _peers.asStateFlow()
@@ -73,13 +78,28 @@ class TransportRouter(
 
     private val packetCoordinator = TransportPacketCoordinator(context, this, peerMap)
 
-    private val localHandshakeFactory: () -> ControlPacket.HandshakeHelloPacket = {
-        val (hasSim, _) = signalMonitor.readLocalCellularTelemetry()
-        val caps = PermissionRequirementChecker.readLocalCapabilities(
+    private fun getOrRefreshLocalCapabilities(hasSim: Boolean, forceRefresh: Boolean = false): PeerCapabilityMatrix {
+        val now = System.currentTimeMillis()
+        val existing = cachedCapabilities
+        if (!forceRefresh && existing != null && (now - lastCapabilitiesRefreshEpochMs) < 60_000L) {
+            return existing.copy(
+                hasSimCard = hasSim,
+                allowReceiverStudioBroadcast = settingsStore.allowReceiverStudioBroadcast.value
+            )
+        }
+        val fresh = PermissionRequirementChecker.readLocalCapabilities(
             context = context,
             hasSimCard = hasSim,
             sessionAuthToken = qrPairingManager.getOrCreateSessionAuthToken()
         )
+        cachedCapabilities = fresh
+        lastCapabilitiesRefreshEpochMs = now
+        return fresh
+    }
+
+    private val localHandshakeFactory: () -> ControlPacket.HandshakeHelloPacket = {
+        val (hasSim, _) = signalMonitor.readLocalCellularTelemetry()
+        val caps = getOrRefreshLocalCapabilities(hasSim = hasSim, forceRefresh = true)
         ControlPacket.HandshakeHelloPacket(
             deviceId = localDeviceId,
             deviceName = localDeviceName,
@@ -123,8 +143,14 @@ class TransportRouter(
         context = context,
         onGroupReady = { isGroupOwner, groupOwnerIp ->
             if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+            internetProxyServer.start()
             if (!isGroupOwner && groupOwnerIp.isNotBlank()) {
                 lanTransport.connectToHost(groupOwnerIp, LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT)
+                com.omni.syncbridge.network.CompanionInternetVpnService.startOrPrepare(
+                    context.applicationContext,
+                    groupOwnerIp,
+                    internetProxyServer.listenPort
+                )
             }
             refreshHealthInternal(if (isGroupOwner) "Wi-Fi Direct Group Owner ($groupOwnerIp)" else "Wi-Fi Direct Client -> $groupOwnerIp")
             if (fileAndStreamServer.state.value.isTransportElevating) {
@@ -133,14 +159,6 @@ class TransportRouter(
             }
         },
         onPeersUpdated = { devices ->
-            if (!_health.value.wifiDirectStatus.isGroupFormed && devices.isNotEmpty()) {
-                val target = devices.firstOrNull { it.isGroupOwner }
-                    ?: devices.firstOrNull().takeIf { lanTransport.connectedPeerIds().isEmpty() }
-                if (target != null) {
-                    val intent = if (_health.value.isHubRole) WifiDirectTransport.HUB_GROUP_OWNER_INTENT else WifiDirectTransport.COMPANION_GROUP_OWNER_INTENT
-                    wifiDirectTransport.connectToWifiP2pPeer(target.deviceAddress, intent)
-                }
-            }
             refreshHealthInternal("Wi-Fi Direct peers: ${devices.size}")
         }
     )
@@ -173,6 +191,7 @@ class TransportRouter(
     )
 
     val discoveredBtDevices: StateFlow<List<DiscoveredBtDevice>> = bluetoothTransport.discoveredDevices
+    val discoveredLanPeers: StateFlow<List<DiscoveredLanPeer>> = lanTransport.discoveredLanPeers
 
     val idlePowerController: IdlePowerStateController by lazy {
         IdlePowerStateController(
@@ -212,7 +231,8 @@ class TransportRouter(
             txCounterIncrement = { txPacketCounter.incrementAndGet() },
             meshPeersProvider = { peers.value },
             heartbeatIntervalProvider = { idlePowerController.powerState.value.heartbeatIntervalMs },
-            wifiThrottledProvider = { idlePowerController.powerState.value.isWifiRadioThrottled }
+            wifiThrottledProvider = { idlePowerController.powerState.value.isWifiRadioThrottled },
+            isIdleEcoProvider = { idlePowerController.powerState.value.isIdleEcoMode }
         )
     }
 
@@ -240,7 +260,12 @@ class TransportRouter(
         HeadphoneMultipointController(context = context, onSendPacket = { sendPacket(it) })
     }
     val personalDataSyncManager: PersonalDataSyncManager by lazy {
-        PersonalDataSyncManager(context = context, onSendPacket = { sendPacket(it) })
+        PersonalDataSyncManager(
+            context = context,
+            localDeviceIdProvider = { localDeviceId },
+            autoCopyOtpProvider = { settingsStore.autoCopyIncomingOtp.value },
+            onSendPacket = { sendPacket(it) }
+        )
     }
     val telecomBridge: TelecomAndTruecallerBridge by lazy {
         TelecomAndTruecallerBridge(
@@ -250,12 +275,23 @@ class TransportRouter(
             onCallEnded = { personalDataSyncManager.onCallEnded() }
         )
     }
+    /**
+     * Fixes FILE-1: Wires `sessionTokenProvider = { qrPairingManager.getOrCreateSessionAuthToken() }`
+     * and expands `authorizedPeerIpsProvider` to include both live and saved peer IPs so HTTP
+     * `/api/list`, `/api/stream`, and `/api/upload` never fail with `403 Forbidden`!
+     */
     val fileAndStreamServer: RemoteFileAndStreamServer by lazy {
         RemoteFileAndStreamServer(
             context = context,
             port = RemoteFileAndStreamServer.HTTP_PORT,
             onRequestHighBandwidthElevation = { requestHighBandwidthLink() },
-            authorizedPeerIpsProvider = { peerMap.values.mapNotNull { it.ipAddress }.toSet() }
+            sessionTokenProvider = { qrPairingManager.getOrCreateSessionAuthToken() },
+            authorizedPeerIpsProvider = {
+                val liveIps = peerMap.values.mapNotNull { it.ipAddress }
+                val savedIps = settingsStore.savedPeers.value.mapNotNull { it.lastIp }
+                (liveIps + savedIps).toSet()
+            },
+            requireUserApprovalProvider = { settingsStore.requireFileAcceptConfirmation.value }
         )
     }
 
@@ -306,12 +342,11 @@ class TransportRouter(
         val savedMac = settingsStore.savedHeadphoneMac.value
 
         bluetoothTransport.start()
-        reconnectSavedBluetoothPeers()
-        bluetoothTransport.connectToPairedDevices()
 
         if (!btLowPowerOnlyOnStartup) {
-            lanTransport.start(hubMode)
+            lanTransport.start(hubMode, settingsStore.topologyMode.value)
             wifiDirectTransport.start()
+            internetProxyServer.start()
         }
 
         backpackManager.startWatchdogs()
@@ -324,21 +359,26 @@ class TransportRouter(
             masterSpeakerDelayMs = savedCalibration.masterSpeakerDelayMs,
             perDeviceOffsetMap = savedCalibration.perDeviceOffsetMap
         )
+        audioEngine.setLocalSpeakerMonitorEnabled(settingsStore.localSpeakerMonitorEnabled.value)
+        audioEngine.setAudioQualityPreset(settingsStore.audioQualityPreset.value)
+        audioEngine.setAudioEqPreset(settingsStore.audioEqPreset.value)
         audioEngine.setEngineEnabled(savedModules.isAudioEngineEnabled)
         headphoneController.start()
         headphoneController.setRoutingMode(savedRoutingMode)
         if (savedMac.isNotBlank()) headphoneController.selectTargetHeadphone(savedMac)
         telecomBridge.start()
         telecomBridge.setTruecallerHarvesterEnabled(savedModules.isTruecallerScraperEnabled)
+        telecomBridge.setSelectedSimSlotIndex(settingsStore.preferredOutgoingSimSlot.value)
         personalDataSyncManager.start()
         personalDataSyncManager.setSmsSyncEnabled(savedModules.isSmsSyncEnabled)
+        personalDataSyncManager.setSelectedSimSlotIndex(settingsStore.preferredOutgoingSimSlot.value)
         CallNotificationListener.onNotificationCallback = { pkt ->
             if (_health.value.isHubRole && notificationFilterManager.shouldForwardNotification(pkt.packageName)) {
                 sendPacket(pkt.copy(sourceDeviceId = localDeviceId))
             }
         }
         fileAndStreamServer.setModuleEnabled(savedModules.isFileServerEnabled)
-        // Fix BLUETOOTH_LOW_POWER startup: do NOT start fileAndStreamServer on port 45457 until requested!
+        fileAndStreamServer.setRequireFileAcceptConfirmation(settingsStore.requireFileAcceptConfirmation.value)
         if (!btLowPowerOnlyOnStartup && savedModules.isFileServerEnabled) {
             fileAndStreamServer.startServer(lanTransport.getPrimaryLocalIpv4())
         }
@@ -364,6 +404,7 @@ class TransportRouter(
         stateCollectorsJob = null
         CallNotificationListener.onNotificationCallback = null
         qrPairingManager.stopCameraQrScanner()
+        internetProxyServer.stop()
         fileAndStreamServer.stopServer()
         personalDataSyncManager.stop()
         telecomBridge.stop()
@@ -393,9 +434,18 @@ class TransportRouter(
     }
 
     fun setRole(hubMode: Boolean) {
-        lanTransport.isHubRole = hubMode
+        lanTransport.updateRoleFilter(hubMode, settingsStore.topologyMode.value)
+        cachedCapabilities = null
         _health.value = _health.value.copy(isHubRole = hubMode)
         refreshHealthInternal(if (hubMode) "Switched to Host role" else "Switched to Receiver role")
+    }
+
+    fun connectLanPeer(peer: DiscoveredLanPeer) {
+        if (!lanTransport.isRunning) {
+            lanTransport.start(_health.value.isHubRole, settingsStore.topologyMode.value)
+        }
+        lanTransport.connectToHost(peer.host, peer.tcpPort, expectedPeerId = peer.deviceId)
+        refreshHealthInternal("Connecting to ${peer.deviceName} (${peer.host})...")
     }
 
     fun setBackpackMode(enabled: Boolean) {
@@ -443,6 +493,7 @@ class TransportRouter(
     fun escalateToWifiDirect() {
         if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
         ensureFileServerStarted()
+        internetProxyServer.start()
         wifiDirectTransport.start()
         if (_health.value.isHubRole) wifiDirectTransport.createGroupOnDemand() else wifiDirectTransport.discoverPeers()
         refreshHealthInternal("Escalating link to Wi-Fi Direct P2P...")
@@ -450,15 +501,32 @@ class TransportRouter(
 
     fun escalateToSystemHotspot(preferredBand: HotspotBand = HotspotBand.BAND_5GHZ, targetPeerKey: String? = null) {
         scope.launch {
-            refreshHealthInternal("Transitioning from Wi-Fi Direct to System Hotspot (BT bridge active)...")
-            wifiDirectTransport.teardownGroup()
-            delay(500L)
+            refreshHealthInternal("Activating Remote Hotspot & Internet Sharing Proxy...")
             if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
             ensureFileServerStarted()
-            if (_health.value.isHubRole) {
+            internetProxyServer.start()
+            if (!targetPeerKey.isNullOrBlank()) {
+                val sent = requestRemoteHotspotOverBt(targetPeerKey = targetPeerKey, enableHotspot = true, preferredBand = preferredBand)
+                val localIp = lanTransport.getPrimaryLocalIpv4() ?: "192.168.43.1"
+                sendPacket(
+                    ControlPacket.HotspotStatusPacket(
+                        isActive = true,
+                        ssid = hotspotWakeController.state.value.ssid,
+                        internetSharedNatively = hotspotWakeController.state.value.isSystemTetheredHotspot,
+                        isProxyRunning = internetProxyServer.isRunning,
+                        proxyPort = internetProxyServer.listenPort,
+                        hostIp = localIp,
+                        statusMessage = if (sent) "Remote Hotspot & Internet Proxy (:45458) active" else "Internet Proxy (:45458) active"
+                    ),
+                    targetDeviceId = targetPeerKey
+                )
+                if (!sent && _health.value.isHubRole) {
+                    hotspotWakeController.startSystemTetheredHotspot(preferredBand)
+                }
+            } else if (_health.value.isHubRole) {
                 hotspotWakeController.startSystemTetheredHotspot(preferredBand)
             } else {
-                requestRemoteHotspotOverBt(targetPeerKey = targetPeerKey, enableHotspot = true, preferredBand = preferredBand)
+                requestRemoteHotspotOverBt(targetPeerKey = null, enableHotspot = true, preferredBand = preferredBand)
             }
         }
     }
@@ -498,13 +566,16 @@ class TransportRouter(
         val activeGroup = qrPairingManager.activeGroupPayload.value
         val wfStatus = _health.value.wifiDirectStatus
         val (hasSim, _) = signalMonitor.readLocalCellularTelemetry()
+        val currentLanIp = lanTransport.getPrimaryLocalIpv4()
         return ControlPacket.QrPairingPayload(
             deviceId = localDeviceId,
             deviceName = localDeviceName,
-            btMac = "", // Bluetooth is Tap-to-Connect ONLY; excluded from QR code
+            btMac = "",
             wifiDirectMac = "",
             topologyMode = settingsStore.topologyMode.value,
-            lastKnownIp = lanTransport.getPrimaryLocalIpv4(),
+            lastKnownIp = currentLanIp,
+            lanIpv4 = currentLanIp.orEmpty(),
+            lanPrefixLength = 24,
             wifiDirectSsid = activeGroup?.wifiDirectSsid?.ifBlank { wfStatus.groupNetworkName.orEmpty() } ?: wfStatus.groupNetworkName.orEmpty(),
             wifiDirectPassphrase = activeGroup?.wifiDirectPassphrase.orEmpty(),
             groupOwnerIp = wfStatus.groupOwnerIp ?: WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP,
@@ -516,21 +587,24 @@ class TransportRouter(
 
     fun prepareWifiDirectQrGroup(onUpdated: (ControlPacket.QrPairingPayload) -> Unit = {}) {
         if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+        lanTransport.broadcastDiscoveryBeaconOnce()
+        internetProxyServer.start()
         wifiDirectTransport.start()
         qrPairingManager.prepareWifiDirectGroupForQr(buildLocalQrPairingPayload(), onUpdated)
     }
 
     fun connectFromQrPayload(payload: ControlPacket.QrPairingPayload) {
         val existingSaved = settingsStore.getSavedPeer(payload.deviceId)
-        val targetIp = payload.groupOwnerIp.ifBlank {
-            payload.lastKnownIp ?: WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP
+        val fastLanIp = payload.lanIpv4.ifBlank { payload.lastKnownIp.orEmpty() }
+        val targetIp = fastLanIp.ifBlank {
+            payload.groupOwnerIp.ifBlank { WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP }
         }
         val targetPort = if (payload.controlPort > 0) payload.controlPort else LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT
         settingsStore.upsertSavedPeer(
             SavedPeerRecord(
                 deviceId = payload.deviceId,
                 customName = existingSaved?.customName ?: payload.deviceName,
-                btMac = existingSaved?.btMac.orEmpty(), // Never overwrite or connect BT via QR
+                btMac = existingSaved?.btMac.orEmpty(),
                 wifiDirectMac = payload.wifiDirectMac.ifBlank { existingSaved?.wifiDirectMac.orEmpty() },
                 lastIp = targetIp,
                 isDefault = existingSaved?.isDefault ?: settingsStore.savedPeers.value.isEmpty(),
@@ -541,17 +615,54 @@ class TransportRouter(
             )
         )
         if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
-        qrPairingManager.joinScannedWifiDirectGroup(payload) { groupOwnerIp, port ->
-            lanTransport.connectToHost(host = groupOwnerIp, port = port, expectedPeerId = payload.deviceId)
-            refreshHealthInternal("QR Wi-Fi Direct paired -> ${payload.deviceName} ($groupOwnerIp:$port)")
+        internetProxyServer.start()
+
+        scope.launch {
+            if (fastLanIp.isNotBlank() && fastLanIp != WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP) {
+                refreshHealthInternal("Checking shared Wi-Fi / Hotspot fast link to $fastLanIp...")
+                val fastConnected = lanTransport.tryFastConnectToHost(
+                    host = fastLanIp,
+                    port = targetPort,
+                    expectedPeerId = payload.deviceId,
+                    timeoutMs = 450
+                )
+                if (fastConnected) {
+                    packetCoordinator.upsertDiscoveredPeer(
+                        peerId = payload.deviceId,
+                        host = fastLanIp,
+                        tcpPort = targetPort,
+                        transport = TransportType.LAN_MDNS
+                    )
+                    refreshHealthInternal("Fast QR paired over shared Wi-Fi/Hotspot -> ${payload.deviceName} ($fastLanIp)")
+                    return@launch
+                }
+            }
+            qrPairingManager.joinScannedWifiDirectGroup(payload) { groupOwnerIp, port ->
+                lanTransport.connectToHost(host = groupOwnerIp, port = port, expectedPeerId = payload.deviceId)
+                refreshHealthInternal("QR Wi-Fi Direct paired -> ${payload.deviceName} ($groupOwnerIp:$port)")
+            }
         }
+    }
+
+    fun connectSavedPeerByIp(peerId: String, ipAddress: String) {
+        if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+        lanTransport.broadcastDiscoveryBeaconOnce()
+        lanTransport.connectToHost(
+            host = ipAddress,
+            port = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+            expectedPeerId = peerId
+        )
+        refreshHealthInternal("Connecting over Wi-Fi TCP -> $ipAddress")
     }
 
     fun reconnectSavedBluetoothPeers() {
         settingsStore.savedPeers.value
             .sortedByDescending { it.isDefault }
-            .take(MAX_CONNECTED_PEERS)
-            .forEach { record -> if (record.btMac.isNotBlank()) bluetoothTransport.connectToDevice(record.btMac) }
+            .forEach { record ->
+                if (record.btMac.isNotBlank()) {
+                    bluetoothTransport.connectToDevice(record.btMac)
+                }
+            }
     }
 
     fun requestHighBandwidthLink() {
@@ -561,6 +672,7 @@ class TransportRouter(
             return
         }
         if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+        lanTransport.broadcastDiscoveryBeaconOnce()
         wifiDirectTransport.start()
         when (settingsStore.connectionPriority.value) {
             ConnectionPriority.WIFI_HOTSPOT_FIRST -> escalateToSystemHotspot(HotspotBand.BAND_5GHZ)
@@ -575,8 +687,9 @@ class TransportRouter(
     }
 
     fun startBtDiscoveryScan(): Boolean {
+        if (lanTransport.isRunning) lanTransport.broadcastDiscoveryBeaconOnce()
         val started = bluetoothTransport.startDiscoveryScan()
-        refreshHealthInternal(if (started) "Bluetooth discovery scan active" else "Bluetooth scan unavailable")
+        refreshHealthInternal(if (started) "Bluetooth & LAN discovery scan active" else "Bluetooth scan unavailable")
         return started
     }
 
@@ -641,7 +754,7 @@ class TransportRouter(
         }
         val firstBtPeer = bluetoothTransport.connectedControlPeers().firstOrNull()
         val sig = signalMonitor.readLocalSignalSnapshot(firstBtPeer)
-        val caps = PermissionRequirementChecker.readLocalCapabilities(context, sig.hasSimCard, qrPairingManager.getOrCreateSessionAuthToken())
+        val caps = getOrRefreshLocalCapabilities(hasSim = sig.hasSimCard)
         return PeerDeviceState(
             deviceId = localDeviceId,
             deviceName = localDeviceName,
@@ -688,12 +801,14 @@ class TransportRouter(
     }
 
     fun stepDownWifiRadiosForEco(reason: String) {
+        val isThermalEmergency = idlePowerController.powerState.value.isThermalThrottled
+        // Never step down intentional Hotspot/LAN during normal Backpack Mode unless overheating
+        if (!isThermalEmergency && (isBackpackMode || hotspotWakeController.state.value.isActive || lanTransport.connectedPeerIds().isNotEmpty())) {
+            return
+        }
         runCatching {
             if (_health.value.wifiDirectStatus.isGroupFormed) {
                 wifiDirectTransport.teardownGroup()
-            }
-            if (hotspotWakeController.state.value.isActive) {
-                hotspotWakeController.stopLocalHotspot()
             }
             hotspotWakeController.disconnectRemoteHotspot()
             val cm = context.getSystemService(ConnectivityManager::class.java)
@@ -791,7 +906,6 @@ class TransportRouter(
     internal fun publishPeersInternal() {
         _peers.value = peerMap.values
             .sortedWith(compareByDescending<PeerDeviceState> { it.isDefaultPeer }.thenByDescending { it.isSavedPeer }.thenBy { it.customAliasName ?: it.deviceName })
-            .take(MAX_CONNECTED_PEERS)
     }
 
     internal fun emitIncomingPongInternal(pair: Pair<String, ControlPacket.ClockPingPong>) {
@@ -812,6 +926,7 @@ class TransportRouter(
             rxPacketCount = rxPacketCounter.get(),
             lastWatchdogNote = note ?: current.lastWatchdogNote,
             powerTier = power.tier,
+            heartbeatIntervalMs = power.heartbeatIntervalMs,
             powerStatusNote = power.statusNote
         )
     }

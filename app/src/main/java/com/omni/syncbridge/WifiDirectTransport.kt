@@ -9,7 +9,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.NetworkInfo
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -85,8 +84,10 @@ class WifiDirectTransport(
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                     val ch = channel ?: return
                     @Suppress("DEPRECATION")
-                    val netInfo = intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
-                    if (netInfo?.isConnected == true) {
+                    val netInfo = intent.getParcelableExtra<android.net.NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
+                    @Suppress("DEPRECATION")
+                    val isNetConnected = netInfo?.isConnected == true
+                    if (isNetConnected) {
                         manager?.requestConnectionInfo(ch, connectionInfoListener)
                         if (hasP2pPermissions()) {
                             manager?.requestGroupInfo(ch) { group ->
@@ -323,6 +324,7 @@ class WifiDirectTransport(
     private fun bindProcessToWifiNetwork() {
         runCatching {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+            @Suppress("DEPRECATION")
             val wifiNet = cm.allNetworks.firstOrNull { net ->
                 val caps = cm.getNetworkCapabilities(net)
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true

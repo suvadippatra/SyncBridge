@@ -26,13 +26,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.pow
 
 /**
- * Handles `SYSTEM_AUDIO` (`MediaProjection` + `AudioPlaybackCaptureConfiguration`) and
- * `LIVE_MIC` (`AudioRecord`) capture, Host local delay ring-buffer playout, and automatic
- * `CHANNEL_IN_STEREO` -> `CHANNEL_IN_MONO` fallback with mono-to-stereo sample duplication
- * for single-microphone devices.
+ * Handles `SYSTEM_AUDIO` (`MediaProjection` + `AudioPlaybackCaptureConfiguration` on Android 10+) and
+ * `LIVE_MIC` (`AudioRecord` on Android 8+) capture, Host local delay ring-buffer playout,
+ * software Mic Gain Boost (+0 to +12 dB) with Silence Noise Gate, and automatic
+ * `CHANNEL_IN_STEREO` -> `CHANNEL_IN_MONO` fallback with mono-to-stereo sample duplication.
  */
 internal class LiveMicAndSystemCaptureEngine(
     private val context: Context,
@@ -46,6 +50,12 @@ internal class LiveMicAndSystemCaptureEngine(
     private val frameSequence = AtomicInteger(0)
     private val senderRingBuffer = SenderAudioRingBuffer(capacityFrames = 80)
 
+    /**
+     * Dedicated DSP runtime state for the Host local delayed monitor track so it never races
+     * with [UdpAndBtAudioTransport.mixerRuntimeState] used by the Receiver playout loop.
+     */
+    private val localMonitorMixerState = SpatialMixer.MixerRuntimeState()
+
     private var captureRecord: AudioRecord? = null
     private var senderLocalTrack: AudioTrack? = null
     private var captureJob: Job? = null
@@ -56,7 +66,7 @@ internal class LiveMicAndSystemCaptureEngine(
 
     fun setLocalMonitorMuted(muted: Boolean) {
         val track = senderLocalTrack ?: return
-        val allowMonitor = localMonitorPreference && !muted
+        val allowMonitor = localMonitorPreference && !muted && stateReader().localSpeakerMonitorEnabled
         runCatching { track.setVolume(if (allowMonitor) 1f else 0f) }
     }
 
@@ -82,7 +92,7 @@ internal class LiveMicAndSystemCaptureEngine(
     fun startSystemAudioCapture(mediaProjection: MediaProjection, engineEnabled: Boolean): Boolean {
         if (!engineEnabled) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            stateUpdater { copy(statusMessage = "AudioPlaybackCapture requires Android 10 (API 29)+") }
+            stateUpdater { copy(statusMessage = "System Audio Capture requires Android 10+ (use Live Play or Live Mic on Android 8/9)") }
             return false
         }
         stopLiveMicCapture()
@@ -119,13 +129,14 @@ internal class LiveMicAndSystemCaptureEngine(
                 return false
             }
 
-            localMonitorPreference = true
+            localMonitorPreference = stateReader().localSpeakerMonitorEnabled
+            localMonitorMixerState.reset()
             val localTrack = transport.createLowLatencyAudioTrack(
                 sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_WIFI_HZ,
                 channelOutMask = AudioFormat.CHANNEL_OUT_STEREO,
                 frameBytes = MultiSpeakerAudioEngine.PCM_FRAME_BYTES_48K_STEREO
             )
-            localTrack.setVolume(if (groupCoordinator.isLocalMuted()) 0f else 1f)
+            localTrack.setVolume(if (localMonitorPreference && !groupCoordinator.isLocalMuted()) 1f else 0f)
             localTrack.play()
             record.startRecording()
 
@@ -134,7 +145,7 @@ internal class LiveMicAndSystemCaptureEngine(
             senderRingBuffer.clear()
             transport.openTxSocket()
 
-            startSenderCaptureAndBroadcastLoop(record, isMonoInput = false)
+            startSenderCaptureAndBroadcastLoop(record, isMonoInput = false, isMicCapture = false)
             startSenderDelayedLocalPlayoutLoop(localTrack)
 
             stateUpdater {
@@ -182,13 +193,14 @@ internal class LiveMicAndSystemCaptureEngine(
                 return false
             }
 
-            localMonitorPreference = enableLocalMonitor
+            localMonitorPreference = enableLocalMonitor && stateReader().localSpeakerMonitorEnabled
+            localMonitorMixerState.reset()
             val localTrack = transport.createLowLatencyAudioTrack(
                 sampleRateHz = MultiSpeakerAudioEngine.SAMPLE_RATE_WIFI_HZ,
                 channelOutMask = AudioFormat.CHANNEL_OUT_STEREO,
                 frameBytes = MultiSpeakerAudioEngine.PCM_FRAME_BYTES_48K_STEREO
             )
-            localTrack.setVolume(if (enableLocalMonitor && !groupCoordinator.isLocalMuted()) 1f else 0f)
+            localTrack.setVolume(if (localMonitorPreference && !groupCoordinator.isLocalMuted()) 1f else 0f)
             localTrack.play()
             micHandle.record.startRecording()
 
@@ -197,7 +209,11 @@ internal class LiveMicAndSystemCaptureEngine(
             senderRingBuffer.clear()
             transport.openTxSocket()
 
-            startSenderCaptureAndBroadcastLoop(micHandle.record, isMonoInput = micHandle.isMonoFallback)
+            startSenderCaptureAndBroadcastLoop(
+                record = micHandle.record,
+                isMonoInput = micHandle.isMonoFallback,
+                isMicCapture = true
+            )
             startSenderDelayedLocalPlayoutLoop(localTrack)
 
             val micModeLabel = if (micHandle.isMonoFallback) "48kHz Mono->Stereo" else "48kHz Stereo"
@@ -305,7 +321,11 @@ internal class LiveMicAndSystemCaptureEngine(
         }.getOrNull()
     }
 
-    private fun startSenderCaptureAndBroadcastLoop(record: AudioRecord, isMonoInput: Boolean) {
+    private fun startSenderCaptureAndBroadcastLoop(
+        record: AudioRecord,
+        isMonoInput: Boolean,
+        isMicCapture: Boolean
+    ) {
         captureJob?.cancel()
         val readBufSize = if (isMonoInput) {
             PCM_FRAME_BYTES_48K_MONO
@@ -336,10 +356,15 @@ internal class LiveMicAndSystemCaptureEngine(
                 }
                 if (offset < readBuf.size || !isActive) continue
 
-                val pcmStereo = if (isMonoInput) {
+                val rawStereo = if (isMonoInput) {
                     duplicateMonoToStereo48k(readBuf)
                 } else {
                     readBuf
+                }
+                val pcmStereo = if (isMicCapture) {
+                    applyMicGainAndNoiseGate(rawStereo, stateReader().micGainBoostDb)
+                } else {
+                    rawStereo
                 }
 
                 val seq = frameSequence.incrementAndGet()
@@ -365,6 +390,23 @@ internal class LiveMicAndSystemCaptureEngine(
         }
     }
 
+    private fun applyMicGainAndNoiseGate(pcmBytes: ByteArray, gainDb: Float): ByteArray {
+        if (gainDb <= 0.1f) return pcmBytes
+        val linearGain = 10.0.pow(gainDb.toDouble() / 20.0).toFloat()
+        val out = ByteArray(pcmBytes.size)
+        val inBuf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        val count = pcmBytes.size / 2
+        val gateThreshold = 140
+        for (i in 0 until count) {
+            val s = inBuf.short.toInt()
+            val gated = if (abs(s) < gateThreshold) (s / 2) else s
+            val boosted = (gated * linearGain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            outBuf.putShort(boosted)
+        }
+        return out
+    }
+
     private fun startSenderDelayedLocalPlayoutLoop(track: AudioTrack) {
         senderLocalPlayoutJob?.cancel()
         senderLocalPlayoutJob = scope.launch(Dispatchers.IO) {
@@ -372,8 +414,21 @@ internal class LiveMicAndSystemCaptureEngine(
                 val nowSynced = transport.getSyncedTimeMs()
                 val dueFrame = senderRingBuffer.pollDueFrame(nowSynced)
                 if (dueFrame != null) {
-                    if (!groupCoordinator.isLocalMuted()) {
-                        track.write(dueFrame.pcmBytes, 0, dueFrame.pcmBytes.size)
+                    val localCfg = groupCoordinator.getLocalSpeakerConfig()
+                    val allowLocalMonitor = localMonitorPreference &&
+                        stateReader().localSpeakerMonitorEnabled &&
+                        !localCfg.isMuted &&
+                        !groupCoordinator.isLocalMuted()
+                    if (allowLocalMonitor) {
+                        localMonitorMixerState.spatialStageMultiplier = transport.mixerRuntimeState.spatialStageMultiplier
+                        localMonitorMixerState.eqPreset = stateReader().audioEqPreset
+                        val mixed = SpatialMixer.processPcm16Frame(
+                            pcmBytes = dueFrame.pcmBytes,
+                            channelCount = dueFrame.channelCount,
+                            config = localCfg,
+                            runtimeState = localMonitorMixerState
+                        )
+                        track.write(mixed, 0, mixed.size)
                     }
                 } else {
                     delay(2L)
@@ -383,13 +438,8 @@ internal class LiveMicAndSystemCaptureEngine(
     }
 
     companion object {
-        /** 48,000 Hz * 0.010s * 1 channel * 2 bytes = 960 bytes per 10ms mono frame. */
         const val PCM_FRAME_BYTES_48K_MONO = 960
 
-        /**
-         * Duplicates each 16-bit little-endian mono PCM sample into matching Left & Right
-         * stereo samples so single-mic 48kHz devices produce exact 1,920-byte stereo 10ms frames.
-         */
         fun duplicateMonoToStereo48k(monoPcm: ByteArray): ByteArray {
             val sampleCount = monoPcm.size / 2
             if (sampleCount <= 0) return ByteArray(0)

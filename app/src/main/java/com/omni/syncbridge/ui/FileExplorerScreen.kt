@@ -1,14 +1,17 @@
 package com.omni.syncbridge.ui
 
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,6 +30,7 @@ import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Description
@@ -36,9 +40,12 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -51,8 +58,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -62,24 +72,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.exoplayer.ExoPlayer
-import android.graphics.BitmapFactory
-import android.util.LruCache
-import androidx.compose.foundation.Image
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import com.omni.syncbridge.FileExplorerUiState
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.RemoteFileEntry
+import com.omni.syncbridge.files.FileTransferRecord
+import com.omni.syncbridge.files.QueuedTransferStatus
+import com.omni.syncbridge.files.TransferDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -110,7 +118,11 @@ fun FileExplorerScreen(
     onRequestUploadFile: () -> Unit,
     onTriggerTransportElevation: () -> Unit,
     onGoToDevicesTab: () -> Unit = {},
-    onCastEntryToStudio: (RemoteFileEntry) -> Unit = {}
+    onCastEntryToStudio: (RemoteFileEntry) -> Unit = {},
+    onToggleRequireFileAcceptConfirmation: (Boolean) -> Unit = {},
+    onApproveIncomingTransfer: (String) -> Unit = {},
+    onCancelOrRemoveTransfer: (String) -> Unit = {},
+    onClearCompletedTransfers: () -> Unit = {}
 ) {
     var previewLocalStorageWhenDisconnected by remember { mutableStateOf(false) }
     var selectedOtherFileForDownload by remember { mutableStateOf<RemoteFileEntry?>(null) }
@@ -133,11 +145,25 @@ fun FileExplorerScreen(
                 currentPath = fileState.currentPath,
                 freeSpaceBytes = fileState.freeSpaceBytes,
                 totalSpaceBytes = fileState.totalSpaceBytes,
-                peerLabel = primaryPeer?.deviceName ?: "Remote Tablet",
+                peerLabel = primaryPeer?.deviceName ?: "Saved Device",
                 onOpenDirectory = onOpenDirectory,
                 onNavigateUp = onNavigateUp,
                 onRefreshDirectory = onRefreshDirectory,
                 onRequestUploadFile = onRequestUploadFile
+            )
+        }
+
+        // 1B. Transfers & Offline Send Queue Card (Shows received files in Downloads/SyncBridge, queued offline sends, & privacy toggle!)
+        item {
+            TransfersAndOfflineQueueCard(
+                transferRecords = fileState.transferRecords,
+                requireConfirmation = fileState.requireFileAcceptConfirmation,
+                lastError = fileState.lastError,
+                onToggleRequireConfirmation = onToggleRequireFileAcceptConfirmation,
+                onApproveTransfer = onApproveIncomingTransfer,
+                onCancelTransfer = onCancelOrRemoveTransfer,
+                onClearCompleted = onClearCompletedTransfers,
+                onQueueNewFile = onRequestUploadFile
             )
         }
 
@@ -350,7 +376,7 @@ fun FileExplorerScreen(
             }
         }
 
-        // 4. Non-Media Preview Bar & Download Progress Banner (360dp Fix: Filename Stacked Above Action Buttons)
+        // 4. Non-Media Preview Bar & Download Progress Banner
         val progress = fileState.transferProgress ?: 0f
         if (progress > 0f || selectedOtherFileForDownload != null) {
             item {
@@ -371,7 +397,6 @@ fun FileExplorerScreen(
                     ) {
                         val fileForDownload = selectedOtherFileForDownload
                         if (fileForDownload != null && progress <= 0f) {
-                            // Top Row: Full Filename + File Size + Close Icon (Never clipped by action buttons on 360dp!)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -386,7 +411,7 @@ fun FileExplorerScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${formatBytes(fileForDownload.sizeBytes)} · Never downloaded automatically",
+                                        text = "${formatBytes(fileForDownload.sizeBytes)} · Saves to Downloads/SyncBridge",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -399,7 +424,6 @@ fun FileExplorerScreen(
                                 }
                             }
 
-                            // Bottom Row: Action Buttons Stacked Below Filename
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -474,41 +498,51 @@ fun FileExplorerScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 32.dp),
+                            .padding(horizontal = 24.dp, vertical = 28.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Surface(
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.secondaryContainer,
-                            modifier = Modifier.size(64.dp)
+                            modifier = Modifier.size(60.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Default.CloudOff,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.size(28.dp)
                                 )
                             }
                         }
                         Text(
-                            text = "Not connected to a remote device",
+                            text = "Device Offline — Offline Send Queue Ready",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            text = "Link your bagged Tablet or Phone to browse, upload, and stream 2GB+ movies with zero local storage usage.",
+                            text = "You can pick files to send right now. SyncBridge remembers this saved device and will automatically transfer queued files the next time you connect.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
+                        Button(
+                            onClick = onRequestUploadFile,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("queue_file_offline_button")
+                        ) {
+                            Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Queue File for Next Connect")
+                        }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Button(
+                            FilledTonalButton(
                                 onClick = onGoToDevicesTab,
                                 modifier = Modifier.testTag("go_to_devices_button")
                             ) {
@@ -560,7 +594,6 @@ fun FileExplorerScreen(
                 }
             }
         } else if (isExpanded) {
-            // 3-Column Grid on Tablet
             items(fileState.entries.chunked(3), key = { chunk -> chunk.first().path }) { rowEntries ->
                 Row(
                     modifier = Modifier
@@ -605,6 +638,199 @@ fun FileExplorerScreen(
 }
 
 @Composable
+private fun TransfersAndOfflineQueueCard(
+    transferRecords: List<FileTransferRecord>,
+    requireConfirmation: Boolean,
+    lastError: String?,
+    onToggleRequireConfirmation: (Boolean) -> Unit,
+    onApproveTransfer: (String) -> Unit,
+    onCancelTransfer: (String) -> Unit,
+    onClearCompleted: () -> Unit,
+    onQueueNewFile: () -> Unit
+) {
+    ElevatedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("transfers_and_offline_queue_card"),
+        shape = RoundedCornerShape(18.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SwapVert,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Transfers & Offline Queue",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Saved in Downloads/SyncBridge",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (transferRecords.any { it.status == QueuedTransferStatus.COMPLETED }) {
+                    TextButton(
+                        onClick = onClearCompleted,
+                        modifier = Modifier.testTag("clear_completed_transfers_button")
+                    ) {
+                        Text("Clear Done", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            // Privacy Switch: Ask confirmation before accepting incoming files (Off by default per user request)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Ask confirmation before saving received files (Privacy)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = requireConfirmation,
+                    onCheckedChange = onToggleRequireConfirmation,
+                    modifier = Modifier.testTag("require_file_accept_confirmation_switch")
+                )
+            }
+
+            if (!lastError.isNullOrBlank() && lastError.contains("storage", ignoreCase = true)) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = lastError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
+            if (transferRecords.isEmpty()) {
+                Text(
+                    text = "No queued or recent file transfers. Tap Upload to send now or queue for next connect.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                transferRecords.take(6).forEach { item ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("transfer_record_${item.fileName}")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${if (item.direction == TransferDirection.OUTGOING_SEND) "↑ " else "↓ "}${item.fileName}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${formatBytes(item.totalBytes)} · ${item.errorNote ?: item.status.label}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (item.status == QueuedTransferStatus.FAILED_NO_SPACE) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (item.status == QueuedTransferStatus.PENDING_USER_APPROVAL) {
+                                        FilledTonalButton(
+                                            onClick = { onApproveTransfer(item.transferId) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Accept", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { onCancelTransfer(item.transferId) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove transfer",
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (item.status == QueuedTransferStatus.TRANSFERRING) {
+                                LinearProgressIndicator(
+                                    progress = { item.progressFraction },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CleanFilesToolbarAndBreadcrumbsCard(
     currentPath: String,
     freeSpaceBytes: Long,
@@ -635,7 +861,6 @@ private fun CleanFilesToolbarAndBreadcrumbsCard(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Row 1: Scrollable Breadcrumb Chips (Internal Storage > Download > Movies)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -679,7 +904,6 @@ private fun CleanFilesToolbarAndBreadcrumbsCard(
                 }
             }
 
-            // Row 2: Storage Usage Bar on Left + Crisp Icon Buttons (Up Folder, Refresh, Upload) on Right
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -769,60 +993,47 @@ private fun GoogleFilesStyleEntryRow(
     entry: RemoteFileEntry,
     peerHost: String?,
     peerPort: Int,
-    sessionToken: String? = null,
+    sessionToken: String?,
     onOpenFolder: () -> Unit,
     onPlayMedia: () -> Unit,
     onSelectOtherFile: () -> Unit,
     onDownloadDirect: () -> Unit
 ) {
-    val lowerName = entry.name.lowercase(Locale.getDefault())
-    val isImageOrVideo = !entry.isDirectory && (
-        entry.mimeType.startsWith("image/") ||
-            entry.mimeType.startsWith("video/") ||
-            lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
-            lowerName.endsWith(".png") || lowerName.endsWith(".webp") ||
-            lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") ||
-            lowerName.endsWith(".mov") || lowerName.endsWith(".webm")
-        )
-    val isStreamableMedia = !entry.isDirectory && (
-        entry.mimeType.startsWith("video/") ||
-            entry.mimeType.startsWith("audio/") ||
-            lowerName.endsWith(".mp4") ||
-            lowerName.endsWith(".mkv") ||
-            lowerName.endsWith(".mov") ||
-            lowerName.endsWith(".webm") ||
-            lowerName.endsWith(".mp3") ||
-            lowerName.endsWith(".wav") ||
-            lowerName.endsWith(".flac")
-        )
+    val isStreamableMedia = entry.mimeType.startsWith("video/") || entry.mimeType.startsWith("audio/")
+    val isThumbnailSupported = !entry.isDirectory &&
+        (entry.mimeType.startsWith("image/") || entry.mimeType.startsWith("video/"))
 
-    val thumbnailUrl = remember(peerHost, peerPort, entry.path, isImageOrVideo, sessionToken) {
-        if (!isImageOrVideo || peerHost.isNullOrBlank()) null
-        else {
-            val encoded = URLEncoder.encode(entry.path, StandardCharsets.UTF_8.name())
-            val tokenParam = sessionToken?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: ""
-            "http://$peerHost:$peerPort/api/thumbnail?path=$encoded$tokenParam"
-        }
+    val (iconVector, iconBgColor, iconTint) = resolveFileVisuals(entry)
+    var thumbnailBitmap by remember(entry.path, peerHost) {
+        val key = "${peerHost.orEmpty()}:${entry.path}"
+        mutableStateOf(RemoteThumbnailMemoryCache.lru.get(key))
     }
-    var thumbnailBitmap by remember(thumbnailUrl) {
-        mutableStateOf(thumbnailUrl?.let { RemoteThumbnailMemoryCache.lru.get(it) })
-    }
-    LaunchedEffect(thumbnailUrl) {
-        if (thumbnailUrl != null && thumbnailBitmap == null) {
-            val fetched = withContext(Dispatchers.IO) {
+
+    if (isThumbnailSupported && !peerHost.isNullOrBlank() && thumbnailBitmap == null) {
+        LaunchedEffect(entry.path, peerHost, peerPort, sessionToken) {
+            val cacheKey = "$peerHost:${entry.path}"
+            val cached = RemoteThumbnailMemoryCache.lru.get(cacheKey)
+            if (cached != null) {
+                thumbnailBitmap = cached
+                return@LaunchedEffect
+            }
+            val loaded = withContext(Dispatchers.IO) {
                 runCatching {
-                    val conn = (URL(thumbnailUrl).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        sessionToken?.takeIf { it.isNotBlank() }?.let {
-                            setRequestProperty("x-syncbridge-token", it)
+                    val encPath = URLEncoder.encode(entry.path, StandardCharsets.UTF_8.name())
+                    val tokenParam = if (!sessionToken.isNullOrBlank()) "&token=$sessionToken" else ""
+                    val url = URL("http://$peerHost:$peerPort/api/thumbnail?path=$encPath$tokenParam")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 3_500
+                        readTimeout = 5_000
+                        if (!sessionToken.isNullOrBlank()) {
+                            setRequestProperty("X-SyncBridge-Token", sessionToken)
                         }
-                        connectTimeout = 4_000
-                        readTimeout = 6_000
                     }
                     try {
                         if (conn.responseCode in 200..299) {
-                            val bytes = conn.inputStream.use { it.readBytes() }
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            conn.inputStream.use { stream ->
+                                BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                            }
                         } else {
                             null
                         }
@@ -831,15 +1042,11 @@ private fun GoogleFilesStyleEntryRow(
                     }
                 }.getOrNull()
             }
-            if (fetched != null) {
-                RemoteThumbnailMemoryCache.lru.put(thumbnailUrl, fetched)
-                thumbnailBitmap = fetched
+            if (loaded != null) {
+                RemoteThumbnailMemoryCache.lru.put(cacheKey, loaded)
+                thumbnailBitmap = loaded
             }
         }
-    }
-
-    val (iconVector, iconBgColor, iconTint) = remember(entry.name, entry.isDirectory, entry.mimeType) {
-        resolveFileVisuals(entry)
     }
 
     Card(

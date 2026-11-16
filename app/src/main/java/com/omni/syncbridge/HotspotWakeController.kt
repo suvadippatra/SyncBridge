@@ -33,6 +33,8 @@ data class HotspotWakeState(
     val pendingRemoteHotspotSsid: String? = null,
     val pendingRemoteHotspotIp: String? = null,
     val hotspotPasswordDenialReason: String? = null,
+    val isInternetProxyRunning: Boolean = true,
+    val proxyPort: Int = 45458,
     val statusNote: String = "Standby"
 )
 
@@ -175,11 +177,11 @@ class HotspotWakeController(
     @SuppressLint("MissingPermission")
     fun startSystemTetheredHotspot(preferredBand: HotspotBand = HotspotBand.BAND_5GHZ) {
         val wm = wifiManager ?: return
-        val startedTetheringReflection = tryStartSystemTetheringReflection()
-        val triggeredQuickSettingsTile = if (!startedTetheringReflection) {
-            AutoBypassAccessibilityService.requestQuickSettingsHotspotToggle()
+        val triggeredQuickSettingsTile = AutoBypassAccessibilityService.requestQuickSettingsHotspotToggle()
+        val startedTetheringReflection = if (!triggeredQuickSettingsTile) {
+            tryStartSystemTetheringReflection()
         } else {
-            false
+            true
         }
 
         val systemApCreds = readSystemSoftApCredentialsReflection(wm)
@@ -285,7 +287,7 @@ class HotspotWakeController(
                     activeBand = preferredBand,
                     ssid = ssid,
                     passphrase = pass,
-                    statusNote = "Hotspot active ($ssid · ${preferredBand.label})"
+                    statusNote = "Hotspot active ($ssid · ${preferredBand.label} · Internet Proxy :45458)"
                 )
                 onHotspotActive(ssid, pass)
             }
@@ -479,8 +481,11 @@ class HotspotWakeController(
                     @Suppress("DEPRECATION")
                     val netId = wm.addNetwork(config)
                     if (netId != -1) {
+                        @Suppress("DEPRECATION")
                         wm.disconnect()
+                        @Suppress("DEPRECATION")
                         wm.enableNetwork(netId, true)
+                        @Suppress("DEPRECATION")
                         wm.reconnect()
                         val resolvedTarget = targetIp?.takeIf { it.isNotBlank() } ?: "192.168.43.1"
                         _state.value = _state.value.copy(

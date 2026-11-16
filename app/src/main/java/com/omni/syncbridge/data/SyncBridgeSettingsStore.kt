@@ -2,6 +2,8 @@ package com.omni.syncbridge.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.omni.syncbridge.AudioEqPreset
+import com.omni.syncbridge.AudioQualityPreset
 import com.omni.syncbridge.HeadphoneRoutingMode
 import com.omni.syncbridge.PacketCodec
 import com.omni.syncbridge.PowerSavingModules
@@ -37,14 +39,15 @@ data class AudioCalibrationSettings(
     val perDeviceOffsetMap: Map<String, Long> = emptyMap()
 ) {
     companion object {
-        const val DEFAULT_ACTION_DELAY_MS = 200L
-        const val DEFAULT_MASTER_SPEAKER_DELAY_MS = 120L
+        const val DEFAULT_ACTION_DELAY_MS = 60L
+        const val DEFAULT_MASTER_SPEAKER_DELAY_MS = 45L
     }
 }
 
 /**
  * Persistent SharedPreferences ("syncbridge_settings") store backing hardware,
- * topology mode, routing, power module, audio calibration, and UI preference state.
+ * topology mode, routing, power module, audio calibration, file transfer privacy,
+ * dual-SIM selection, and UI preference state.
  */
 class SyncBridgeSettingsStore(context: Context) {
 
@@ -168,6 +171,68 @@ class SyncBridgeSettingsStore(context: Context) {
     val pauseForBankingAppsEnabled: StateFlow<Boolean> =
         _pauseForBankingAppsEnabled.asStateFlow()
 
+    private val _autoPlayOpenGroupAudio = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_PLAY_OPEN_GROUP_AUDIO, true)
+    )
+    val autoPlayOpenGroupAudio: StateFlow<Boolean> =
+        _autoPlayOpenGroupAudio.asStateFlow()
+
+    // Phase 2 User-Confirmed Controls:
+    // 1. Host control over whether secondary Receiver devices are allowed to start Studio broadcasts
+    private val _allowReceiverStudioBroadcast = MutableStateFlow(
+        prefs.getBoolean(KEY_ALLOW_RECEIVER_STUDIO_BROADCAST, false)
+    )
+    val allowReceiverStudioBroadcast: StateFlow<Boolean> =
+        _allowReceiverStudioBroadcast.asStateFlow()
+
+    // 2. Incoming File Transfer Confirmation (Default: false = auto-save to Downloads/SyncBridge; true = ask for privacy)
+    private val _requireFileAcceptConfirmation = MutableStateFlow(
+        prefs.getBoolean(KEY_REQUIRE_FILE_ACCEPT_CONFIRMATION, false)
+    )
+    val requireFileAcceptConfirmation: StateFlow<Boolean> =
+        _requireFileAcceptConfirmation.asStateFlow()
+
+    // 3. Auto-copy incoming 4-8 digit OTP to clipboard
+    private val _autoCopyIncomingOtp = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_COPY_INCOMING_OTP, true)
+    )
+    val autoCopyIncomingOtp: StateFlow<Boolean> =
+        _autoCopyIncomingOtp.asStateFlow()
+
+    // 4. Two-way notification dismiss sync
+    private val _twoWayNotificationDismissSync = MutableStateFlow(
+        prefs.getBoolean(KEY_TWO_WAY_NOTIF_DISMISS_SYNC, true)
+    )
+    val twoWayNotificationDismissSync: StateFlow<Boolean> =
+        _twoWayNotificationDismissSync.asStateFlow()
+
+    // 5. Dual-SIM outgoing preference (-1 = Ask every time when dual SIM, 0 = SIM 1, 1 = SIM 2)
+    private val _preferredOutgoingSimSlot = MutableStateFlow(
+        prefs.getInt(KEY_PREFERRED_OUTGOING_SIM_SLOT, -1)
+    )
+    val preferredOutgoingSimSlot: StateFlow<Int> =
+        _preferredOutgoingSimSlot.asStateFlow()
+
+    // 6. Studio Local Speaker Monitor (Play on Host too while broadcasting)
+    private val _localSpeakerMonitorEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_LOCAL_SPEAKER_MONITOR_ENABLED, true)
+    )
+    val localSpeakerMonitorEnabled: StateFlow<Boolean> =
+        _localSpeakerMonitorEnabled.asStateFlow()
+
+    // 7. Studio Audio Quality & EQ Presets
+    private val _audioQualityPreset = MutableStateFlow(
+        readEnum(KEY_AUDIO_QUALITY_PRESET, AudioQualityPreset.LOSSLESS_48KHZ)
+    )
+    val audioQualityPreset: StateFlow<AudioQualityPreset> =
+        _audioQualityPreset.asStateFlow()
+
+    private val _audioEqPreset = MutableStateFlow(
+        readEnum(KEY_AUDIO_EQ_PRESET, AudioEqPreset.FLAT)
+    )
+    val audioEqPreset: StateFlow<AudioEqPreset> =
+        _audioEqPreset.asStateFlow()
+
     fun refreshFormFactor(smallestScreenWidthDp: Int) {
         _deviceFormFactor.value = detectFormFactor(smallestScreenWidthDp)
     }
@@ -194,6 +259,52 @@ class SyncBridgeSettingsStore(context: Context) {
     fun setPauseForBankingAppsEnabled(enabled: Boolean) {
         _pauseForBankingAppsEnabled.value = enabled
         prefs.edit().putBoolean(KEY_PAUSE_FOR_BANKING_APPS_ENABLED, enabled).apply()
+    }
+
+    fun setAutoPlayOpenGroupAudio(enabled: Boolean) {
+        _autoPlayOpenGroupAudio.value = enabled
+        prefs.edit().putBoolean(KEY_AUTO_PLAY_OPEN_GROUP_AUDIO, enabled).apply()
+    }
+
+    fun setAllowReceiverStudioBroadcast(allowed: Boolean) {
+        _allowReceiverStudioBroadcast.value = allowed
+        prefs.edit().putBoolean(KEY_ALLOW_RECEIVER_STUDIO_BROADCAST, allowed).apply()
+    }
+
+    fun setRequireFileAcceptConfirmation(required: Boolean) {
+        _requireFileAcceptConfirmation.value = required
+        prefs.edit().putBoolean(KEY_REQUIRE_FILE_ACCEPT_CONFIRMATION, required).apply()
+    }
+
+    fun setAutoCopyIncomingOtp(enabled: Boolean) {
+        _autoCopyIncomingOtp.value = enabled
+        prefs.edit().putBoolean(KEY_AUTO_COPY_INCOMING_OTP, enabled).apply()
+    }
+
+    fun setTwoWayNotificationDismissSync(enabled: Boolean) {
+        _twoWayNotificationDismissSync.value = enabled
+        prefs.edit().putBoolean(KEY_TWO_WAY_NOTIF_DISMISS_SYNC, enabled).apply()
+    }
+
+    fun setPreferredOutgoingSimSlot(slotIndex: Int) {
+        val clamped = slotIndex.coerceIn(-1, 1)
+        _preferredOutgoingSimSlot.value = clamped
+        prefs.edit().putInt(KEY_PREFERRED_OUTGOING_SIM_SLOT, clamped).apply()
+    }
+
+    fun setLocalSpeakerMonitorEnabled(enabled: Boolean) {
+        _localSpeakerMonitorEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_LOCAL_SPEAKER_MONITOR_ENABLED, enabled).apply()
+    }
+
+    fun setAudioQualityPreset(preset: AudioQualityPreset) {
+        _audioQualityPreset.value = preset
+        prefs.edit().putString(KEY_AUDIO_QUALITY_PRESET, preset.name).apply()
+    }
+
+    fun setAudioEqPreset(preset: AudioEqPreset) {
+        _audioEqPreset.value = preset
+        prefs.edit().putString(KEY_AUDIO_EQ_PRESET, preset.name).apply()
     }
 
     fun getSavedPeer(id: String): SavedPeerRecord? =
@@ -397,7 +508,7 @@ class SyncBridgeSettingsStore(context: Context) {
     }
 
     fun setPerDeviceOffsetMs(deviceId: String, offsetMs: Long) {
-        val clamped = offsetMs.coerceIn(-100L, 100L)
+        val clamped = offsetMs.coerceIn(-300L, 300L)
         val updatedMap = _audioCalibration.value.perDeviceOffsetMap.toMutableMap().apply {
             put(deviceId, clamped)
         }
@@ -405,7 +516,7 @@ class SyncBridgeSettingsStore(context: Context) {
     }
 
     fun setPerDeviceOffsetMap(offsetMap: Map<String, Long>) {
-        val sanitized = offsetMap.mapValues { (_, v) -> v.coerceIn(-100L, 100L) }
+        val sanitized = offsetMap.mapValues { (_, v) -> v.coerceIn(-300L, 300L) }
         _audioCalibration.value = _audioCalibration.value.copy(perDeviceOffsetMap = sanitized)
         val encoded = runCatching { PacketCodec.json.encodeToString(sanitized) }.getOrDefault("{}")
         prefs.edit().putString(KEY_PER_DEVICE_OFFSET_MAP, encoded).apply()
@@ -475,7 +586,7 @@ class SyncBridgeSettingsStore(context: Context) {
                 KEY_MASTER_SPEAKER_DELAY_MS,
                 AudioCalibrationSettings.DEFAULT_MASTER_SPEAKER_DELAY_MS
             ).coerceIn(0L, 500L),
-            perDeviceOffsetMap = parsedMap.mapValues { (_, v) -> v.coerceIn(-100L, 100L) }
+            perDeviceOffsetMap = parsedMap.mapValues { (_, v) -> v.coerceIn(-300L, 300L) }
         )
     }
 
@@ -517,6 +628,15 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_HIDDEN_NOTIFICATION_PACKAGES = "hidden_notification_packages"
         private const val KEY_HAS_COMPLETED_PERMISSION_ONBOARDING = "has_completed_permission_onboarding"
         private const val KEY_PAUSE_FOR_BANKING_APPS_ENABLED = "pause_for_banking_apps_enabled"
+        private const val KEY_AUTO_PLAY_OPEN_GROUP_AUDIO = "auto_play_open_group_audio"
+        private const val KEY_ALLOW_RECEIVER_STUDIO_BROADCAST = "allow_receiver_studio_broadcast"
+        private const val KEY_REQUIRE_FILE_ACCEPT_CONFIRMATION = "require_file_accept_confirmation"
+        private const val KEY_AUTO_COPY_INCOMING_OTP = "auto_copy_incoming_otp"
+        private const val KEY_TWO_WAY_NOTIF_DISMISS_SYNC = "two_way_notif_dismiss_sync"
+        private const val KEY_PREFERRED_OUTGOING_SIM_SLOT = "preferred_outgoing_sim_slot"
+        private const val KEY_LOCAL_SPEAKER_MONITOR_ENABLED = "local_speaker_monitor_enabled"
+        private const val KEY_AUDIO_QUALITY_PRESET = "audio_quality_preset"
+        private const val KEY_AUDIO_EQ_PRESET = "audio_eq_preset"
 
         fun detectFormFactor(smallestScreenWidthDp: Int): DeviceFormFactor =
             if (smallestScreenWidthDp >= 600) DeviceFormFactor.TABLET else DeviceFormFactor.PHONE

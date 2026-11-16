@@ -1,11 +1,20 @@
 package com.omni.syncbridge
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.telephony.CellInfo
+import android.telephony.PhoneStateListener
+import android.telephony.SignalStrength
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
@@ -33,10 +42,8 @@ data class BtPeerBurstMetrics(
 
 /**
  * Measures real Bluetooth RFCOMM link strength via a 512-byte timed probe burst
- * ([ControlPacket.HeartbeatBurstPing]) transmitted every 5 seconds during the Heartbeat cycle,
- * replacing the broken static discovery RSSI lookup (`discoveredMap[mac]?.rssi ?: -55`).
- *
- * Also reads local Cellular bars (`0..4` + `hasSimCard`) and local Wi-Fi signal percentage (`0..100%`).
+ * ([ControlPacket.HeartbeatBurstPing]) and reads accurate local Cellular bars (`0..4` + `hasSimCard`)
+ * across Single-SIM, Dual-SIM, and Android 8–16 devices.
  */
 class HeartbeatAndSignalMonitor(
     context: Context
@@ -45,20 +52,61 @@ class HeartbeatAndSignalMonitor(
 
     private val telephonyManager: TelephonyManager? =
         appContext.getSystemService(TelephonyManager::class.java)
+    private val subscriptionManager: SubscriptionManager? =
+        appContext.getSystemService(SubscriptionManager::class.java)
     private val wifiManager: WifiManager? =
         appContext.getSystemService(WifiManager::class.java)
 
     private val burstCounter = AtomicLong(0L)
+    private val cachedCellularBars = AtomicInteger(-1)
 
-    // PeerKey (canonical deviceId or normalized MAC) -> smoothed EMA value (Double)
+    @Volatile
+    private var listenerRegistered = false
+
     private val emaByPeer = ConcurrentHashMap<String, Double>()
     private val metricsByPeer = ConcurrentHashMap<String, BtPeerBurstMetrics>()
     private val aliasToCanonicalPeer = ConcurrentHashMap<String, String>()
 
-    /**
-     * Builds a fresh 512-byte timed probe burst packet ([ControlPacket.HeartbeatBurstPing])
-     * stamped with [System.nanoTime] for exact round-trip transfer duration measurement.
-     */
+    init {
+        registerCellularSignalListenerIfPermitted()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun registerCellularSignalListenerIfPermitted() {
+        if (listenerRegistered) return
+        val tm = telephonyManager ?: return
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhoneState) return
+
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val callback = object : TelephonyCallback(), TelephonyCallback.SignalStrengthsListener {
+                    override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
+                        cachedCellularBars.set(signalStrength.level.coerceIn(0, 4))
+                    }
+                }
+                tm.registerTelephonyCallback(appContext.mainExecutor, callback)
+                listenerRegistered = true
+            } else {
+                @Suppress("DEPRECATION")
+                val listener = object : PhoneStateListener() {
+                    @Deprecated("Deprecated in Java")
+                    override fun onSignalStrengthsChanged(signalStrength: SignalStrength?) {
+                        if (signalStrength != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            cachedCellularBars.set(signalStrength.level.coerceIn(0, 4))
+                        }
+                    }
+                }
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
+                listenerRegistered = true
+            }
+        }
+    }
+
     fun createTimedBurstPing(nowNanoTime: Long = System.nanoTime()): ControlPacket.HeartbeatBurstPing {
         val seq = burstCounter.incrementAndGet()
         return ControlPacket.HeartbeatBurstPing(
@@ -69,11 +117,6 @@ class HeartbeatAndSignalMonitor(
         )
     }
 
-    /**
-     * Creates the echo reply packet for an incoming [ControlPacket.HeartbeatBurstPing],
-     * preserving the sender's original [ControlPacket.HeartbeatBurstPing.sentNanoTime] and
-     * 512-byte payload so the full round-trip transfer of 512 bytes in both directions is timed.
-     */
     fun createBurstEcho(incomingPing: ControlPacket.HeartbeatBurstPing): ControlPacket.HeartbeatBurstPing {
         return incomingPing.copy(
             payload512B = if (incomingPing.payload512B.length == BURST_PAYLOAD_BYTES) {
@@ -85,10 +128,6 @@ class HeartbeatAndSignalMonitor(
         )
     }
 
-    /**
-     * Links a Bluetooth MAC address or temporary `bt-*` key to a canonical `deviceId` so
-     * lookup by either identifier returns the same smoothed Bluetooth signal strength.
-     */
     fun bindPeerAlias(canonicalPeerId: String, aliasOrMac: String?) {
         val canonical = canonicalPeerId.trim()
         if (canonical.isBlank() || aliasOrMac.isNullOrBlank()) return
@@ -106,13 +145,6 @@ class HeartbeatAndSignalMonitor(
         }
     }
 
-    /**
-     * Records an incoming [ControlPacket.HeartbeatBurstPing] echo, measures the round-trip
-     * transfer duration (`rttMs`), maps `rttMs` and transfer throughput into `0..100%`, and updates
-     * the 3-sample exponential moving average (EMA) for [peerKey].
-     *
-     * @return The updated smoothed `0..100%` Bluetooth Connection Strength percentage.
-     */
     fun onBurstEchoReceived(
         peerKey: String,
         btAddress: String? = null,
@@ -130,10 +162,6 @@ class HeartbeatAndSignalMonitor(
         )
     }
 
-    /**
-     * Records a measured round-trip transfer duration (`rttMs`) for [peerKey], applies the
-     * 3-sample exponential moving average (`alpha = 0.5`), and stores the latest [BtPeerBurstMetrics].
-     */
     fun recordMeasuredRtt(
         peerKey: String,
         btAddress: String? = null,
@@ -178,11 +206,6 @@ class HeartbeatAndSignalMonitor(
         return smoothedPct
     }
 
-    /**
-     * Returns the current smoothed `0..100%` Bluetooth Connection Strength for [peerKeyOrMac].
-     * If a connection just opened and its first 512-byte burst echo is still in flight, returns `0`
-     * (never a fake hardcoded `-55 dBm` / `61%`).
-     */
     fun getPeerBtSignalPercent(peerKeyOrMac: String?): Int {
         if (peerKeyOrMac.isNullOrBlank()) return 0
         val canonical = resolveCanonicalKey(peerKeyOrMac, null)
@@ -192,18 +215,12 @@ class HeartbeatAndSignalMonitor(
         return 0
     }
 
-    /**
-     * Returns the full [BtPeerBurstMetrics] for [peerKeyOrMac] if available.
-     */
     fun getPeerBurstMetrics(peerKeyOrMac: String?): BtPeerBurstMetrics? {
         if (peerKeyOrMac.isNullOrBlank()) return null
         val canonical = resolveCanonicalKey(peerKeyOrMac, null)
         return metricsByPeer[canonical] ?: metricsByPeer[normalizeKey(peerKeyOrMac)]
     }
 
-    /**
-     * Clears stored EMA and RTT metrics when a peer disconnects from Bluetooth RFCOMM.
-     */
     fun clearPeerMetrics(peerKeyOrMac: String) {
         val canonical = resolveCanonicalKey(peerKeyOrMac, null)
         val normalized = normalizeKey(peerKeyOrMac)
@@ -214,27 +231,79 @@ class HeartbeatAndSignalMonitor(
     }
 
     /**
-     * Reads local SIM card presence (`hasSimCard`) and cellular signal bars (`0..4`).
+     * Reads local SIM card presence (`hasSimCard`) and cellular signal bars (`0..4`),
+     * supporting Dual-SIM slots, `SubscriptionManager`, `TelephonyCallback`/`PhoneStateListener`,
+     * and Android 8 (`allCellInfo`) fallback.
      */
     @SuppressLint("MissingPermission")
     fun readLocalCellularTelemetry(): Pair<Boolean, Int> {
+        registerCellularSignalListenerIfPermitted()
         val tm = telephonyManager ?: return false to 0
+
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasFineLocation = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val activeSubs = if (hasPhoneState) {
+            runCatching { subscriptionManager?.activeSubscriptionInfoList.orEmpty() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val hasReadySlot = (0..1).any { slot ->
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    tm.getSimState(slot) == TelephonyManager.SIM_STATE_READY
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
         val hasSim = runCatching {
-            tm.simState == TelephonyManager.SIM_STATE_READY
+            tm.simState == TelephonyManager.SIM_STATE_READY ||
+                hasReadySlot ||
+                activeSubs.isNotEmpty()
         }.getOrDefault(false)
-        val bars = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                (tm.signalStrength?.level ?: 0).coerceIn(0, 4)
-            } else {
-                0
+
+        if (!hasSim) return false to 0
+
+        var bestBars = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            bestBars = maxOf(bestBars, runCatching { tm.signalStrength?.level ?: 0 }.getOrDefault(0))
+            activeSubs.forEach { sub ->
+                val subLevel = runCatching {
+                    tm.createForSubscriptionId(sub.subscriptionId).signalStrength?.level ?: 0
+                }.getOrDefault(0)
+                bestBars = maxOf(bestBars, subLevel)
             }
-        }.getOrDefault(0)
-        return hasSim to (if (hasSim) bars else 0)
+        }
+        val cached = cachedCellularBars.get()
+        if (cached >= 0) {
+            bestBars = maxOf(bestBars, cached)
+        }
+        if (bestBars == 0 && hasFineLocation) {
+            val cellLevel = runCatching {
+                @Suppress("DEPRECATION")
+                val infos: List<CellInfo> = tm.allCellInfo.orEmpty()
+                infos.filter { it.isRegistered }.maxOfOrNull { info ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        info.cellSignalStrength.level
+                    } else {
+                        info.cellSignalStrength.level
+                    }
+                } ?: 0
+            }.getOrDefault(0)
+            bestBars = maxOf(bestBars, cellLevel)
+        }
+
+        return true to bestBars.coerceIn(0, 4)
     }
 
-    /**
-     * Reads local Wi-Fi signal percentage (`0..100%`).
-     */
     @SuppressLint("MissingPermission")
     fun readLocalWifiSignalPercent(): Int {
         val wm = wifiManager ?: return 0
@@ -250,10 +319,6 @@ class HeartbeatAndSignalMonitor(
         }.getOrDefault(0).coerceIn(0, 100)
     }
 
-    /**
-     * Captures a full [LocalSignalSnapshot] combining Cellular bars (`0..4` + `hasSimCard`),
-     * Wi-Fi percentage (`0..100%`), and the primary connected peer's smoothed Bluetooth percentage.
-     */
     fun readLocalSignalSnapshot(primaryBtPeerKey: String?): LocalSignalSnapshot {
         val (hasSim, cellBars) = readLocalCellularTelemetry()
         val wifiPct = readLocalWifiSignalPercent()
@@ -285,8 +350,6 @@ class HeartbeatAndSignalMonitor(
 
     companion object {
         const val BURST_PAYLOAD_BYTES = 512
-
-        // 3-sample Exponential Moving Average smoothing factor: alpha = 2 / (N + 1) = 2 / 4 = 0.5
         const val EMA_ALPHA = 0.5
 
         val PAYLOAD_512_BYTES: String = buildString(BURST_PAYLOAD_BYTES) {
@@ -297,34 +360,22 @@ class HeartbeatAndSignalMonitor(
             }
         }
 
-        /**
-         * Maps a 512-byte Bluetooth RFCOMM burst round-trip time (`rttMs`) into a `0..100%`
-         * Bluetooth Connection Strength percentage using piece-wise linear interpolation:
-         * - `rttMs <= 18`      -> `95..100%`
-         * - `rttMs in 19..60`  -> `65..94%`
-         * - `rttMs in 61..150` -> `25..64%`
-         * - `rttMs > 150`      -> `10..24%`
-         */
         fun mapRttMsToStrengthPercent(rttMs: Long): Int {
             val clampedRtt = rttMs.coerceAtLeast(1L)
             return when {
                 clampedRtt <= 18L -> {
-                    // 1ms -> 100%, 18ms -> 95%
                     val ratio = (clampedRtt - 1L).toDouble() / 17.0
                     (100.0 - ratio * 5.0).roundToInt().coerceIn(95, 100)
                 }
                 clampedRtt <= 60L -> {
-                    // 19ms -> 94%, 60ms -> 65%
                     val ratio = (clampedRtt - 19L).toDouble() / 41.0
                     (94.0 - ratio * 29.0).roundToInt().coerceIn(65, 94)
                 }
                 clampedRtt <= 150L -> {
-                    // 61ms -> 64%, 150ms -> 25%
                     val ratio = (clampedRtt - 61L).toDouble() / 89.0
                     (64.0 - ratio * 39.0).roundToInt().coerceIn(25, 64)
                 }
                 else -> {
-                    // 151ms -> 24%, >= 450ms -> 10%
                     val capped = clampedRtt.coerceAtMost(450L)
                     val ratio = (capped - 151L).toDouble() / 299.0
                     (24.0 - ratio * 14.0).roundToInt().coerceIn(10, 24)

@@ -50,9 +50,7 @@ class OmniSyncAppUITest {
         walkThroughOnboardingWizard()
 
         composeRule.onNodeWithTag("persistent_status_bar").assertIsDisplayed()
-        composeRule.onNodeWithTag("overview_screen_list")
-            .performScrollToNode(hasTestTag("preflight_warning_banner"))
-        composeRule.onNodeWithTag("preflight_warning_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("preflight_warning_banner").assertDoesNotExist()
 
         // Banking/UPI foreground guard shows subtle status pill and clears on exit
         assertTrue(BankingAppPauseGuard.onForegroundWindowChanged("com.phonepe.app"))
@@ -78,6 +76,7 @@ class OmniSyncAppUITest {
                     deviceId = "peer-pixel",
                     deviceName = "Pixel Host",
                     btMac = "AA:BB:CC:DD:EE:01",
+                    hasSimCard = true,
                     topologyMode = TopologyMode.HOST
                 )
             )
@@ -101,8 +100,8 @@ class OmniSyncAppUITest {
 
         composeRule.onNodeWithTag("nav_studio").performClick()
         composeRule.onNodeWithTag("audio_sync_screen_list")
-            .performScrollToNode(hasTestTag("ntp_clock_card"))
-        composeRule.onNodeWithTag("ntp_clock_card").assertIsDisplayed()
+            .performScrollToNode(hasTestTag("ongoing_groups_list_section"))
+        composeRule.onNodeWithTag("ongoing_groups_list_section").assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_settings").performClick()
         composeRule.onNodeWithTag("settings_category_connection").assertIsDisplayed()
@@ -111,11 +110,13 @@ class OmniSyncAppUITest {
         composeRule.onNodeWithTag("host_notification_filter_card").assertIsDisplayed()
 
         composeRule.onNodeWithTag("settings_lazy_column")
-            .performScrollToNode(hasTestTag("theme_mode_day"))
+            .performScrollToNode(hasTestTag("settings_popup_theme_mode"))
+        composeRule.onNodeWithTag("settings_popup_theme_mode").performClick()
         composeRule.onNodeWithTag("theme_mode_day").performClick()
 
         composeRule.onNodeWithTag("settings_lazy_column")
-            .performScrollToNode(hasTestTag("font_preset_bold"))
+            .performScrollToNode(hasTestTag("settings_popup_font_preset"))
+        composeRule.onNodeWithTag("settings_popup_font_preset").performClick()
         composeRule.onNodeWithTag("font_preset_bold").performClick()
 
         composeRule.onNodeWithTag("settings_lazy_column")
@@ -188,28 +189,41 @@ class OmniSyncAppUITest {
     fun `settings inline readiness, conditional headphone picker, and collapsed diagnostics expand cleanly`() {
         walkThroughOnboardingWizard()
 
-        composeRule.onNodeWithTag("overview_screen_list")
-            .performScrollToNode(hasTestTag("preflight_warning_banner"))
-        composeRule.onNodeWithTag("preflight_warning_banner").assertIsDisplayed()
-        composeRule.onNodeWithTag("dismiss_preflight_banner_button").performClick()
         composeRule.onNodeWithTag("preflight_warning_banner").assertDoesNotExist()
 
         composeRule.onNodeWithTag("nav_settings").performClick()
 
-        // Headphone picker hidden by default in Multipoint mode; visible when Single-Point selected
+        // Headphone picker hidden by default in Multipoint mode; visible when Single-Point selected via popup menu
         composeRule.onNodeWithTag("target_headphone_picker").assertDoesNotExist()
         composeRule.onNodeWithTag("settings_lazy_column")
-            .performScrollToNode(hasTestTag("headphone_mode_single_point_bypass"))
+            .performScrollToNode(hasTestTag("settings_popup_headphone_mode"))
+        composeRule.onNodeWithTag("settings_popup_headphone_mode").performClick()
         composeRule.onNodeWithTag("headphone_mode_single_point_bypass").performClick()
         composeRule.onNodeWithTag("settings_lazy_column")
             .performScrollToNode(hasTestTag("target_headphone_picker"))
         composeRule.onNodeWithTag("target_headphone_picker").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_popup_headphone_mode").performClick()
         composeRule.onNodeWithTag("headphone_mode_multipoint").performClick()
 
-        // Expand System Readiness Checklist inline
+        // Expand System Readiness Checklist inline & verify full runtime + system capability list
         composeRule.onNodeWithTag("settings_lazy_column")
             .performScrollToNode(hasTestTag("readiness_section_toggle"))
         composeRule.onNodeWithTag("readiness_section_toggle").performClick()
+        composeRule.onNodeWithTag("settings_lazy_column")
+            .performScrollToNode(hasTestTag("grant_runtime_permissions_button"))
+        composeRule.onNodeWithTag("grant_runtime_permissions_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_lazy_column")
+            .performScrollToNode(hasTestTag("capability_card_battery_opt"))
+        composeRule.onNodeWithTag("capability_card_battery_opt").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_lazy_column")
+            .performScrollToNode(hasTestTag("capability_card_bt_wifi_runtime"))
+        composeRule.onNodeWithTag("capability_card_bt_wifi_runtime").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_lazy_column")
+            .performScrollToNode(hasTestTag("capability_card_calls_sms_runtime"))
+        composeRule.onNodeWithTag("capability_card_calls_sms_runtime").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_lazy_column")
+            .performScrollToNode(hasTestTag("capability_card_mic_camera_runtime"))
+        composeRule.onNodeWithTag("capability_card_mic_camera_runtime").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_lazy_column")
             .performScrollToNode(hasTestTag("hotspot_auto_off_warning_card"))
         composeRule.onNodeWithTag("hotspot_auto_off_warning_card").assertIsDisplayed()
@@ -230,8 +244,6 @@ class OmniSyncAppUITest {
         composeRule.onNodeWithTag("settings_lazy_column")
             .performScrollToNode(hasTestTag("developer_diagnostics_row"))
         composeRule.onNodeWithTag("developer_diagnostics_row").performClick()
-        composeRule.onNodeWithTag("settings_lazy_column")
-            .performScrollToNode(hasTestTag("show_preflight_banner_switch"))
-        composeRule.onNodeWithTag("show_preflight_banner_switch").performClick()
+        composeRule.onNodeWithTag("show_preflight_banner_switch").assertDoesNotExist()
     }
 }

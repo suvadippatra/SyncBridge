@@ -17,7 +17,6 @@ class ProtocolModelsTest {
 
     @Test
     fun `max connected peers constant and bt signal percent calculation`() {
-        assertEquals(2, MAX_CONNECTED_PEERS)
         // RSSI = -30 dBm (strong): (-30 + 95) * 100 / 65 = 6500 / 65 = 100%
         assertEquals(100, computeBtSignalPercent(-30))
         // RSSI = -95 dBm (edge): (-95 + 95) * 100 / 65 = 0%

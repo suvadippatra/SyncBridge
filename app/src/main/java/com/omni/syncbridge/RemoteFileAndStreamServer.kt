@@ -8,11 +8,15 @@ import android.util.Base64
 import android.util.Log
 import android.webkit.MimeTypeMap
 import com.omni.syncbridge.files.AuthenticatedNanoHttpServer
+import com.omni.syncbridge.files.FileTransferRecord
+import com.omni.syncbridge.files.OfflineFileTransferQueue
+import com.omni.syncbridge.files.QueuedTransferStatus
 import com.omni.syncbridge.files.WebpThumbnailEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,9 +26,9 @@ import kotlinx.serialization.Serializable
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -34,7 +38,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
 class PeerOfflineException(message: String = DEFAULT_MESSAGE) : IOException(message) {
-    companion object { const val DEFAULT_MESSAGE = "Connect to a device to browse its files" }
+    companion object { const val DEFAULT_MESSAGE = "Connect to a device to browse its files (queued files will auto-send on connect)" }
 }
 
 @Serializable
@@ -61,6 +65,8 @@ data class FileExplorerUiState(
     val lastDownloadedFilePath: String? = null, val lastError: String? = null,
     val isBluetoothFallbackActive: Boolean = false,
     val sessionAuthToken: String? = null,
+    val transferRecords: List<FileTransferRecord> = emptyList(),
+    val requireFileAcceptConfirmation: Boolean = false,
     val statusNote: String = PeerOfflineException.DEFAULT_MESSAGE
 ) {
     val activeTransfers: List<String>
@@ -73,18 +79,35 @@ class RemoteFileAndStreamServer(
     private val storageRootProvider: () -> File = { defaultStorageRoot(context) },
     private val onRequestHighBandwidthElevation: () -> Unit = {},
     var sessionTokenProvider: () -> String? = { null },
-    var authorizedPeerIpsProvider: () -> Set<String> = { emptySet() }
+    var authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
+    var requireUserApprovalProvider: () -> Boolean = { false }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var embeddedServer: AuthenticatedNanoHttpServer? = null
     private var activePort: Int = port
     @Volatile private var moduleEnabled: Boolean = true
     private val thumbnailEngine = WebpThumbnailEngine()
+    val transferQueue = OfflineFileTransferQueue(context.applicationContext)
     private val registeredProxyUris = ConcurrentHashMap.newKeySet<String>()
     private val btTransferBuffers = ConcurrentHashMap<String, MutableMap<Int, ByteArray>>()
+    private val btTransferStartTimestamps = ConcurrentHashMap<String, Long>()
 
-    private val _state = MutableStateFlow(FileExplorerUiState(listeningPort = port))
+    private val _state = MutableStateFlow(
+        FileExplorerUiState(
+            listeningPort = port,
+            transferRecords = transferQueue.records.value,
+            requireFileAcceptConfirmation = requireUserApprovalProvider()
+        )
+    )
     val state: StateFlow<FileExplorerUiState> = _state.asStateFlow()
+
+    init {
+        scope.launch {
+            transferQueue.records.collect { list ->
+                _state.value = _state.value.copy(transferRecords = list)
+            }
+        }
+    }
 
     @Synchronized
     fun startServer(bindHost: String? = null): Boolean {
@@ -101,8 +124,46 @@ class RemoteFileAndStreamServer(
         for (candidate in candidatePorts) {
             try {
                 val server = AuthenticatedNanoHttpServer(
-                    context.applicationContext, null, candidate, storageRootProvider,
-                    sessionTokenProvider, authorizedPeerIpsProvider, thumbnailEngine
+                    appContext = context.applicationContext,
+                    hostname = null,
+                    port = candidate,
+                    rootProvider = storageRootProvider,
+                    sessionTokenProvider = sessionTokenProvider,
+                    authorizedPeerIpsProvider = authorizedPeerIpsProvider,
+                    thumbnailEngine = thumbnailEngine,
+                    requireUserApprovalProvider = requireUserApprovalProvider,
+                    onIncomingFileSaved = { fileName, mimeType, totalBytes, savedFile, pending ->
+                        transferQueue.recordIncomingFile(
+                            peerId = "",
+                            peerName = "Connected Device",
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            totalBytes = totalBytes,
+                            savedFile = savedFile,
+                            pendingApproval = pending
+                        )
+                        _state.value = _state.value.copy(
+                            lastDownloadedFilePath = savedFile.absolutePath,
+                            statusNote = if (pending) {
+                                "Incoming file '$fileName' waiting for your approval in Transfers"
+                            } else {
+                                "Received '$fileName' (${formatSizeMb(totalBytes)}) in Downloads/SyncBridge"
+                            }
+                        )
+                    },
+                    onInsufficientStorageError = { fileName, requiredBytes, availableBytes ->
+                        val rec = transferQueue.recordFailedIncomingNoSpace(
+                            peerId = "",
+                            peerName = "Connected Device",
+                            fileName = fileName,
+                            requiredBytes = requiredBytes,
+                            availableBytes = availableBytes
+                        )
+                        _state.value = _state.value.copy(
+                            lastError = rec.errorNote,
+                            statusNote = rec.errorNote ?: "Storage full — transfer stopped safely"
+                        )
+                    }
                 )
                 server.start(SOCKET_READ_TIMEOUT_MS, false)
                 embeddedServer = server
@@ -139,6 +200,184 @@ class RemoteFileAndStreamServer(
         if (!enabled) stopServer() else startServer()
     }
     fun getListeningPort(): Int = activePort
+
+    fun setRequireFileAcceptConfirmation(required: Boolean) {
+        _state.value = _state.value.copy(requireFileAcceptConfirmation = required)
+    }
+
+    fun approveIncomingTransfer(transferId: String) {
+        if (transferQueue.approveIncomingPendingFile(transferId)) {
+            _state.value = _state.value.copy(statusNote = "Approved & saved file to Downloads/SyncBridge")
+        }
+    }
+
+    fun cancelOrRemoveTransfer(transferId: String) {
+        transferQueue.declineOrCancelTransfer(transferId)
+    }
+
+    fun clearCompletedTransfers() {
+        transferQueue.clearCompletedRecords()
+    }
+
+    /**
+     * Enqueues a file for [peerId] (so it survives offline/disconnected state and preserves its
+     * real filename!) and immediately starts sending if the peer is currently connected over
+     * Wi-Fi or Bluetooth.
+     */
+    fun enqueueOrSendUriToPeer(
+        peerId: String,
+        peerName: String,
+        peerIp: String?,
+        peerPort: Int,
+        isBluetoothConnected: Boolean,
+        sourceUri: Uri,
+        destinationDir: String = "",
+        onSendBtPacket: (ControlPacket) -> Boolean = { false }
+    ) {
+        scope.launch {
+            val record = transferQueue.stageOutgoingUriForPeer(
+                peerId = peerId,
+                peerName = peerName,
+                sourceUri = sourceUri,
+                remoteTargetDir = destinationDir
+            )
+            if (record == null) {
+                _state.value = _state.value.copy(
+                    lastError = "Unable to read selected file",
+                    statusNote = "Unable to read selected file"
+                )
+                return@launch
+            }
+            val stagedFile = File(record.localStagedOrSavedPath)
+            when {
+                !peerIp.isNullOrBlank() -> {
+                    executeQueuedHttpUpload(record, peerIp, if (peerPort > 0) peerPort else HTTP_PORT)
+                }
+                isBluetoothConnected -> {
+                    if (stagedFile.length() <= MAX_BT_SMALL_FILE_BYTES) {
+                        transferQueue.updateTransferProgress(record.transferId, 0L, QueuedTransferStatus.TRANSFERRING)
+                        val res = sendSmallFileOverBluetooth(stagedFile, destinationDir, onSendBtPacket)
+                        if (res.isSuccess) {
+                            transferQueue.updateTransferProgress(record.transferId, record.totalBytes, QueuedTransferStatus.COMPLETED)
+                            stagedFile.delete()
+                        } else {
+                            transferQueue.updateTransferProgress(
+                                record.transferId,
+                                0L,
+                                QueuedTransferStatus.WAITING_FOR_CONNECTION,
+                                res.exceptionOrNull()?.message
+                            )
+                        }
+                    } else {
+                        transferQueue.updateTransferProgress(
+                            record.transferId,
+                            0L,
+                            QueuedTransferStatus.WAITING_FOR_WIFI_BOOST,
+                            "File > 5 MB — waking Wi-Fi Direct / Hotspot automatically..."
+                        )
+                        _state.value = _state.value.copy(
+                            isTransportElevating = true,
+                            statusNote = "Queued '${record.fileName}' (${formatSizeMb(record.totalBytes)}) — waking Wi-Fi to send fast..."
+                        )
+                        onRequestHighBandwidthElevation()
+                    }
+                }
+                else -> {
+                    _state.value = _state.value.copy(
+                        statusNote = "Queued '${record.fileName}' for $peerName — will auto-send on next connect"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Automatically drains any queued outgoing files for [peer] as soon as it connects or
+     * upgrades to a Wi-Fi IP address.
+     */
+    fun drainOfflineQueueForPeer(
+        peer: PeerDeviceState,
+        onSendBtPacket: (ControlPacket) -> Boolean
+    ) {
+        val pending = transferQueue.pendingOutgoingForPeer(peer.deviceId)
+        if (pending.isEmpty()) return
+
+        scope.launch {
+            for (record in pending) {
+                val stagedFile = File(record.localStagedOrSavedPath)
+                if (!stagedFile.exists()) {
+                    transferQueue.removeRecord(record.transferId)
+                    continue
+                }
+                val peerIp = peer.ipAddress?.takeIf { it.isNotBlank() }
+                val peerPort = if (peer.httpStreamPort > 0) peer.httpStreamPort else HTTP_PORT
+                if (peerIp != null) {
+                    executeQueuedHttpUpload(record, peerIp, peerPort)
+                } else if (peer.activeTransport == TransportType.BLUETOOTH_RFCOMM) {
+                    if (stagedFile.length() <= MAX_BT_SMALL_FILE_BYTES) {
+                        transferQueue.updateTransferProgress(record.transferId, 0L, QueuedTransferStatus.TRANSFERRING)
+                        val res = sendSmallFileOverBluetooth(stagedFile, record.remoteTargetDir, onSendBtPacket)
+                        if (res.isSuccess) {
+                            transferQueue.updateTransferProgress(record.transferId, record.totalBytes, QueuedTransferStatus.COMPLETED)
+                            stagedFile.delete()
+                        }
+                    } else {
+                        transferQueue.updateTransferProgress(
+                            record.transferId,
+                            0L,
+                            QueuedTransferStatus.WAITING_FOR_WIFI_BOOST
+                        )
+                        onRequestHighBandwidthElevation()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun executeQueuedHttpUpload(
+        record: FileTransferRecord,
+        peerHost: String,
+        peerPort: Int
+    ) {
+        val stagedFile = File(record.localStagedOrSavedPath)
+        if (!stagedFile.exists()) {
+            transferQueue.removeRecord(record.transferId)
+            return
+        }
+        transferQueue.updateTransferProgress(record.transferId, record.bytesTransferred, QueuedTransferStatus.TRANSFERRING)
+        val result = uploadFile(
+            peerHost = peerHost,
+            peerPort = peerPort,
+            remoteTargetDir = record.remoteTargetDir,
+            localFile = stagedFile,
+            explicitFileName = record.fileName,
+            resumeOffset = record.bytesTransferred,
+            onProgressBytes = { sentBytes ->
+                transferQueue.updateTransferProgress(record.transferId, sentBytes, QueuedTransferStatus.TRANSFERRING)
+            }
+        )
+        result.onSuccess {
+            transferQueue.updateTransferProgress(record.transferId, record.totalBytes, QueuedTransferStatus.COMPLETED)
+            runCatching { stagedFile.delete() }
+        }.onFailure { err ->
+            val msg = err.message.orEmpty()
+            if (msg.contains("INSUFFICIENT_STORAGE", ignoreCase = true)) {
+                transferQueue.updateTransferProgress(
+                    record.transferId,
+                    record.bytesTransferred,
+                    QueuedTransferStatus.FAILED_NO_SPACE,
+                    "Receiver device has no free storage space"
+                )
+            } else {
+                transferQueue.updateTransferProgress(
+                    record.transferId,
+                    record.bytesTransferred,
+                    QueuedTransferStatus.FAILED_ERROR,
+                    msg.ifBlank { "Interrupted — will resume on next connect" }
+                )
+            }
+        }
+    }
 
     fun requireConnectedPeerEndpoint(peers: List<PeerDeviceState> = emptyList()): Result<Pair<String, Int>> {
         val selectedHost = _state.value.selectedPeerHost?.takeIf { it.isNotBlank() }
@@ -220,40 +459,90 @@ class RemoteFileAndStreamServer(
             }
             try {
                 if (conn.responseCode !in 200..299) throw IOException("Download HTTP ${conn.responseCode}")
-                destinationFile.parentFile?.mkdirs()
+                val contentLength = conn.contentLengthLong
+                val destParent = destinationFile.parentFile ?: defaultDownloadsDirectory(context)
+                destParent.mkdirs()
+                val availableBytes = runCatching {
+                    StatFs(destParent.absolutePath).availableBytes.takeIf { it > 0L }
+                }.getOrNull() ?: destParent.usableSpace
+                if (contentLength > 0L && availableBytes < contentLength + (10L * 1024L * 1024L)) {
+                    transferQueue.recordFailedIncomingNoSpace("", cleanHost, destinationFile.name, contentLength, availableBytes)
+                    throw IOException("Not enough storage space to download ${destinationFile.name}")
+                }
                 BufferedInputStream(conn.inputStream).use { i -> BufferedOutputStream(FileOutputStream(destinationFile)).use { o -> i.copyTo(o, IO_BUFFER_BYTES); o.flush() } }
-                _state.value = _state.value.copy(isDownloading = false, lastDownloadedFilePath = destinationFile.absolutePath, statusNote = "Saved ${destinationFile.name} (${formatSizeMb(destinationFile.length())})")
+                transferQueue.recordIncomingFile(
+                    peerId = "",
+                    peerName = cleanHost,
+                    fileName = destinationFile.name,
+                    mimeType = guessMimeType(destinationFile.name),
+                    totalBytes = destinationFile.length(),
+                    savedFile = destinationFile,
+                    pendingApproval = false
+                )
+                _state.value = _state.value.copy(isDownloading = false, lastDownloadedFilePath = destinationFile.absolutePath, statusNote = "Saved ${destinationFile.name} (${formatSizeMb(destinationFile.length())}) to Downloads/SyncBridge")
                 destinationFile
             } finally { conn.disconnect() }
-        }.onFailure { err -> _state.value = _state.value.copy(isDownloading = false, lastError = err.message) }
+        }.onFailure { err -> _state.value = _state.value.copy(isDownloading = false, lastError = err.message, statusNote = err.message ?: "Download failed") }
     }
 
-    suspend fun uploadFile(peerHost: String?, peerPort: Int = activePort, remoteTargetDir: String, localFile: File): Result<UploadResultResponse> = withContext(Dispatchers.IO) {
+    suspend fun uploadFile(
+        peerHost: String?,
+        peerPort: Int = activePort,
+        remoteTargetDir: String,
+        localFile: File,
+        explicitFileName: String? = null,
+        resumeOffset: Long = 0L,
+        onProgressBytes: (Long) -> Unit = {}
+    ): Result<UploadResultResponse> = withContext(Dispatchers.IO) {
         val cleanHost = peerHost?.trim().orEmpty()
         if (cleanHost.isBlank()) return@withContext Result.failure(PeerOfflineException())
-        _state.value = _state.value.copy(isUploading = true, lastError = null)
+        val realFileName = explicitFileName?.takeIf { it.isNotBlank() } ?: localFile.name
+        val totalLen = localFile.length()
+        val safeOffset = resumeOffset.coerceIn(0L, totalLen)
+        val remainingLen = (totalLen - safeOffset).coerceAtLeast(0L)
+        _state.value = _state.value.copy(isUploading = true, transferLabel = "Sending $realFileName", transferProgress = if (totalLen > 0L) safeOffset.toFloat() / totalLen.toFloat() else 0f, lastError = null)
         runCatching {
             val encDir = URLEncoder.encode(remoteTargetDir, StandardCharsets.UTF_8.name())
-            val encName = URLEncoder.encode(localFile.name, StandardCharsets.UTF_8.name())
+            val encName = URLEncoder.encode(realFileName, StandardCharsets.UTF_8.name())
             val token = sessionTokenProvider()
             val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
             val conn = (URL("http://$cleanHost:$peerPort/api/upload?path=$encDir&filename=$encName$tokenParam").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"; doOutput = true; connectTimeout = 8_000; readTimeout = 60_000
-                setFixedLengthStreamingMode(localFile.length())
+                setFixedLengthStreamingMode(remainingLen)
                 setRequestProperty("Content-Type", "application/octet-stream")
-                setRequestProperty("X-Filename", localFile.name)
+                setRequestProperty("X-Filename", encName)
+                if (safeOffset > 0L) {
+                    setRequestProperty("X-Resume-Offset", safeOffset.toString())
+                }
                 if (!token.isNullOrBlank()) setRequestProperty("X-SyncBridge-Token", token)
             }
             try {
-                BufferedInputStream(FileInputStream(localFile)).use { i -> BufferedOutputStream(conn.outputStream).use { o -> i.copyTo(o, IO_BUFFER_BYTES); o.flush() } }
+                RandomAccessFile(localFile, "r").use { raf ->
+                    if (safeOffset > 0L) raf.seek(safeOffset)
+                    BufferedOutputStream(conn.outputStream).use { out ->
+                        val buf = ByteArray(IO_BUFFER_BYTES)
+                        var sent = safeOffset
+                        while (true) {
+                            val n = raf.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            sent += n
+                            onProgressBytes(sent)
+                            if (totalLen > 0L) {
+                                _state.value = _state.value.copy(transferProgress = (sent.toFloat() / totalLen.toFloat()).coerceIn(0f, 1f))
+                            }
+                        }
+                        out.flush()
+                    }
+                }
                 val code = conn.responseCode
                 val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code !in 200..299) throw IOException("Upload failed (HTTP $code): $body")
                 val response = PacketCodec.json.decodeFromString<UploadResultResponse>(body)
-                _state.value = _state.value.copy(isUploading = false, statusNote = "Uploaded ${localFile.name} (${formatSizeMb(response.bytesWritten)})")
+                _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, statusNote = "Sent $realFileName (${formatSizeMb(response.bytesWritten)})")
                 response
             } finally { conn.disconnect() }
-        }.onFailure { err -> _state.value = _state.value.copy(isUploading = false, lastError = err.message) }
+        }.onFailure { err -> _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, lastError = err.message, statusNote = err.message ?: "Upload failed") }
     }
 
     fun buildStreamUrl(peerHost: String, peerPort: Int = activePort, remotePath: String): String =
@@ -317,8 +606,9 @@ class RemoteFileAndStreamServer(
 
     fun requestBtFileDownload(entry: RemoteFileEntry, onSendPacket: (ControlPacket) -> Boolean): Result<Unit> {
         if (entry.sizeBytes > MAX_BT_SMALL_FILE_BYTES) {
-            val msg = "${entry.name} exceeds 5 MB Bluetooth limit. Enable Hotspot."
-            _state.value = _state.value.copy(isDownloading = false, lastError = msg, statusNote = msg)
+            val msg = "${entry.name} exceeds 5 MB Bluetooth limit — waking Wi-Fi..."
+            _state.value = _state.value.copy(isDownloading = false, isTransportElevating = true, lastError = msg, statusNote = msg)
+            onRequestHighBandwidthElevation()
             return Result.failure(IOException(msg))
         }
         val req = ControlPacket.BtSmallFileTransferPacket(transferId = "bt-dl-${System.currentTimeMillis()}", fileName = entry.name, remotePath = entry.path, mimeType = entry.mimeType, totalSizeBytes = entry.sizeBytes, isDownloadRequest = true)
@@ -326,34 +616,69 @@ class RemoteFileAndStreamServer(
         return if (onSendPacket(req)) Result.success(Unit) else Result.failure(IOException("Bluetooth unavailable"))
     }
 
+    /**
+     * Fixes FILE-4: Paces 32 KB Bluetooth RFCOMM upload chunks with a 10ms interval so 5 MB
+     * Bluetooth transfers never overflow the RFCOMM socket transmit queue.
+     */
     fun sendSmallFileOverBluetooth(localFile: File, remoteTargetDir: String, onSendPacket: (ControlPacket) -> Boolean): Result<Unit> {
         val len = localFile.length()
         if (len > MAX_BT_SMALL_FILE_BYTES) {
-            val msg = "${localFile.name} exceeds 5 MB Bluetooth limit. Enable Hotspot."
-            _state.value = _state.value.copy(isUploading = false, lastError = msg, statusNote = msg)
+            val msg = "${localFile.name} exceeds 5 MB Bluetooth limit — waking Wi-Fi..."
+            _state.value = _state.value.copy(isUploading = false, isTransportElevating = true, lastError = msg, statusNote = msg)
+            onRequestHighBandwidthElevation()
             return Result.failure(IOException(msg))
         }
         return runCatching {
-            val bytes = localFile.readBytes()
-            val totalChunks = ((bytes.size + BT_CHUNK_BYTES - 1) / BT_CHUNK_BYTES).coerceAtLeast(1)
+            val totalChunks = ((len + BT_CHUNK_BYTES - 1L) / BT_CHUNK_BYTES).toInt().coerceAtLeast(1)
             val tid = "bt-ul-${System.currentTimeMillis()}"
             val mime = guessMimeType(localFile.name)
             _state.value = _state.value.copy(isUploading = true, transferProgress = 0f, transferLabel = "Bluetooth: ${localFile.name}")
-            for (idx in 0 until totalChunks) {
-                val start = idx * BT_CHUNK_BYTES
-                val slice = bytes.copyOfRange(start, minOf(start + BT_CHUNK_BYTES, bytes.size))
-                val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-                val pkt = ControlPacket.BtSmallFileTransferPacket(tid, localFile.name, remoteTargetDir, mime, len, idx, totalChunks, b64, false)
-                if (!onSendPacket(pkt)) throw IOException("Bluetooth send failed at chunk ${idx + 1}")
-                _state.value = _state.value.copy(transferProgress = (idx + 1).toFloat() / totalChunks.toFloat())
+            RandomAccessFile(localFile, "r").use { raf ->
+                val chunkBuf = ByteArray(BT_CHUNK_BYTES)
+                for (idx in 0 until totalChunks) {
+                    val read = raf.read(chunkBuf)
+                    val slice = if (read <= 0) ByteArray(0) else if (read == chunkBuf.size) chunkBuf else chunkBuf.copyOf(read)
+                    val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                    val pkt = ControlPacket.BtSmallFileTransferPacket(tid, localFile.name, remoteTargetDir, mime, len, idx, totalChunks, b64, false)
+                    if (!onSendPacket(pkt)) throw IOException("Bluetooth send interrupted at chunk ${idx + 1}/$totalChunks")
+                    _state.value = _state.value.copy(transferProgress = (idx + 1).toFloat() / totalChunks.toFloat())
+                    if (totalChunks > 1 && idx < totalChunks - 1) {
+                        runCatching { Thread.sleep(10L) }
+                    }
+                }
             }
-            _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, statusNote = "Uploaded ${localFile.name}")
+            _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, statusNote = "Sent ${localFile.name} via Bluetooth")
+        }
+    }
+
+    /**
+     * Fixes CRASH-4: Evicts stale/abandoned in-memory Bluetooth transfer buffers (> 90s old or > 2 concurrent)
+     * so interrupted 5 MB transfers never leak heap memory.
+     */
+    private fun pruneStaleBtTransferBuffers() {
+        val now = System.currentTimeMillis()
+        val staleCutoff = now - 90_000L
+        btTransferStartTimestamps.entries.removeIf { (tid, startedAt) ->
+            if (startedAt < staleCutoff) {
+                btTransferBuffers.remove(tid)
+                true
+            } else {
+                false
+            }
+        }
+        while (btTransferBuffers.size > 2) {
+            val oldestKey = btTransferStartTimestamps.entries.minByOrNull { it.value }?.key
+                ?: btTransferBuffers.keys().asSequence().firstOrNull()
+                ?: break
+            btTransferBuffers.remove(oldestKey)
+            btTransferStartTimestamps.remove(oldestKey)
         }
     }
 
     fun handleIncomingBtSmallFilePacket(packet: ControlPacket.BtSmallFileTransferPacket, onSendPacket: (ControlPacket) -> Boolean) {
         if (!packet.errorText.isNullOrBlank()) {
             btTransferBuffers.remove(packet.transferId)
+            btTransferStartTimestamps.remove(packet.transferId)
             _state.value = _state.value.copy(isDownloading = false, isUploading = false, transferProgress = null, lastError = packet.errorText, statusNote = packet.errorText)
             return
         }
@@ -370,18 +695,37 @@ class RemoteFileAndStreamServer(
                 if (targetFile.length() > MAX_BT_SMALL_FILE_BYTES) {
                     onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File exceeds 5MB")); return@launch
                 }
-                val bytes = runCatching { targetFile.readBytes() }.getOrElse {
-                    onSendPacket(packet.copy(isDownloadRequest = false, errorText = it.message)); return@launch
-                }
-                val totalChunks = ((bytes.size + BT_CHUNK_BYTES - 1) / BT_CHUNK_BYTES).coerceAtLeast(1)
-                for (idx in 0 until totalChunks) {
-                    val start = idx * BT_CHUNK_BYTES
-                    val slice = bytes.copyOfRange(start, minOf(start + BT_CHUNK_BYTES, bytes.size))
-                    onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), bytes.size.toLong(), idx, totalChunks, Base64.encodeToString(slice, Base64.NO_WRAP), false))
+                val len = targetFile.length()
+                val totalChunks = ((len + BT_CHUNK_BYTES - 1L) / BT_CHUNK_BYTES).toInt().coerceAtLeast(1)
+                RandomAccessFile(targetFile, "r").use { raf ->
+                    val buf = ByteArray(BT_CHUNK_BYTES)
+                    for (idx in 0 until totalChunks) {
+                        val n = raf.read(buf)
+                        val slice = if (n <= 0) ByteArray(0) else if (n == buf.size) buf else buf.copyOf(n)
+                        onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), len, idx, totalChunks, Base64.encodeToString(slice, Base64.NO_WRAP), false))
+                        delay(12L) // Smooth RFCOMM pacing so receiver buffer never overflows
+                    }
                 }
             }
             return
         }
+
+        // Pre-check Receiver Free Storage on first chunk so full disk never crashes app!
+        if (packet.chunkIndex == 0 && packet.totalSizeBytes > 0L) {
+            pruneStaleBtTransferBuffers()
+            val destDir = defaultDownloadsDirectory(context)
+            val availableBytes = runCatching {
+                StatFs(destDir.absolutePath).availableBytes.takeIf { it > 0L }
+            }.getOrNull() ?: destDir.usableSpace
+            if (availableBytes < packet.totalSizeBytes + (10L * 1024L * 1024L)) {
+                val rec = transferQueue.recordFailedIncomingNoSpace("", "Bluetooth Peer", packet.fileName, packet.totalSizeBytes, availableBytes)
+                onSendPacket(packet.copy(errorText = rec.errorNote ?: "Receiver storage full"))
+                _state.value = _state.value.copy(isDownloading = false, transferProgress = null, lastError = rec.errorNote, statusNote = rec.errorNote ?: "Storage full")
+                return
+            }
+        }
+
+        btTransferStartTimestamps.putIfAbsent(packet.transferId, System.currentTimeMillis())
         val chunkBytes = runCatching { Base64.decode(packet.base64Chunk, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
         val chunkMap = btTransferBuffers.getOrPut(packet.transferId) { ConcurrentHashMap() }
         chunkMap[packet.chunkIndex] = chunkBytes
@@ -389,16 +733,35 @@ class RemoteFileAndStreamServer(
         _state.value = _state.value.copy(isDownloading = true, transferProgress = chunkMap.size.toFloat() / totalChunks.toFloat(), transferLabel = "Receiving ${packet.fileName}")
         if (chunkMap.size >= totalChunks) {
             btTransferBuffers.remove(packet.transferId)
+            btTransferStartTimestamps.remove(packet.transferId)
             scope.launch {
                 runCatching {
-                    val destDir = if (packet.transferId.startsWith("bt-ul-")) {
-                        val root = storageRootProvider().canonicalFile
-                        if (packet.remotePath.isBlank()) root else File(root, packet.remotePath).canonicalFile
-                    } else context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+                    val needsApproval = requireUserApprovalProvider()
+                    val destDir = if (needsApproval) {
+                        File(context.getExternalFilesDir("pending_incoming") ?: context.filesDir, "incoming")
+                    } else {
+                        defaultDownloadsDirectory(context)
+                    }
                     destDir.mkdirs()
-                    val outFile = File(destDir, packet.fileName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "bt_transfer.bin" })
+                    val safeName = packet.fileName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "bt_transfer.bin" }
+                    val outFile = File(destDir, safeName)
                     FileOutputStream(outFile).use { out -> for (i in 0 until totalChunks) out.write(chunkMap[i] ?: ByteArray(0)); out.flush() }
-                    _state.value = _state.value.copy(isDownloading = false, transferProgress = null, transferLabel = null, lastDownloadedFilePath = outFile.absolutePath, statusNote = "Saved ${outFile.name}")
+                    transferQueue.recordIncomingFile(
+                        peerId = "",
+                        peerName = "Connected Device",
+                        fileName = outFile.name,
+                        mimeType = packet.mimeType,
+                        totalBytes = outFile.length(),
+                        savedFile = outFile,
+                        pendingApproval = needsApproval
+                    )
+                    _state.value = _state.value.copy(
+                        isDownloading = false,
+                        transferProgress = null,
+                        transferLabel = null,
+                        lastDownloadedFilePath = outFile.absolutePath,
+                        statusNote = if (needsApproval) "Received ${outFile.name} (Pending approval in Transfers)" else "Saved ${outFile.name} in Downloads/SyncBridge"
+                    )
                 }.onFailure { err -> _state.value = _state.value.copy(isDownloading = false, transferProgress = null, lastError = err.message) }
             }
         }
@@ -416,6 +779,22 @@ class RemoteFileAndStreamServer(
             Environment.getExternalStorageDirectory().takeIf { it.exists() && it.canRead() }
                 ?: (context.getExternalFilesDir(null) ?: context.filesDir)
         }.getOrElse { context.filesDir }
+
+        /**
+         * Returns the user-visible `Downloads/SyncBridge` folder (falling back to app external
+         * downloads if public Downloads is not writable on an un-granted scoped storage device).
+         */
+        fun defaultDownloadsDirectory(context: Context): File = runCatching {
+            val publicDl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val syncDir = File(publicDl, "SyncBridge")
+            if (syncDir.exists() || syncDir.mkdirs() || publicDl.canWrite()) {
+                syncDir
+            } else {
+                File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "SyncBridge").apply { mkdirs() }
+            }
+        }.getOrElse {
+            File(context.filesDir, "SyncBridge").apply { mkdirs() }
+        }
 
         fun parseByteRange(spec: String, fileLength: Long): Pair<Long, Long>? {
             if (fileLength <= 0L || !spec.contains("-")) return null
@@ -448,7 +827,11 @@ class RemoteFileAndStreamServer(
         }
 
         fun resolveLocalHighSpeedIpv4(): String? = runCatching {
-            NetworkInterface.getNetworkInterfaces()?.asSequence()?.filter { it.isUp && !it.isLoopback }
+            NetworkInterface.getNetworkInterfaces()?.asSequence()
+                ?.filter { ni ->
+                    val name = ni.name.lowercase()
+                    ni.isUp && !ni.isLoopback && !name.startsWith("tun") && !name.startsWith("rmnet") && !name.startsWith("ccmni")
+                }
                 ?.flatMap { ni -> ni.inetAddresses.asSequence().filterIsInstance<Inet4Address>().map { it.hostAddress to ni.name.lowercase() } }
                 ?.sortedByDescending { (_, name) -> name.startsWith("p2p") || name.startsWith("ap") || name.startsWith("wlan") }
                 ?.firstOrNull()?.first

@@ -24,6 +24,7 @@ data class TransportHealthState(
     val watchdogBackoffStepSec: Int = 0,
     val lastWatchdogNote: String = "Idle",
     val powerTier: PowerTierState = PowerTierState.ACTIVE,
+    val heartbeatIntervalMs: Long = 5_000L,
     val powerStatusNote: String = "Active (Peak Performance)"
 )
 

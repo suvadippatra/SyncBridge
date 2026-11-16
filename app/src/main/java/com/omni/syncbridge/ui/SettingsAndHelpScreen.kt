@@ -19,12 +19,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -37,9 +40,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.BridgeModuleKeys
+import com.omni.syncbridge.BuildConfig
 import com.omni.syncbridge.HeadphoneRoutingMode
 import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.data.ConnectionPriority
@@ -74,15 +79,24 @@ fun SettingsAndHelpScreen(
     onDeveloperDiagnosticsChange: (Boolean) -> Unit,
     onSelectPacketKind: (PacketSampleKind) -> Unit,
     onRequestRuntimePermissions: () -> Unit,
+    onRequestCapabilityPermissions: (String) -> Unit = { onRequestRuntimePermissions() },
     onRefreshReadiness: () -> Unit,
     onLoadNotificationApps: () -> Unit = {},
     onSelectNotifFilterMode: (NotificationFilterMode) -> Unit = {},
     onSetNotifAppAllowed: (String, Boolean) -> Unit = { _, _ -> },
     onSetNotifAppExcluded: (String, Boolean) -> Unit = { _, _ -> },
-    onPauseForBankingAppsChange: (Boolean) -> Unit = {}
+    onPauseForBankingAppsChange: (Boolean) -> Unit = {},
+    onAllowReceiverStudioBroadcastChange: (Boolean) -> Unit = {},
+    onAutoCopyIncomingOtpChange: (Boolean) -> Unit = {},
+    onTwoWayNotificationDismissSyncChange: (Boolean) -> Unit = {},
+    onRequireFileAcceptConfirmationChange: (Boolean) -> Unit = {},
+    onAutoPlayOpenGroupAudioChange: (Boolean) -> Unit = {}
 ) {
     var readinessExpanded by rememberSaveable { mutableStateOf(false) }
     var showVisualHelpModal by rememberSaveable { mutableStateOf(false) }
+    var showDedicatedNotificationPage by rememberSaveable { mutableStateOf(false) }
+    var showDedicatedPowerPage by rememberSaveable { mutableStateOf(false) }
+    var showDedicatedReadinessPage by rememberSaveable { mutableStateOf(false) }
 
     val horizontalPadding = if (isCompact) 16.dp else 24.dp
     val readyCount = uiState.capabilities.count { it.isGranted }
@@ -93,6 +107,112 @@ fun SettingsAndHelpScreen(
             isExpandedScreen = isExpanded,
             onDismiss = { showVisualHelpModal = false }
         )
+    }
+
+    // Dedicated Full-Screen Page for Notification Mirroring & App Filter (Screenshot 4 fix)
+    if (showDedicatedNotificationPage) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = Modifier.widthIn(max = 720.dp)) {
+                NotificationMirroringDedicatedPage(
+                    filterMode = uiState.notificationFilterMode,
+                    installedApps = uiState.installedApps,
+                    allowedPackages = uiState.allowedNotificationPackages,
+                    hiddenPackages = uiState.hiddenNotificationPackages,
+                    isListenerConnected = uiState.isNotificationListenerConnected,
+                    isLoadingApps = uiState.isLoadingInstalledApps,
+                    onLoadApps = onLoadNotificationApps,
+                    onSelectFilterMode = onSelectNotifFilterMode,
+                    onSetAppAllowed = onSetNotifAppAllowed,
+                    onSetAppExcluded = onSetNotifAppExcluded,
+                    onBack = { showDedicatedNotificationPage = false }
+                )
+            }
+        }
+        return
+    }
+
+    // Dedicated Full-Screen Page for Modular Battery Switches (G7 fix)
+    if (showDedicatedPowerPage) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 720.dp)
+                    .padding(horizontal = horizontalPadding, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = { showDedicatedPowerPage = false }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                    Text(
+                        text = "Modular Battery Switches",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                PowerModulesCategoryCard(
+                    modules = uiState.backpackFirewall.modules,
+                    onToggleModule = onToggleModule
+                )
+            }
+        }
+        return
+    }
+
+    // Dedicated Full-Screen Page for System Readiness & Permissions Check (G7 fix)
+    if (showDedicatedReadinessPage) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 720.dp),
+                contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                item {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        IconButton(onClick = { showDedicatedReadinessPage = false }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                        Text(
+                            text = "Permissions & System Check",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                item {
+                    ReadinessScreen(
+                        capabilities = uiState.capabilities,
+                        hotspotWarning = hotspotWarning,
+                        batteryOptimizationIntent = batteryOptimizationIntent,
+                        hotspotSettingsIntent = hotspotSettingsIntent,
+                        dndPolicyIntent = dndPolicyIntent,
+                        isCompact = isCompact,
+                        onRequestRuntimePermissions = onRequestRuntimePermissions,
+                        onRequestCapabilityPermissions = onRequestCapabilityPermissions,
+                        onRefresh = onRefreshReadiness
+                    )
+                }
+            }
+        }
+        return
     }
 
     Box(
@@ -107,7 +227,7 @@ fun SettingsAndHelpScreen(
             contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Dedicated Visual Help & Button Guide Launcher Card at the top/middle
+            // Visual Help & Button Guide Launcher Card
             item {
                 Surface(
                     modifier = Modifier
@@ -121,8 +241,8 @@ fun SettingsAndHelpScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 64.dp)
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                            .heightIn(min = 60.dp)
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -134,7 +254,7 @@ fun SettingsAndHelpScreen(
                             Surface(
                                 shape = CircleShape,
                                 color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(38.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -153,8 +273,7 @@ fun SettingsAndHelpScreen(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                                 Text(
-                                    text = if (isExpanded) "Open popup guide with graphical feature sketches"
-                                    else "Open full-page guide with graphical feature sketches",
+                                    text = "Interactive feature & icon guide",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                 )
@@ -171,14 +290,13 @@ fun SettingsAndHelpScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text("Open Guide", fontWeight = FontWeight.Bold)
+                            Text("Guide", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
 
             if (isExpanded) {
-                // Constrained 2-Column Layout for Tablets & Desktop (never stretches edge-to-edge)
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -195,29 +313,34 @@ fun SettingsAndHelpScreen(
                                 hotspotAutoWakeEnabled = uiState.hotspotAutoWakeEnabled,
                                 allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
                                 pauseForBankingAppsEnabled = uiState.pauseForBankingAppsEnabled,
+                                allowReceiverStudioBroadcast = uiState.allowReceiverStudioBroadcast,
+                                autoCopyIncomingOtp = uiState.autoCopyIncomingOtp,
+                                twoWayNotificationDismissSync = uiState.twoWayNotificationDismissSync,
+                                requireFileAcceptConfirmation = uiState.requireFileAcceptConfirmation,
+                                autoPlayOpenGroupAudio = uiState.autoPlayOpenGroupAudio,
                                 onTopologyModeChange = onTopologyModeChange,
                                 onConnectionPriorityChange = onConnectionPriorityChange,
                                 onHotspotAutoWakeChange = onHotspotAutoWakeChange,
                                 onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
-                                onPauseForBankingAppsChange = onPauseForBankingAppsChange
+                                onPauseForBankingAppsChange = onPauseForBankingAppsChange,
+                                onAllowReceiverStudioBroadcastChange = onAllowReceiverStudioBroadcastChange,
+                                onAutoCopyIncomingOtpChange = onAutoCopyIncomingOtpChange,
+                                onTwoWayNotificationDismissSyncChange = onTwoWayNotificationDismissSyncChange,
+                                onRequireFileAcceptConfirmationChange = onRequireFileAcceptConfirmationChange,
+                                onAutoPlayOpenGroupAudioChange = onAutoPlayOpenGroupAudioChange
                             )
 
-                            HostNotificationFilterCard(
+                            NotificationMirroringSummaryCard(
                                 filterMode = uiState.notificationFilterMode,
-                                installedApps = uiState.installedApps,
-                                allowedPackages = uiState.allowedNotificationPackages,
-                                hiddenPackages = uiState.hiddenNotificationPackages,
+                                allowedCount = uiState.allowedNotificationPackages.size,
                                 isListenerConnected = uiState.isNotificationListenerConnected,
-                                isLoadingApps = uiState.isLoadingInstalledApps,
-                                onLoadApps = onLoadNotificationApps,
-                                onSelectFilterMode = onSelectNotifFilterMode,
-                                onSetAppAllowed = onSetNotifAppAllowed,
-                                onSetAppExcluded = onSetNotifAppExcluded
+                                onOpenDedicatedPage = { showDedicatedNotificationPage = true }
                             )
 
                             PowerModulesCategoryCard(
                                 modules = uiState.backpackFirewall.modules,
-                                onToggleModule = onToggleModule
+                                onToggleModule = onToggleModule,
+                                onOpenDedicatedPage = { showDedicatedPowerPage = true }
                             )
                         }
 
@@ -251,7 +374,6 @@ fun SettingsAndHelpScreen(
                     }
                 }
             } else {
-                // Single-Column Native Scrollable Flow for Mobile
                 item {
                     ConnectionAndRoleCategoryCard(
                         formFactor = uiState.deviceFormFactor,
@@ -260,26 +382,30 @@ fun SettingsAndHelpScreen(
                         hotspotAutoWakeEnabled = uiState.hotspotAutoWakeEnabled,
                         allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
                         pauseForBankingAppsEnabled = uiState.pauseForBankingAppsEnabled,
+                        allowReceiverStudioBroadcast = uiState.allowReceiverStudioBroadcast,
+                        autoCopyIncomingOtp = uiState.autoCopyIncomingOtp,
+                        twoWayNotificationDismissSync = uiState.twoWayNotificationDismissSync,
+                        requireFileAcceptConfirmation = uiState.requireFileAcceptConfirmation,
+                        autoPlayOpenGroupAudio = uiState.autoPlayOpenGroupAudio,
                         onTopologyModeChange = onTopologyModeChange,
                         onConnectionPriorityChange = onConnectionPriorityChange,
                         onHotspotAutoWakeChange = onHotspotAutoWakeChange,
                         onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
-                        onPauseForBankingAppsChange = onPauseForBankingAppsChange
+                        onPauseForBankingAppsChange = onPauseForBankingAppsChange,
+                        onAllowReceiverStudioBroadcastChange = onAllowReceiverStudioBroadcastChange,
+                        onAutoCopyIncomingOtpChange = onAutoCopyIncomingOtpChange,
+                        onTwoWayNotificationDismissSyncChange = onTwoWayNotificationDismissSyncChange,
+                        onRequireFileAcceptConfirmationChange = onRequireFileAcceptConfirmationChange,
+                        onAutoPlayOpenGroupAudioChange = onAutoPlayOpenGroupAudioChange
                     )
                 }
 
                 item {
-                    HostNotificationFilterCard(
+                    NotificationMirroringSummaryCard(
                         filterMode = uiState.notificationFilterMode,
-                        installedApps = uiState.installedApps,
-                        allowedPackages = uiState.allowedNotificationPackages,
-                        hiddenPackages = uiState.hiddenNotificationPackages,
+                        allowedCount = uiState.allowedNotificationPackages.size,
                         isListenerConnected = uiState.isNotificationListenerConnected,
-                        isLoadingApps = uiState.isLoadingInstalledApps,
-                        onLoadApps = onLoadNotificationApps,
-                        onSelectFilterMode = onSelectNotifFilterMode,
-                        onSetAppAllowed = onSetNotifAppAllowed,
-                        onSetAppExcluded = onSetNotifAppExcluded
+                        onOpenDedicatedPage = { showDedicatedNotificationPage = true }
                     )
                 }
 
@@ -297,7 +423,8 @@ fun SettingsAndHelpScreen(
                 item {
                     PowerModulesCategoryCard(
                         modules = uiState.backpackFirewall.modules,
-                        onToggleModule = onToggleModule
+                        onToggleModule = onToggleModule,
+                        onOpenDedicatedPage = { showDedicatedPowerPage = true }
                     )
                 }
 
@@ -318,17 +445,30 @@ fun SettingsAndHelpScreen(
                 }
             }
 
-            // System Readiness & Permissions Checklist (Expandable Inline Section)
+            // System Readiness & Permissions Checklist (Simplified + Dedicated Page option)
             item {
                 ExpandableCategoryRowCard(
-                    title = "System Readiness & Permissions Checklist",
+                    title = "Permissions & System Check",
                     subtitle = "",
                     icon = Icons.Outlined.VerifiedUser,
-                    badgeText = if (totalCapabilities > 0) "$readyCount/$totalCapabilities Ready" else null,
+                    badgeText = if (totalCapabilities > 0) "$readyCount/$totalCapabilities Ready" else "Ready",
                     expanded = readinessExpanded,
                     onToggleExpand = { readinessExpanded = !readinessExpanded },
                     rowTestTag = "readiness_section_toggle"
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        FilledTonalButton(
+                            onClick = { showDedicatedReadinessPage = true },
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("open_readiness_dedicated_page_button")
+                        ) {
+                            Text("Open Full Page", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                     ReadinessScreen(
                         capabilities = uiState.capabilities,
                         hotspotWarning = hotspotWarning,
@@ -337,12 +477,13 @@ fun SettingsAndHelpScreen(
                         dndPolicyIntent = dndPolicyIntent,
                         isCompact = isCompact,
                         onRequestRuntimePermissions = onRequestRuntimePermissions,
+                        onRequestCapabilityPermissions = onRequestCapabilityPermissions,
                         onRefresh = onRefreshReadiness
                     )
                 }
             }
 
-            // User-Friendly Connection Health & Deep-Sleep Keep-Alive (Replaces raw Developer Diagnostics & Packet Inspector)
+            // Connection Health & Deep-Sleep Keep-Alive (Simplified)
             item {
                 ConnectionHealthKeepAliveCard(
                     uiState = uiState,
@@ -357,6 +498,49 @@ fun SettingsAndHelpScreen(
                         onRefreshReadiness()
                     }
                 )
+            }
+
+            // About SyncBridge Version Row (WP0)
+            item {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_about_version_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "SyncBridge Version",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
             }
         }
     }

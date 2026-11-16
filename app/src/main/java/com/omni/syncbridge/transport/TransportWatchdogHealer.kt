@@ -15,8 +15,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Controller (<200 lines) dedicated to Heartbeat transmission, Watchdog link healing,
+ * Controller dedicated to Heartbeat transmission, Watchdog link healing,
  * exponential backoff retry cycles, and stale peer pruning.
+ *
+ * Strictly honors Quick Share / single-tap connect rules:
+ * - Never auto-connects paired or saved Bluetooth devices when idle.
+ * - Only heals an already-established link if it drops mid-session (e.g., Backpack Mode).
  */
 class TransportWatchdogHealer(
     private val scope: CoroutineScope,
@@ -35,7 +39,8 @@ class TransportWatchdogHealer(
     private val txCounterIncrement: () -> Unit,
     private val meshPeersProvider: () -> List<PeerDeviceState> = { emptyList() },
     private val heartbeatIntervalProvider: () -> Long = { HEARTBEAT_INTERVAL_MS },
-    private val wifiThrottledProvider: () -> Boolean = { false }
+    private val wifiThrottledProvider: () -> Boolean = { false },
+    private val isIdleEcoProvider: () -> Boolean = { false }
 ) {
     companion object {
         const val HEARTBEAT_INTERVAL_MS = 5_000L
@@ -51,22 +56,36 @@ class TransportWatchdogHealer(
     fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
+            var cycleCount = 0L
             while (isActive && healthStateReader().isStarted) {
-                val localSnapshot = snapshotProvider()
-                val heartbeat = ControlPacket.HeartbeatPacket(
-                    state = localSnapshot,
-                    sentAtEpochMs = System.currentTimeMillis(),
-                    meshTelemetry = meshPeersProvider()
-                )
-                val ping = ControlPacket.ClockPingPong(t1 = System.currentTimeMillis())
-                if (lanTransport.sendPacket(null, heartbeat)) txCounterIncrement()
-                if (lanTransport.sendPacket(null, ping)) txCounterIncrement()
+                val hasTcpPeers = lanTransport.connectedPeerIds().isNotEmpty()
+                val hasBtPeers = !healthStateReader().isBluetoothPausedOnHotspot &&
+                    bluetoothTransport.connectedControlPeers().isNotEmpty()
+                val idleEco = isIdleEcoProvider()
 
-                if (!healthStateReader().isBluetoothPausedOnHotspot) {
-                    val burstProbe = signalMonitor.createTimedBurstPing()
-                    if (bluetoothTransport.sendPacket(null, burstProbe)) txCounterIncrement()
-                    if (bluetoothTransport.sendPacket(null, heartbeat)) txCounterIncrement()
-                    if (bluetoothTransport.sendPacket(null, ping)) txCounterIncrement()
+                if (hasTcpPeers || hasBtPeers) {
+                    val localSnapshot = snapshotProvider()
+                    val heartbeat = ControlPacket.HeartbeatPacket(
+                        state = localSnapshot,
+                        sentAtEpochMs = System.currentTimeMillis(),
+                        meshTelemetry = meshPeersProvider()
+                    )
+                    val ping = if (!idleEco) ControlPacket.ClockPingPong(t1 = System.currentTimeMillis()) else null
+                    if (hasTcpPeers) {
+                        if (lanTransport.sendPacket(null, heartbeat)) txCounterIncrement()
+                        if (ping != null && lanTransport.sendPacket(null, ping)) txCounterIncrement()
+                    }
+                    if (hasBtPeers) {
+                        if (!idleEco && cycleCount % 3L == 0L) {
+                            val burstProbe = signalMonitor.createTimedBurstPing()
+                            if (bluetoothTransport.sendPacket(null, burstProbe)) txCounterIncrement()
+                        }
+                        if (bluetoothTransport.sendPacket(null, heartbeat)) txCounterIncrement()
+                        if (ping != null && cycleCount % 2L == 0L) {
+                            if (bluetoothTransport.sendPacket(null, ping)) txCounterIncrement()
+                        }
+                    }
+                    cycleCount++
                 }
                 pruneStalePeersAction()
                 refreshHealthAction(null)
@@ -85,17 +104,23 @@ class TransportWatchdogHealer(
                 if (!autoHealEnabled) {
                     backoffIdx = 0
                     healthStateUpdater { copy(watchdogBackoffStepSec = 0, lastWatchdogNote = "Heartbeat auto-heal paused in Settings") }
-                    delay(HEARTBEAT_INTERVAL_MS)
+                    delay(maxOf(HEARTBEAT_INTERVAL_MS, heartbeatIntervalProvider()))
                     continue
                 }
-                val btNeedsHeal = !healthStateReader().isBluetoothPausedOnHotspot &&
-                    (!bluetoothTransport.isBluetoothEnabled() || bluetoothTransport.connectedControlPeers().isEmpty())
+                val isBackpackMode = healthStateReader().isBackpackMode
                 val wifiAllowed = settingsStore.connectionPriority.value != ConnectionPriority.BLUETOOTH_LOW_POWER &&
                     !wifiThrottledProvider()
-                val wifiNeedsHeal = wifiAllowed && (lanTransport.getPrimaryLocalIpv4() == null || lanTransport.connectedPeerIds().isEmpty())
+                val hasSavedBtTarget = settingsStore.savedPeers.value.any { it.btMac.isNotBlank() }
+                // Only heal LAN server if it unexpectedly stopped; do not spin backoff when intentionally idling over BT
+                val wifiNeedsHeal = isBackpackMode && wifiAllowed && !lanTransport.isRunning
+                val btNeedsHeal = isBackpackMode &&
+                    hasSavedBtTarget &&
+                    !healthStateReader().isBluetoothPausedOnHotspot &&
+                    bluetoothTransport.isBluetoothEnabled() &&
+                    bluetoothTransport.connectedControlPeers().isEmpty() &&
+                    lanTransport.connectedPeerIds().isEmpty()
 
-                val isBackpackMode = healthStateReader().isBackpackMode
-                if ((isBackpackMode || healthStateReader().isStarted) && (btNeedsHeal || wifiNeedsHeal)) {
+                if (btNeedsHeal || wifiNeedsHeal) {
                     val delayMs = BACKOFF_STEPS_MS[backoffIdx.coerceAtMost(BACKOFF_STEPS_MS.lastIndex)]
                     healthStateUpdater {
                         copy(
@@ -105,15 +130,11 @@ class TransportWatchdogHealer(
                     }
                     delay(delayMs)
                     if (!isActive || !healthStateReader().isStarted) break
-                    if (btNeedsHeal && bluetoothTransport.isBluetoothEnabled()) {
+                    if (btNeedsHeal) {
                         reconnectSavedBtPeers()
-                        bluetoothTransport.connectToPairedDevices()
                     }
                     if (wifiAllowed && wifiNeedsHeal && !lanTransport.isRunning) {
-                        lanTransport.start(healthStateReader().isHubRole)
-                    }
-                    if (wifiAllowed && wifiNeedsHeal && isBackpackMode && !healthStateReader().wifiDirectStatus.isGroupFormed) {
-                        wifiDirectTransport.discoverPeers()
+                        lanTransport.start(healthStateReader().isHubRole, settingsStore.topologyMode.value)
                     }
                     if (backoffIdx < BACKOFF_STEPS_MS.lastIndex) backoffIdx++
                 } else {
@@ -121,7 +142,7 @@ class TransportWatchdogHealer(
                         backoffIdx = 0
                         healthStateUpdater { copy(watchdogBackoffStepSec = 0, lastWatchdogNote = "Links healthy") }
                     }
-                    delay(HEARTBEAT_INTERVAL_MS)
+                    delay(maxOf(HEARTBEAT_INTERVAL_MS, heartbeatIntervalProvider()))
                 }
             }
         }
@@ -129,12 +150,8 @@ class TransportWatchdogHealer(
 
     fun triggerSelfHealNow(reason: String) {
         scope.launch {
-            if (!healthStateReader().isBluetoothPausedOnHotspot && bluetoothTransport.isBluetoothEnabled()) {
-                reconnectSavedBtPeers()
-                bluetoothTransport.connectToPairedDevices()
-            }
             if (settingsStore.connectionPriority.value != ConnectionPriority.BLUETOOTH_LOW_POWER && !lanTransport.isRunning) {
-                lanTransport.start(healthStateReader().isHubRole)
+                lanTransport.start(healthStateReader().isHubRole, settingsStore.topologyMode.value)
             }
             refreshHealthAction("Self-healed: $reason")
         }

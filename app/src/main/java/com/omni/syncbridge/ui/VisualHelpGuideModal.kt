@@ -710,8 +710,9 @@ fun ConnectionHealthKeepAliveCard(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val intervalSec = (uiState.transportHealth.heartbeatIntervalMs / 1000L).coerceAtLeast(1L)
                             Text(
-                                "Heartbeat Interval: Every 15s in Deep Sleep",
+                                "Heartbeat: ${uiState.transportHealth.powerTier.label} (Every ${intervalSec}s)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 fontWeight = FontWeight.SemiBold

@@ -1,8 +1,6 @@
 package com.omni.syncbridge.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,10 +22,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BluetoothConnected
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Headphones
@@ -35,7 +31,6 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.TabletMac
@@ -59,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,11 +72,11 @@ import com.omni.syncbridge.BtConnectionStatus
 import com.omni.syncbridge.BtDeviceClassIcon
 import com.omni.syncbridge.DiscoveredBtDevice
 import com.omni.syncbridge.HotspotBand
-import com.omni.syncbridge.MAX_CONNECTED_PEERS
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.SavedPeerRecord
 import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.TransportType
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private data class MergedPeerDevice(
@@ -99,6 +95,7 @@ fun OverviewScreen(
     onTriggerPeerScan: () -> Unit,
     onConnectBluetoothDevice: (String) -> Unit,
     onDisconnectBluetoothDevice: (String) -> Unit,
+    onConnectLanPeer: (com.omni.syncbridge.DiscoveredLanPeer) -> Unit = {},
     onTriggerHotspotWake: () -> Unit = {},
     onSelectHotspotBand: (HotspotBand) -> Unit = {},
     onControlRemoteHotspot: (Boolean, HotspotBand) -> Unit = { _, _ -> },
@@ -115,8 +112,8 @@ fun OverviewScreen(
     onRemoveSavedPeer: (String) -> Unit = {},
     onReconnectSavedPeer: (String) -> Unit = {}
 ) {
-    var setupStepsExpanded by remember { mutableStateOf(false) }
     var isScanningTriggered by remember { mutableStateOf(false) }
+    var rolePromptWarning by remember { mutableStateOf(false) }
     var roleConfirmedForSearch by remember(connectedPeers.isNotEmpty()) {
         mutableStateOf(connectedPeers.isNotEmpty())
     }
@@ -164,9 +161,22 @@ fun OverviewScreen(
 
     val primaryPeer = connectedPeers.firstOrNull()
     val activeTransport = primaryPeer?.activeTransport ?: uiState.localNode.activeTransport
-    val missingStepsCount = uiState.capabilities.count { !it.isGranted }.coerceAtLeast(1)
-    val isIgnoringBatteryOptimizations = uiState.backpackFirewall.isIgnoringBatteryOptimizations
-    val peerLimitReached = connectedPeers.size >= MAX_CONNECTED_PEERS
+    val peerLimitReached = false
+    val isAnyConnecting = uiState.discoveredBtDevices.any { it.connectionStatus == BtConnectionStatus.CONNECTING }
+
+    var lastConnectedCount by remember { mutableStateOf(connectedPeers.size) }
+    LaunchedEffect(connectedPeers.size) {
+        if (connectedPeers.size > lastConnectedCount) {
+            isScanningTriggered = false
+        }
+        lastConnectedCount = connectedPeers.size
+    }
+    LaunchedEffect(isScanningTriggered) {
+        if (isScanningTriggered) {
+            delay(18_000L)
+            isScanningTriggered = false
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -175,7 +185,7 @@ fun OverviewScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Step 1: Interactive Material Shape Role Selector Cards (replaces 3-part SegmentedButton)
+        // Step 1: Ask User First the Role (Host searches Receivers; Receiver searches Hosts)
         item {
             InteractiveRoleSelectorCard(
                 selectedMode = uiState.topologyMode,
@@ -183,45 +193,76 @@ fun OverviewScreen(
                 onSelectRoleAndActivate = { mode ->
                     onSetTopologyMode(mode)
                     roleConfirmedForSearch = true
+                    rolePromptWarning = false
                 }
             )
         }
 
-        // Step 2: Pill-Shaped Quick-Connect Action Cards with Animated Icons
+        if (rolePromptWarning && !roleConfirmedForSearch) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Select your Role above first (Host, Receiver, or Simultaneous) so SyncBridge searches only compatible devices.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+        }
+
+        // Step 2: Pill-Shaped Quick-Connect Action Cards (Scan & Direct QR)
         item {
             PillQuickConnectRow(
                 isScanningTriggered = isScanningTriggered,
                 hasConnectedPeers = connectedPeers.isNotEmpty(),
                 onScanBt = {
-                    roleConfirmedForSearch = true
-                    isScanningTriggered = true
-                    onTriggerPeerScan()
+                    if (!roleConfirmedForSearch) {
+                        rolePromptWarning = true
+                    } else {
+                        isScanningTriggered = true
+                        onTriggerPeerScan()
+                    }
                 },
                 onOpenQr = {
-                    roleConfirmedForSearch = true
-                    onOpenQrPairing()
+                    if (!roleConfirmedForSearch) {
+                        rolePromptWarning = true
+                    } else {
+                        onOpenQrPairing()
+                    }
                 },
                 onHotspotLink = {
-                    roleConfirmedForSearch = true
-                    onTriggerHotspotWake()
+                    if (!roleConfirmedForSearch) {
+                        rolePromptWarning = true
+                    } else {
+                        onTriggerHotspotWake()
+                    }
                 }
             )
         }
 
-        // Step 3: Adaptive Connection Radar & Link Card (Radar animates after role/method is chosen)
-        item {
-            HeroDiscoveryAndLinkCard(
-                localNode = uiState.localNode,
-                localFormFactor = uiState.deviceFormFactor,
-                primaryPeer = primaryPeer,
-                activeTransport = activeTransport,
-                isScanning = isScanningTriggered,
-                roleConfirmed = roleConfirmedForSearch,
-                powerTier = uiState.transportHealth.powerTier
-            )
+        // Step 3: Radar Scanning Animation ONLY when actively scanning or connecting
+        if (isScanningTriggered || isAnyConnecting) {
+            item {
+                HeroDiscoveryAndLinkCard(
+                    localNode = uiState.localNode,
+                    localFormFactor = uiState.deviceFormFactor,
+                    primaryPeer = null,
+                    activeTransport = activeTransport,
+                    isScanning = isScanningTriggered || isAnyConnecting,
+                    isConnecting = isAnyConnecting,
+                    topologyMode = uiState.topologyMode,
+                    roleConfirmed = roleConfirmedForSearch,
+                    powerTier = uiState.transportHealth.powerTier
+                )
+            }
         }
 
-        // Step 4: Connected & Saved Devices (Android Bluetooth Settings style with per-device Battery, Temp & Signal)
+        // Step 4: Connected & Saved Devices
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -242,7 +283,7 @@ fun OverviewScreen(
                     }
                 ) {
                     Text(
-                        text = "${connectedPeers.size} / $MAX_CONNECTED_PEERS connected",
+                        text = "${connectedPeers.size} connected",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
@@ -258,7 +299,9 @@ fun OverviewScreen(
                 MergedPeerDeviceCard(
                     item = item,
                     topologyMode = uiState.topologyMode,
-                    onTapOpenWorkspace = { onOpenDeviceWorkspace(item.deviceId) },
+                    onTapOpenWorkspace = {
+                        onOpenDeviceWorkspace(item.deviceId)
+                    },
                     onLongPressManage = {
                         renameDraft = item.displayName
                         isRenamingInSheet = false
@@ -306,36 +349,87 @@ fun OverviewScreen(
             }
         }
 
-        // Nearby Available Bluetooth Devices
-        if (uiState.discoveredBtDevices.isNotEmpty()) {
+        // Nearby Available Devices (Role-Filtered Wi-Fi/LAN + Phone/Tablet Bluetooth)
+        val availableBtDevices = uiState.discoveredBtDevices.filter {
+            it.deviceClass != BtDeviceClassIcon.AUDIO || it.connectionStatus != BtConnectionStatus.DISCONNECTED
+        }
+        if (roleConfirmedForSearch && (uiState.discoveredLanPeers.isNotEmpty() || availableBtDevices.isNotEmpty())) {
             item {
+                val targetRoleTitle = when (uiState.topologyMode) {
+                    TopologyMode.RECEIVER -> "Available Hosts"
+                    TopologyMode.HOST -> "Available Receivers"
+                    TopologyMode.SIMULTANEOUS -> "Nearby Available Devices"
+                }
                 Text(
-                    text = "Nearby Available Devices",
+                    text = targetRoleTitle,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
             }
-            items(uiState.discoveredBtDevices, key = { it.macAddress }) { btDevice ->
+            items(uiState.discoveredLanPeers, key = { "lan_${it.deviceId}" }) { lanPeer ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Wifi,
+                                        contentDescription = "Wi-Fi Peer",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = lanPeer.deviceName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${lanPeer.topologyMode.label} · Wi-Fi (${lanPeer.host})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = { onConnectLanPeer(lanPeer) },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Connect")
+                        }
+                    }
+                }
+            }
+            items(availableBtDevices, key = { it.macAddress }) { btDevice ->
                 DiscoveredBluetoothDeviceCard(
                     device = btDevice,
                     peerLimitReached = peerLimitReached,
                     onConnect = { onConnectBluetoothDevice(btDevice.macAddress) },
                     onDisconnect = { onDisconnectBluetoothDevice(btDevice.macAddress) }
-                )
-            }
-        }
-
-        // Collapsible & Dismissible Pre-Flight Setup Steps Card
-        if (!uiState.dismissedPreFlightBanner) {
-            item {
-                CollapsibleSetupStepsCard(
-                    missingStepsCount = missingStepsCount,
-                    isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
-                    expanded = setupStepsExpanded,
-                    onToggleExpand = { setupStepsExpanded = !setupStepsExpanded },
-                    onDismiss = onDismissPreFlightBanner,
-                    onOpenBatterySettings = onOpenBatteryOptimizationSettings,
-                    onOpenHotspotSettings = onOpenHotspotSettings
                 )
             }
         }
@@ -819,7 +913,7 @@ private fun DiscoveredBluetoothDeviceCard(
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (peerLimitReached) "Max 2" else "Connect")
+                        Text("Connect")
                     }
                 }
             }
@@ -827,105 +921,4 @@ private fun DiscoveredBluetoothDeviceCard(
     }
 }
 
-@Composable
-private fun CollapsibleSetupStepsCard(
-    missingStepsCount: Int,
-    isIgnoringBatteryOptimizations: Boolean,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
-    onDismiss: () -> Unit,
-    onOpenBatterySettings: () -> Unit,
-    onOpenHotspotSettings: () -> Unit
-) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("preflight_warning_banner"),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onToggleExpand() },
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Shield,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = if (missingStepsCount == 1) {
-                            "1 Setup Step Remaining"
-                        } else {
-                            "$missingStepsCount Setup Steps Remaining"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = "Expand Setup Steps",
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
 
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .testTag("dismiss_preflight_banner_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Dismiss Setup Card",
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (!isIgnoringBatteryOptimizations) {
-                        FilledTonalButton(
-                            onClick = onOpenBatterySettings,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Unrestricted Battery", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    FilledTonalButton(
-                        onClick = onOpenHotspotSettings,
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Hotspot Settings", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-        }
-    }
-}

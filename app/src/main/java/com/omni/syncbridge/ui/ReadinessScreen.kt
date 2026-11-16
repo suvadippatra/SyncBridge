@@ -6,12 +6,14 @@ import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Refresh
@@ -32,9 +34,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 /**
- * Inline-embeddable System Readiness & Permissions Checklist.
- * Intentionally avoids nested scrollable lists so it renders inside Settings' LazyColumn
- * with single-layer horizontal padding and zero measurement conflicts.
+ * Simplified System Readiness & Permissions Checklist (fixes Screenshot 5):
+ * Replaces verbose multi-sentence explanations and long button labels with concise 1-line rows
+ * and short 1-2 word buttons ("Grant All", "Hotspot", "Set Role").
  */
 @Composable
 fun ReadinessScreen(
@@ -45,13 +47,14 @@ fun ReadinessScreen(
     dndPolicyIntent: Intent,
     isCompact: Boolean,
     onRequestRuntimePermissions: () -> Unit,
+    onRequestCapabilityPermissions: (String) -> Unit = { onRequestRuntimePermissions() },
     onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -60,14 +63,14 @@ fun ReadinessScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "System Readiness",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
+                    text = "Permissions & System Check",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
                 )
                 val readyCount = capabilities.count { it.isGranted }
                 Text(
-                    text = "$readyCount of ${capabilities.size} checks ready",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = if (capabilities.isEmpty()) "All core checks ready" else "$readyCount of ${capabilities.size} checks ready",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -86,99 +89,98 @@ fun ReadinessScreen(
                 }
                 FilledTonalButton(
                     onClick = onRequestRuntimePermissions,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("grant_runtime_permissions_button")
                 ) {
-                    Text("Grant Runtime")
+                    Text("Grant All", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 }
             }
         }
 
+        // Compact 1-line Hotspot Idle Setting Row
         OutlinedCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("hotspot_auto_off_warning_card"),
-            shape = MaterialTheme.shapes.medium
+            shape = RoundedCornerShape(18.dp)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(14.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = hotspotWarning,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Keep Hotspot Active When Idle",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Prevents hotspot auto-off in backpack",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 FilledTonalButton(
                     onClick = {
                         runCatching { context.startActivity(hotspotSettingsIntent) }
                         onRefresh()
                     },
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("open_hotspot_settings_button")
                 ) {
-                    Text("Hotspot")
+                    Text("Hotspot", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
 
-        // Default Dialer / Default SMS Status Informational Card (Part 8)
+        // Compact 1-line Optional Default Phone Role Row (replaces 6-line paragraph from Screenshot 5)
         val isDefaultDialerGranted = capabilities.firstOrNull { it.id == "default_dialer" }?.isGranted == true
         OutlinedCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("default_dialer_sms_info_card"),
-            shape = MaterialTheme.shapes.medium
+            shape = RoundedCornerShape(18.dp)
         ) {
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isDefaultDialerGranted) {
-                                "Default Dialer / SMS Status: Optional Host Role Active"
-                            } else {
-                                "Default Dialer / SMS Status: System Apps Preserved"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Works WITHOUT being Default Dialer/SMS: Answering/Ending calls, Dialing, Reading/Sending SMS, OTP alerts & Caller ID notifications. Granting Default Dialer role on SIM Host is optional for hardware CallAudioState / DTMF extras.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isDefaultDialerGranted) "Default Phone Role Active" else "Optional Call Audio Role",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Calls & SMS work without changing default apps",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                FilledTonalButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                        onRefresh()
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("optional_grant_default_role_button")
                 ) {
-                    FilledTonalButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                )
-                            }
-                            onRefresh()
-                        },
-                        modifier = Modifier.testTag("optional_grant_default_role_button")
-                    ) {
-                        Text("Optional Default Role Settings")
-                    }
+                    Text("Set Role", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -195,7 +197,7 @@ fun ReadinessScreen(
                         batteryOptimizationIntent = batteryOptimizationIntent,
                         hotspotSettingsIntent = hotspotSettingsIntent,
                         dndPolicyIntent = dndPolicyIntent,
-                        onRequestRuntimePermissions = onRequestRuntimePermissions,
+                        onRequestCapabilityPermissions = { onRequestCapabilityPermissions(cap.id) },
                         onRefresh = onRefresh,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -217,7 +219,7 @@ fun ReadinessScreen(
                                 batteryOptimizationIntent = batteryOptimizationIntent,
                                 hotspotSettingsIntent = hotspotSettingsIntent,
                                 dndPolicyIntent = dndPolicyIntent,
-                                onRequestRuntimePermissions = onRequestRuntimePermissions,
+                                onRequestCapabilityPermissions = { onRequestCapabilityPermissions(cap.id) },
                                 onRefresh = onRefresh,
                                 modifier = Modifier.weight(1f)
                             )
@@ -238,22 +240,22 @@ private fun CapabilityChecklistItem(
     batteryOptimizationIntent: Intent,
     hotspotSettingsIntent: Intent,
     dndPolicyIntent: Intent,
-    onRequestRuntimePermissions: () -> Unit,
+    onRequestCapabilityPermissions: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
 
     Surface(
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = modifier.testTag("capability_card_${cap.id}")
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 60.dp)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .heightIn(min = 54.dp)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -267,9 +269,9 @@ private fun CapabilityChecklistItem(
                 )
                 Text(
                     text = cap.detail,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -280,7 +282,7 @@ private fun CapabilityChecklistItem(
                     contentDescription = "${cap.title} granted",
                     tint = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(22.dp)
                         .testTag("capability_granted_icon_${cap.id}")
                 )
             } else if (cap.isSystemSetting) {
@@ -305,13 +307,17 @@ private fun CapabilityChecklistItem(
                         runCatching { context.startActivity(intent) }
                         onRefresh()
                     },
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     modifier = Modifier.testTag("configure_${cap.id}_button")
                 ) {
                     Text(if (cap.id == "default_dialer") "Role" else "Grant")
                 }
             } else {
                 FilledTonalButton(
-                    onClick = onRequestRuntimePermissions,
+                    onClick = onRequestCapabilityPermissions,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     modifier = Modifier.testTag("grant_${cap.id}_button")
                 ) {
                     Text("Grant")
@@ -324,11 +330,15 @@ private fun CapabilityChecklistItem(
 private val PriorityChecklistOrder = listOf(
     "battery_opt",
     "hotspot_auto_off",
-    "notif_listener",
-    "accessibility",
+    "bt_wifi_runtime",
+    "calls_sms_runtime",
     "all_files",
-    "default_dialer",
-    "dnd_policy"
+    "mic_camera_runtime",
+    "post_notifications",
+    "notif_listener",
+    "dnd_policy",
+    "accessibility",
+    "default_dialer"
 )
 
 private fun orderCapabilitiesForChecklist(capabilities: List<CapabilityStatus>): List<CapabilityStatus> {

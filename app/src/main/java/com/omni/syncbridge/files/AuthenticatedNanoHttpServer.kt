@@ -16,14 +16,16 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
 /**
- * NanoHTTPD with Peer IP + Session Token auth (<450 lines).
- * Serves /api/list, /api/download, /api/upload, /api/stream (206), /api/thumbnail, /api/proxy-uri (206).
+ * NanoHTTPD with Peer IP + Session Token auth, Byte-Range Upload Resume (`X-Resume-Offset`),
+ * Pre-Write Disk Space Guard (`StatFs` + 10 MB safety margin so a full disk never crashes the app),
+ * and Optional Receiver Approval staging.
  */
 class AuthenticatedNanoHttpServer(
     private val appContext: Context,
@@ -32,7 +34,10 @@ class AuthenticatedNanoHttpServer(
     private val rootProvider: () -> File,
     private val sessionTokenProvider: () -> String? = { null },
     private val authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
-    private val thumbnailEngine: WebpThumbnailEngine = WebpThumbnailEngine()
+    private val thumbnailEngine: WebpThumbnailEngine = WebpThumbnailEngine(),
+    private val requireUserApprovalProvider: () -> Boolean = { false },
+    private val onIncomingFileSaved: (fileName: String, mimeType: String, totalBytes: Long, savedFile: File, pendingApproval: Boolean) -> Unit = { _, _, _, _, _ -> },
+    private val onInsufficientStorageError: (fileName: String, requiredBytes: Long, availableBytes: Long) -> Unit = { _, _, _ -> }
 ) : NanoHTTPD(hostname, port) {
 
     override fun serve(session: IHTTPSession): Response = try {
@@ -40,14 +45,14 @@ class AuthenticatedNanoHttpServer(
             newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
         } else {
             val uri = session.uri ?: "/"
-            val p = session.parms ?: emptyMap()
+            val qp: (String) -> String? = { key -> session.parameters?.get(key)?.firstOrNull() }
             when {
-                session.method == Method.GET && uri == "/api/list" -> handleList(p["path"])
-                session.method == Method.GET && uri == "/api/download" -> handleDownload(p["path"])
-                session.method == Method.POST && uri == "/api/upload" -> handleUpload(session, p["path"], p["filename"])
-                session.method == Method.GET && uri == "/api/stream" -> handleStream(session, p["path"])
-                session.method == Method.GET && uri == "/api/thumbnail" -> handleThumbnail(p["path"])
-                session.method == Method.GET && uri == "/api/proxy-uri" -> handleProxyUri(session, p["uri"])
+                session.method == Method.GET && uri == "/api/list" -> handleList(qp("path"))
+                session.method == Method.GET && uri == "/api/download" -> handleDownload(qp("path"))
+                session.method == Method.POST && uri == "/api/upload" -> handleUpload(session, qp("path"), qp("filename"))
+                session.method == Method.GET && uri == "/api/stream" -> handleStream(session, qp("path"))
+                session.method == Method.GET && uri == "/api/thumbnail" -> handleThumbnail(qp("path"))
+                session.method == Method.GET && uri == "/api/proxy-uri" -> handleProxyUri(session, qp("uri"))
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Unknown: ${session.method} $uri")
             }
         }
@@ -67,7 +72,7 @@ class AuthenticatedNanoHttpServer(
         if (authorizedIps.isNotEmpty() && clientIp in authorizedIps) return true
         if (!expectedToken.isNullOrBlank()) {
             if (session.headers["x-syncbridge-token"] == expectedToken) return true
-            if (session.parms["token"] == expectedToken) return true
+            if (session.parameters?.get("token")?.firstOrNull() == expectedToken) return true
         }
         return false
     }
@@ -128,45 +133,108 @@ class AuthenticatedNanoHttpServer(
     }
 
     private fun handleUpload(session: IHTTPSession, rawTargetDir: String?, queryFilename: String?): Response {
+        val needsApproval = requireUserApprovalProvider()
         val root = rootProvider().canonicalFile
-        val targetDir = resolveSafeFile(root, rawTargetDir).apply { if (!exists()) mkdirs() }
-        if (!targetDir.isDirectory) return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Not a directory")
-
-        val contentType = session.headers["content-type"].orEmpty()
-        var savedFile: File? = null
-        var bytesWritten = 0L
-
-        if (contentType.startsWith("multipart/form-data", ignoreCase = true)) {
-            val tempFiles = HashMap<String, String>()
-            session.parseBody(tempFiles)
-            val firstPart = tempFiles.entries.firstOrNull() ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Empty payload")
-            val safeName = sanitizeFilename(session.parms[firstPart.key]?.takeIf { it.isNotBlank() } ?: queryFilename ?: "upload_${System.currentTimeMillis()}.bin")
-            val outFile = File(targetDir, safeName)
-            File(firstPart.value).inputStream().use { input ->
-                FileOutputStream(outFile).use { output -> bytesWritten = input.copyTo(output, RemoteFileAndStreamServer.IO_BUFFER_BYTES) }
-            }
-            savedFile = outFile
+        val defaultDestDir = if (needsApproval) {
+            File(appContext.getExternalFilesDir("pending_incoming") ?: appContext.filesDir, "incoming").apply { mkdirs() }
+        } else if (rawTargetDir.isNullOrBlank()) {
+            RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).apply { mkdirs() }
         } else {
-            val safeName = sanitizeFilename(session.headers["x-filename"]?.takeIf { it.isNotBlank() } ?: queryFilename?.takeIf { it.isNotBlank() } ?: "upload_${System.currentTimeMillis()}.bin")
-            val outFile = File(targetDir, safeName)
-            val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
-            FileOutputStream(outFile).use { output ->
-                val buffer = ByteArray(RemoteFileAndStreamServer.IO_BUFFER_BYTES)
-                var remaining = contentLength
-                while (remaining != 0L) {
-                    val maxToRead = if (remaining > 0L) minOf(buffer.size.toLong(), remaining).toInt() else buffer.size
-                    val n = session.inputStream.read(buffer, 0, maxToRead)
-                    if (n <= 0) break
-                    output.write(buffer, 0, n)
-                    bytesWritten += n
-                    if (remaining > 0L) remaining -= n
-                }
-                output.flush()
-            }
-            savedFile = outFile
+            resolveSafeFile(root, rawTargetDir).apply { if (!exists()) mkdirs() }
         }
 
-        val result = UploadResultResponse("ok", savedFile.canonicalPath, bytesWritten)
+        if (!defaultDestDir.isDirectory) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Target is not a directory")
+        }
+
+        val rawHeaderName = session.headers["x-filename"]?.let {
+            runCatching { URLDecoder.decode(it, StandardCharsets.UTF_8.name()) }.getOrDefault(it)
+        }
+        val safeName = sanitizeFilename(
+            rawHeaderName?.takeIf { it.isNotBlank() }
+                ?: queryFilename?.takeIf { it.isNotBlank() }
+                ?: "upload_${System.currentTimeMillis()}.bin"
+        )
+        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
+        val resumeOffset = session.headers["x-resume-offset"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+
+        // Pre-write Storage Space Check (Keep 10 MB safety floor so Receiver never crashes on full storage!)
+        val availableBytes = runCatching {
+            StatFs(defaultDestDir.absolutePath).availableBytes.takeIf { it > 0L }
+        }.getOrNull() ?: defaultDestDir.usableSpace
+        val safetyReserveBytes = 10L * 1024L * 1024L
+        if (contentLength > 0L && availableBytes < (contentLength + safetyReserveBytes)) {
+            onInsufficientStorageError(safeName, contentLength, availableBytes)
+            val neededMb = (contentLength / (1024L * 1024L)).coerceAtLeast(1L)
+            val freeMb = (availableBytes / (1024L * 1024L)).coerceAtLeast(0L)
+            return newFixedLengthResponse(
+                Response.Status.INTERNAL_ERROR,
+                MIME_PLAINTEXT,
+                "INSUFFICIENT_STORAGE: Receiver storage full (Need ${neededMb}MB, Free ${freeMb}MB)"
+            )
+        }
+
+        val contentType = session.headers["content-type"].orEmpty()
+        val outFile = File(defaultDestDir, safeName)
+        var bytesWritten = 0L
+
+        try {
+            if (contentType.startsWith("multipart/form-data", ignoreCase = true)) {
+                val tempFiles = HashMap<String, String>()
+                session.parseBody(tempFiles)
+                val firstPart = tempFiles.entries.firstOrNull()
+                    ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Empty payload")
+                val partFile = File(firstPart.value)
+                if (partFile.length() + safetyReserveBytes > availableBytes) {
+                    onInsufficientStorageError(safeName, partFile.length(), availableBytes)
+                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "INSUFFICIENT_STORAGE: Receiver storage full")
+                }
+                partFile.inputStream().use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        bytesWritten = input.copyTo(output, RemoteFileAndStreamServer.IO_BUFFER_BYTES)
+                    }
+                }
+            } else {
+                RandomAccessFile(outFile, "rw").use { raf ->
+                    if (resumeOffset > 0L && outFile.exists() && outFile.length() >= resumeOffset) {
+                        raf.seek(resumeOffset)
+                    } else {
+                        raf.setLength(0L)
+                        raf.seek(0L)
+                    }
+                    val buffer = ByteArray(RemoteFileAndStreamServer.IO_BUFFER_BYTES)
+                    var remaining = contentLength
+                    while (remaining != 0L) {
+                        val maxToRead = if (remaining > 0L) minOf(buffer.size.toLong(), remaining).toInt() else buffer.size
+                        val n = session.inputStream.read(buffer, 0, maxToRead)
+                        if (n <= 0) break
+                        raf.write(buffer, 0, n)
+                        bytesWritten += n
+                        if (remaining > 0L) remaining -= n
+                    }
+                }
+            }
+        } catch (ioe: IOException) {
+            Log.w("AuthNanoHttpServer", "Disk write failed for $safeName: ${ioe.message}")
+            if (resumeOffset == 0L) runCatching { outFile.delete() }
+            onInsufficientStorageError(safeName, contentLength.coerceAtLeast(bytesWritten), availableBytes)
+            return newFixedLengthResponse(
+                Response.Status.INTERNAL_ERROR,
+                MIME_PLAINTEXT,
+                "INSUFFICIENT_STORAGE: Write aborted (${ioe.message})"
+            )
+        }
+
+        val totalFinalSize = outFile.length()
+        onIncomingFileSaved(
+            safeName,
+            RemoteFileAndStreamServer.guessMimeType(safeName),
+            totalFinalSize,
+            outFile,
+            needsApproval
+        )
+
+        val result = UploadResultResponse("ok", outFile.canonicalPath, totalFinalSize)
         return newFixedLengthResponse(Response.Status.OK, "application/json", PacketCodec.json.encodeToString(result))
     }
 

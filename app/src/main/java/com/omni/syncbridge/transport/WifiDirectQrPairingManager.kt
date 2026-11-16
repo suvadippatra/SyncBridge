@@ -246,8 +246,11 @@ class WifiDirectQrPairingManager(context: Context) {
                     @Suppress("DEPRECATION")
                     val netId = wm.addNetwork(wifiConfig)
                     if (netId != -1) {
+                        @Suppress("DEPRECATION")
                         wm.disconnect()
+                        @Suppress("DEPRECATION")
                         wm.enableNetwork(netId, true)
+                        @Suppress("DEPRECATION")
                         wm.reconnect()
                     }
                 }

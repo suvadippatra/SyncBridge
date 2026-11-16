@@ -6,12 +6,12 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,11 +22,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.automirrored.outlined.Message
-import androidx.compose.material.icons.filled.BluetoothAudio
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Headset
-import androidx.compose.material.icons.filled.HeadsetOff
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WifiTethering
@@ -35,20 +39,22 @@ import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,7 +75,101 @@ import com.omni.syncbridge.data.ConnectionPriority
 import com.omni.syncbridge.data.DeviceFormFactor
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
-import kotlin.math.roundToLong
+
+/**
+ * Reusable Popup Menu Selector Row for 3-4 option settings (Role, Transport, Headphones, Theme, Font).
+ * Keeps the single-page Settings list compact and scannable.
+ */
+@Composable
+fun <T> SettingsPopupMenuRow(
+    title: String,
+    selectedValue: T,
+    selectedLabel: String,
+    options: List<Pair<T, String>>,
+    onOptionSelected: (T) -> Unit,
+    rowTestTag: String,
+    optionTagPrefix: String = ""
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { menuExpanded = true }
+            .padding(vertical = 4.dp)
+            .testTag(rowTestTag),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Box {
+            FilledTonalButton(
+                onClick = { menuExpanded = true },
+                shape = RoundedCornerShape(999.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = selectedLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Default.ArrowDropDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false }
+            ) {
+                options.forEach { (option, label) ->
+                    val isSelected = option == selectedValue
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = label,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        },
+                        leadingIcon = if (isSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else null,
+                        onClick = {
+                            onOptionSelected(option)
+                            menuExpanded = false
+                        },
+                        modifier = if (optionTagPrefix.isNotBlank()) {
+                            Modifier.testTag("${optionTagPrefix}_${option.toString().lowercase()}")
+                        } else {
+                            Modifier
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun ConnectionAndRoleCategoryCard(
@@ -79,11 +179,21 @@ fun ConnectionAndRoleCategoryCard(
     hotspotAutoWakeEnabled: Boolean,
     allowHotspotPasswordSharing: Boolean = false,
     pauseForBankingAppsEnabled: Boolean = true,
+    allowReceiverStudioBroadcast: Boolean = false,
+    autoCopyIncomingOtp: Boolean = true,
+    twoWayNotificationDismissSync: Boolean = true,
+    requireFileAcceptConfirmation: Boolean = false,
+    autoPlayOpenGroupAudio: Boolean = true,
     onTopologyModeChange: (TopologyMode) -> Unit,
     onConnectionPriorityChange: (ConnectionPriority) -> Unit,
     onHotspotAutoWakeChange: (Boolean) -> Unit,
     onAllowHotspotPasswordSharingChange: (Boolean) -> Unit = {},
-    onPauseForBankingAppsChange: (Boolean) -> Unit = {}
+    onPauseForBankingAppsChange: (Boolean) -> Unit = {},
+    onAllowReceiverStudioBroadcastChange: (Boolean) -> Unit = {},
+    onAutoCopyIncomingOtpChange: (Boolean) -> Unit = {},
+    onTwoWayNotificationDismissSyncChange: (Boolean) -> Unit = {},
+    onRequireFileAcceptConfirmationChange: (Boolean) -> Unit = {},
+    onAutoPlayOpenGroupAudioChange: (Boolean) -> Unit = {}
 ) {
     Surface(
         modifier = Modifier
@@ -94,7 +204,7 @@ fun ConnectionAndRoleCategoryCard(
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -115,51 +225,35 @@ fun ConnectionAndRoleCategoryCard(
                 )
             }
 
-            Text(
-                text = "Device Role",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
+            SettingsPopupMenuRow(
+                title = "Device Role",
+                selectedValue = topologyMode,
+                selectedLabel = topologyMode.label,
+                options = listOf(
+                    TopologyMode.SIMULTANEOUS to "Simultaneous (Host + Receiver)",
+                    TopologyMode.HOST to "Host (Shares SIM & Media)",
+                    TopologyMode.RECEIVER to "Receiver (Companion)"
+                ),
+                onOptionSelected = onTopologyModeChange,
+                rowTestTag = "settings_popup_device_role",
+                optionTagPrefix = "topology_mode"
             )
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val modes = listOf(
-                    Pair(TopologyMode.SIMULTANEOUS, "Simultaneous Mesh (Host + Receiver)"),
-                    Pair(TopologyMode.HOST, "Primary Hub (SIM & Media Host)"),
-                    Pair(TopologyMode.RECEIVER, "Secondary Companion")
-                )
-                modes.forEach { (mode, title) ->
-                    MinimalistRadioRow(
-                        title = title,
-                        selected = topologyMode == mode,
-                        onClick = { onTopologyModeChange(mode) },
-                        modifier = Modifier.testTag("topology_mode_${mode.name.lowercase()}")
-                    )
-                }
-            }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
-            Text(
-                text = "Transport Priority",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
+            SettingsPopupMenuRow(
+                title = "Transport Priority",
+                selectedValue = connectionPriority,
+                selectedLabel = connectionPriority.label,
+                options = listOf(
+                    ConnectionPriority.WIFI_HOTSPOT_FIRST to "Wi-Fi / Hotspot First",
+                    ConnectionPriority.WIFI_DIRECT_FIRST to "Wi-Fi Direct P2P",
+                    ConnectionPriority.BLUETOOTH_LOW_POWER to "Bluetooth Low Power"
+                ),
+                onOptionSelected = onConnectionPriorityChange,
+                rowTestTag = "settings_popup_transport_priority",
+                optionTagPrefix = "connection_priority"
             )
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val priorities = listOf(
-                    Pair(ConnectionPriority.WIFI_HOTSPOT_FIRST, "Wi-Fi / Hotspot First (Fastest)"),
-                    Pair(ConnectionPriority.WIFI_DIRECT_FIRST, "Wi-Fi Direct P2P"),
-                    Pair(ConnectionPriority.BLUETOOTH_LOW_POWER, "Bluetooth Only (Battery Saver)")
-                )
-                priorities.forEach { (priority, title) ->
-                    MinimalistRadioRow(
-                        title = title,
-                        selected = connectionPriority == priority,
-                        onClick = { onConnectionPriorityChange(priority) },
-                        modifier = Modifier.testTag("connection_priority_${priority.name.lowercase()}")
-                    )
-                }
-            }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
@@ -173,7 +267,7 @@ fun ConnectionAndRoleCategoryCard(
 
             MinimalistSwitchRow(
                 icon = Icons.Default.Shield,
-                title = "Share Hotspot Password with Paired Devices",
+                title = "Share Hotspot Password",
                 checked = allowHotspotPasswordSharing,
                 onCheckedChange = onAllowHotspotPasswordSharingChange,
                 switchTestTag = "allow_hotspot_password_sharing_switch"
@@ -181,20 +275,56 @@ fun ConnectionAndRoleCategoryCard(
 
             MinimalistSwitchRow(
                 icon = Icons.Default.Shield,
-                title = "Pause Capture in Banking & UPI Apps",
+                title = "Pause Capture in Banking Apps",
                 checked = pauseForBankingAppsEnabled,
                 onCheckedChange = onPauseForBankingAppsChange,
                 switchTestTag = "pause_for_banking_apps_switch"
             )
+
+            if (topologyMode == TopologyMode.HOST || topologyMode == TopologyMode.SIMULTANEOUS) {
+                MinimalistSwitchRow(
+                    icon = Icons.Default.GraphicEq,
+                    title = "Allow Receivers to Start Broadcasts",
+                    checked = allowReceiverStudioBroadcast,
+                    onCheckedChange = onAllowReceiverStudioBroadcastChange,
+                    switchTestTag = "allow_receiver_studio_broadcast_switch"
+                )
+            }
+
+            MinimalistSwitchRow(
+                icon = Icons.AutoMirrored.Filled.VolumeUp,
+                title = "Auto-Play Open Group Audio",
+                checked = autoPlayOpenGroupAudio,
+                onCheckedChange = onAutoPlayOpenGroupAudioChange,
+                switchTestTag = "auto_play_open_group_audio_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.ContentCopy,
+                title = "Auto-Copy Incoming OTP to Clipboard",
+                checked = autoCopyIncomingOtp,
+                onCheckedChange = onAutoCopyIncomingOtpChange,
+                switchTestTag = "auto_copy_incoming_otp_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.NotificationsOff,
+                title = "2-Way Notification Dismiss Sync",
+                checked = twoWayNotificationDismissSync,
+                onCheckedChange = onTwoWayNotificationDismissSyncChange,
+                switchTestTag = "two_way_notif_dismiss_sync_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.Folder,
+                title = "Ask Confirmation Before Saving Files",
+                checked = requireFileAcceptConfirmation,
+                onCheckedChange = onRequireFileAcceptConfirmationChange,
+                switchTestTag = "require_file_accept_confirmation_switch"
+            )
         }
     }
 }
-
-private data class HeadphoneRoutingOption(
-    val mode: HeadphoneRoutingMode,
-    val title: String,
-    val icon: ImageVector
-)
 
 @Composable
 fun HeadphoneRoutingCategoryCard(
@@ -205,6 +335,12 @@ fun HeadphoneRoutingCategoryCard(
     onRefreshHeadphones: () -> Unit,
     onBackpackFirewallChange: (Boolean) -> Unit
 ) {
+    val currentLabel = when (handoffState.routingMode) {
+        HeadphoneRoutingMode.MULTIPOINT -> "Multipoint"
+        HeadphoneRoutingMode.SINGLE_POINT_BYPASS -> "Single-Point"
+        HeadphoneRoutingMode.DISABLED -> "Disabled"
+    }
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -214,7 +350,7 @@ fun HeadphoneRoutingCategoryCard(
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -229,85 +365,27 @@ fun HeadphoneRoutingCategoryCard(
                 )
                 IconButton(
                     onClick = onRefreshHeadphones,
-                    modifier = Modifier.testTag("refresh_headphones_button")
+                    modifier = Modifier
+                        .size(32.dp)
+                        .testTag("refresh_headphones_button")
                 ) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "Refresh bonded headsets")
+                    Icon(Icons.Filled.Refresh, contentDescription = "Refresh headsets", modifier = Modifier.size(18.dp))
                 }
             }
 
-            val routingModes = listOf(
-                HeadphoneRoutingOption(
-                    mode = HeadphoneRoutingMode.MULTIPOINT,
-                    title = "Multipoint Dual-Pairing",
-                    icon = Icons.Default.BluetoothAudio
+            SettingsPopupMenuRow(
+                title = "Headphone Mode",
+                selectedValue = handoffState.routingMode,
+                selectedLabel = currentLabel,
+                options = listOf(
+                    HeadphoneRoutingMode.MULTIPOINT to "Multipoint Dual-Pairing",
+                    HeadphoneRoutingMode.SINGLE_POINT_BYPASS to "Single-Point Auto-Handover",
+                    HeadphoneRoutingMode.DISABLED to "Disabled"
                 ),
-                HeadphoneRoutingOption(
-                    mode = HeadphoneRoutingMode.SINGLE_POINT_BYPASS,
-                    title = "Single-Point Auto-Handover Bypass",
-                    icon = Icons.Default.Headset
-                ),
-                HeadphoneRoutingOption(
-                    mode = HeadphoneRoutingMode.DISABLED,
-                    title = "Disabled",
-                    icon = Icons.Default.HeadsetOff
-                )
+                onOptionSelected = onRoutingModeChange,
+                rowTestTag = "settings_popup_headphone_mode",
+                optionTagPrefix = "headphone_mode"
             )
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                routingModes.forEach { (mode, title, icon) ->
-                    val selected = handoffState.routingMode == mode
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(20.dp))
-                            .clickable { onRoutingModeChange(mode) }
-                            .testTag("headphone_mode_${mode.name.lowercase()}"),
-                        shape = RoundedCornerShape(20.dp),
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        },
-                        border = BorderStroke(
-                            width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                            }
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            RadioButton(
-                                selected = selected,
-                                onClick = { onRoutingModeChange(mode) }
-                            )
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = null,
-                                tint = if (selected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-            }
 
             AnimatedVisibility(
                 visible = handoffState.routingMode == HeadphoneRoutingMode.SINGLE_POINT_BYPASS,
@@ -323,25 +401,13 @@ fun HeadphoneRoutingCategoryCard(
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Target Bluetooth Headphone",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "${handoffState.bondedAudioDevices.size} bonded",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
+                        Text(
+                            text = "Target Bluetooth Headphone (${handoffState.bondedAudioDevices.size} bonded)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
                         if (handoffState.bondedAudioDevices.isEmpty()) {
                             Text(
                                 text = "No bonded Bluetooth audio devices detected.",
@@ -391,7 +457,7 @@ fun HeadphoneRoutingCategoryCard(
 
             MinimalistSwitchRow(
                 icon = Icons.Default.Shield,
-                title = "Backpack Mode Loudspeaker Guard",
+                title = "Backpack Loudspeaker Guard",
                 checked = backpackSpeakerFirewallEnabled,
                 onCheckedChange = onBackpackFirewallChange,
                 switchTestTag = "backpack_speaker_firewall_switch"
@@ -446,7 +512,8 @@ private fun moduleStateForKey(modules: PowerSavingModules, key: String): Boolean
 @Composable
 fun PowerModulesCategoryCard(
     modules: PowerSavingModules,
-    onToggleModule: (String, Boolean) -> Unit
+    onToggleModule: (String, Boolean) -> Unit,
+    onOpenDedicatedPage: (() -> Unit)? = null
 ) {
     Surface(
         modifier = Modifier
@@ -459,12 +526,26 @@ fun PowerModulesCategoryCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "MODULAR BATTERY SWITCHES",
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "MODULAR BATTERY SWITCHES",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                if (onOpenDedicatedPage != null) {
+                    AssistChip(
+                        onClick = onOpenDedicatedPage,
+                        shape = RoundedCornerShape(999.dp),
+                        label = { Text("Dedicated Page") },
+                        modifier = Modifier.testTag("open_power_modules_page_button")
+                    )
+                }
+            }
             PowerModuleItems.forEachIndexed { index, item ->
                 val enabled = moduleStateForKey(modules, item.key)
                 if (index > 0) {
@@ -519,8 +600,8 @@ fun AppearanceAndAudioCategoryCard(
     onThemeModeChange: (AppThemeMode) -> Unit,
     onFontPresetChange: (AppFontPreset) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
-    onMasterDelayChange: (Long) -> Unit,
-    onActionDelayChange: (Long) -> Unit,
+    onMasterDelayChange: (Long) -> Unit = {},
+    onActionDelayChange: (Long) -> Unit = {},
     onDismissPreFlightChange: (Boolean) -> Unit
 ) {
     Surface(
@@ -532,7 +613,7 @@ fun AppearanceAndAudioCategoryCard(
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = "APPEARANCE & TYPOGRAPHY",
@@ -541,24 +622,29 @@ fun AppearanceAndAudioCategoryCard(
                 color = MaterialTheme.colorScheme.primary
             )
 
-            Text(
-                text = "Theme Mode",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
+            SettingsPopupMenuRow(
+                title = "Theme Mode",
+                selectedValue = themeMode,
+                selectedLabel = themeMode.label,
+                options = AppThemeMode.entries.map { it to it.label },
+                onOptionSelected = onThemeModeChange,
+                rowTestTag = "settings_popup_theme_mode",
+                optionTagPrefix = "theme_mode"
             )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val modes = AppThemeMode.entries
-                modes.forEachIndexed { idx, mode ->
-                    SegmentedButton(
-                        selected = themeMode == mode,
-                        onClick = { onThemeModeChange(mode) },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
-                        modifier = Modifier.testTag("theme_mode_${mode.name.lowercase()}")
-                    ) {
-                        Text(mode.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            SettingsPopupMenuRow(
+                title = "Typography Style",
+                selectedValue = fontPreset,
+                selectedLabel = fontPreset.label,
+                options = AppFontPreset.entries.map { it to it.label },
+                onOptionSelected = onFontPresetChange,
+                rowTestTag = "settings_popup_font_preset",
+                optionTagPrefix = "font_preset"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             Row(
                 modifier = Modifier
@@ -570,7 +656,7 @@ fun AppearanceAndAudioCategoryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "Material You Dynamic Wallpaper Colors",
+                    "Dynamic Wallpaper Colors",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f)
@@ -580,82 +666,6 @@ fun AppearanceAndAudioCategoryCard(
                     checked = dynamicColor,
                     onCheckedChange = onDynamicColorChange,
                     modifier = Modifier.testTag("dynamic_color_switch")
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            Text(
-                text = "Typography Style",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
-            )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                val presets = AppFontPreset.entries
-                presets.forEachIndexed { idx, preset ->
-                    SegmentedButton(
-                        selected = fontPreset == preset,
-                        onClick = { onFontPresetChange(preset) },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = presets.size),
-                        modifier = Modifier.testTag("font_preset_${preset.name.lowercase()}")
-                    ) {
-                        Text(preset.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            Text(
-                text = "Studio Sync Timing",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
-            )
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Action Lead Delay", style = MaterialTheme.typography.bodyMedium)
-                Text("${audioState.actionDelayMs} ms", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
-            }
-            Slider(
-                value = audioState.actionDelayMs.toFloat(),
-                onValueChange = { onActionDelayChange(it.roundToLong()) },
-                valueRange = 50f..500f,
-                modifier = Modifier.testTag("settings_action_delay_slider")
-            )
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Master Speaker Delay", style = MaterialTheme.typography.bodyMedium)
-                Text("${audioState.masterSpeakerDelayMs} ms", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
-            }
-            Slider(
-                value = audioState.masterSpeakerDelayMs.toFloat(),
-                onValueChange = { onMasterDelayChange(it.roundToLong()) },
-                valueRange = 0f..500f,
-                modifier = Modifier.testTag("settings_master_delay_slider")
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable { onDismissPreFlightChange(!dismissedPreFlightBanner) },
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Show Setup Reminder on Devices Tab",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Switch(
-                    checked = !dismissedPreFlightBanner,
-                    onCheckedChange = { show -> onDismissPreFlightChange(!show) },
-                    modifier = Modifier.testTag("show_preflight_banner_switch")
                 )
             }
         }
@@ -759,36 +769,6 @@ fun ExpandableCategoryRowCard(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun MinimalistRadioRow(
-    title: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .clickable { onClick() }
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        RadioButton(
-            selected = selected,
-            onClick = onClick
-        )
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            modifier = Modifier.weight(1f)
-        )
     }
 }
 

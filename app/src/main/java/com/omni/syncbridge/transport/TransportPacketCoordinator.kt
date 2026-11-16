@@ -6,7 +6,8 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Coordinates incoming [ControlPacket] processing, peer state deduplication,
  * saved-peer metadata enrichment, 512-byte Bluetooth [ControlPacket.HeartbeatBurstPing]
- * echo/RTT handling, and Host/Receiver Hotspot password privacy flows for [TransportRouter].
+ * echo/RTT handling, Offline File Transfer Queue auto-draining on reconnect, and
+ * Host/Receiver Hotspot password privacy flows for [TransportRouter].
  */
 class TransportPacketCoordinator(
     private val context: Context,
@@ -41,10 +42,7 @@ class TransportPacketCoordinator(
         }
     }
 
-    fun canAcceptPeer(canonicalId: String): Boolean {
-        if (peerMap.containsKey(canonicalId)) return true
-        return peerMap.size < MAX_CONNECTED_PEERS
-    }
+    fun canAcceptPeer(canonicalId: String): Boolean = true
 
     fun verifyPeerAuth(canonicalId: String, incomingToken: String): Boolean {
         if (!canAcceptPeer(canonicalId)) return false
@@ -66,10 +64,7 @@ class TransportPacketCoordinator(
     ) {
         if (peerId.isBlank() || peerId == router.localDeviceId) return
         val staleLanEntry = peerMap.remove("lan-$host")
-        if (!canAcceptPeer(peerId)) {
-            router.refreshHealthInternal("Rejected $peerId: max $MAX_CONNECTED_PEERS peers already connected")
-            return
-        }
+
         val existing = peerMap[peerId] ?: staleLanEntry
         val base = (existing ?: PeerDeviceState(
             deviceId = peerId,
@@ -90,6 +85,9 @@ class TransportPacketCoordinator(
         peerMap[peerId] = updated
         autoPersistConnectedPeer(updated, btAddress = null)
         router.publishPeersInternal()
+        router.fileAndStreamServer.drainOfflineQueueForPeer(updated) { pkt ->
+            router.sendPacket(pkt, targetDeviceId = peerId, preferLowPowerBt = true)
+        }
         if (router.fileAndStreamServer.state.value.isTransportElevating) {
             router.ensureFileServerStarted()
             router.fileAndStreamServer.onFileExplorerOpened(router.peers.value, router.health.value)
@@ -121,10 +119,7 @@ class TransportPacketCoordinator(
             is ControlPacket.HandshakeHelloPacket -> {
                 val canonicalId = rawPacket.deviceId.takeIf { it.isNotBlank() } ?: peerKey
                 val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
-                if (mergedExisting == null && !canAcceptPeer(canonicalId)) {
-                    router.refreshHealthInternal("Rejected handshake from $canonicalId: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
-                    return effectivePacket
-                }
+
                 router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
                 val base = (mergedExisting ?: PeerDeviceState(
                     deviceId = canonicalId,
@@ -152,15 +147,16 @@ class TransportPacketCoordinator(
                 peerMap[canonicalId] = updated
                 autoPersistConnectedPeer(updated, btAddress, rawPacket.capabilities.sessionAuthToken)
                 router.publishPeersInternal()
+                // Drain any deferred/offline queued file transfers for this saved peer!
+                router.fileAndStreamServer.drainOfflineQueueForPeer(updated) { pkt ->
+                    router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
+                }
             }
 
             is ControlPacket.HeartbeatPacket -> {
                 val canonicalId = rawPacket.state.deviceId.takeIf { it.isNotBlank() } ?: peerKey
                 val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
-                if (mergedExisting == null && !canAcceptPeer(canonicalId)) {
-                    router.refreshHealthInternal("Rejected heartbeat from $canonicalId: MAX_CONNECTED_PEERS ($MAX_CONNECTED_PEERS) reached")
-                    return effectivePacket
-                }
+
                 router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
                 val resolvedIp = rawPacket.state.ipAddress?.takeIf { it.isNotBlank() } ?: mergedExisting?.ipAddress
                 val measuredBtPct = router.signalMonitor.getPeerBtSignalPercent(btAddress ?: canonicalId)
@@ -190,6 +186,9 @@ class TransportPacketCoordinator(
                 }
                 autoPersistConnectedPeer(state, btAddress, rawPacket.state.capabilities.sessionAuthToken)
                 router.publishPeersInternal()
+                router.fileAndStreamServer.drainOfflineQueueForPeer(state) { pkt ->
+                    router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
+                }
                 if (router.fileAndStreamServer.state.value.isTransportElevating && !state.ipAddress.isNullOrBlank()) {
                     router.ensureFileServerStarted()
                     router.fileAndStreamServer.onFileExplorerOpened(router.peers.value, router.health.value)
@@ -264,9 +263,24 @@ class TransportPacketCoordinator(
             is ControlPacket.CallActionCommand -> router.telecomBridge.handleIncomingCallAction(rawPacket)
             is ControlPacket.CallEventPacket -> router.telecomBridge.onRemoteCallEventReceived(rawPacket)
             is ControlPacket.HeadsetHandoffCommand -> router.headphoneController.handleRemoteHandoffCommand(rawPacket)
-            is ControlPacket.ContactsSyncPacket -> router.personalDataSyncManager.onRemoteContactsReceived(rawPacket)
-            is ControlPacket.CallHistorySyncPacket -> router.personalDataSyncManager.onRemoteCallHistoryReceived(rawPacket)
-            is ControlPacket.SmsSyncPacket -> router.personalDataSyncManager.onRemoteSmsSyncReceived(rawPacket)
+            is ControlPacket.ContactsSyncPacket -> {
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                val enriched = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = cleanPeer) else rawPacket
+                effectivePacket = enriched
+                router.personalDataSyncManager.onRemoteContactsReceived(enriched, cleanPeer)
+            }
+            is ControlPacket.CallHistorySyncPacket -> {
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                val enriched = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = cleanPeer) else rawPacket
+                effectivePacket = enriched
+                router.personalDataSyncManager.onRemoteCallHistoryReceived(enriched, cleanPeer)
+            }
+            is ControlPacket.SmsSyncPacket -> {
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                val enriched = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = cleanPeer) else rawPacket
+                effectivePacket = enriched
+                router.personalDataSyncManager.onRemoteSmsSyncReceived(enriched, cleanPeer)
+            }
             is ControlPacket.SendSmsCommand -> router.personalDataSyncManager.handleIncomingSendSmsCommand(rawPacket)
             is ControlPacket.DataSyncRequest -> router.personalDataSyncManager.handleDataSyncRequest(rawPacket)
             is ControlPacket.DeltaSyncRequestPacket -> router.personalDataSyncManager.handleDeltaSyncRequest(rawPacket)
@@ -274,7 +288,9 @@ class TransportPacketCoordinator(
                 val fallbackSource = peerKey.takeUnless {
                     it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
                 }.orEmpty()
-                router.notificationFilterManager.onRemoteNotificationReceived(rawPacket, fallbackSource)
+                val withSource = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = fallbackSource) else rawPacket
+                effectivePacket = withSource
+                router.notificationFilterManager.onRemoteNotificationReceived(withSource, fallbackSource)
             }
             is ControlPacket.NotificationActionCommand -> {
                 CallNotificationListener.executeNotificationAction(context.applicationContext, rawPacket)
@@ -286,6 +302,22 @@ class TransportPacketCoordinator(
                 router.notificationFilterManager.removeLocalNotification(rawPacket.notificationKey)
             }
             is ControlPacket.StudioMemberMuteCommand -> router.audioEngine.handleIncomingMemberMuteCommand(rawPacket)
+            is ControlPacket.StudioGroupUpdatePacket -> router.audioEngine.handleIncomingStudioGroupUpdate(rawPacket)
+            is ControlPacket.StudioSpeakerConfigCommand -> router.audioEngine.handleIncomingSpeakerConfigCommand(rawPacket)
+            is ControlPacket.HotspotStatusPacket -> {
+                peerMap[peerKey]?.let { existing ->
+                    peerMap[peerKey] = existing.copy(isHotspotOrProxySharingActive = rawPacket.isActive || rawPacket.isProxyRunning)
+                    router.publishPeersInternal()
+                }
+                if (rawPacket.isProxyRunning && !rawPacket.hostIp.isNullOrBlank()) {
+                    com.omni.syncbridge.network.CompanionInternetVpnService.startOrPrepare(
+                        context.applicationContext,
+                        rawPacket.hostIp,
+                        rawPacket.proxyPort
+                    )
+                }
+                router.refreshHealthInternal(rawPacket.statusMessage.ifBlank { "Remote Hotspot & Internet Proxy updated" })
+            }
             is ControlPacket.SystemAlertPacket -> router.handleIncomingSystemAlert(peerKey, rawPacket)
             else -> Unit
         }
@@ -479,6 +511,8 @@ class TransportPacketCoordinator(
                 savedHotspotSsid = existing?.savedHotspotSsid,
                 savedHotspotPassword = existing?.savedHotspotPassword,
                 hasSimCard = peerState.hasSimCard || (existing?.hasSimCard == true),
+                androidSdkVersion = peerState.capabilities.androidSdkVersion.takeIf { it > 0 } ?: (existing?.androidSdkVersion ?: 26),
+                simSlotLabels = peerState.capabilities.simSlotLabels.ifEmpty { existing?.simSlotLabels.orEmpty() },
                 sessionAuthToken = sessionAuthToken.ifBlank { existing?.sessionAuthToken.orEmpty() }
             )
         )
@@ -514,7 +548,6 @@ class TransportPacketCoordinator(
     }
 
     companion object {
-        private const val DEDUPLICATION_WINDOW_MS = 5000L
+        private const val DEDUPLICATION_WINDOW_MS = 10_000L
     }
 }
-

@@ -18,6 +18,7 @@ data class IdlePowerSnapshot(
     val heartbeatIntervalMs: Long = 5_000L,
     val isWifiRadioThrottled: Boolean = false,
     val isThermalThrottled: Boolean = false,
+    val isIdleEcoMode: Boolean = false,
     val lastActivityElapsedMs: Long = 0L,
     val statusNote: String = "Active (Peak Performance)"
 )
@@ -26,10 +27,12 @@ data class IdlePowerSnapshot(
  * Super Battery & Thermal Optimization Engine (< 150 lines):
  * 1. Active: Wi-Fi + Bluetooth at full capacity, 5s heartbeat.
  * 2. Standby: After 5 minutes of Wi-Fi inactivity, high-power Wi-Fi Direct / Local Hotspot
- *    radios are gracefully stepped down to conserve battery; Bluetooth RFCOMM remains 100% connected.
- * 3. Deep Dormant Sleep: After 30 minutes of idle or Battery < 20%, heartbeat throttles from 5s to 45s.
- *    The Bluetooth socket remains bound so incoming calls/SMS wake it up in < 400ms.
- * 4. Thermal Protection: If temperature > 42.0°C, throttles Wi-Fi and notifies peers.
+ *    radios are gracefully stepped down to conserve battery (unless Backpack Mode is actively
+ *    keeping a session reachable); Backpack Mode uses a 15s standby heartbeat.
+ * 3. Deep Dormant Sleep: After 15 minutes idle in Backpack Mode (6hr+ battery optimization),
+ *    30 minutes idle normally, or Battery < 20%, heartbeat throttles from 5s to 45s and non-essential
+ *    burst/clock pings are paused. Bluetooth RFCOMM stays bound so calls/SMS wake in < 400ms.
+ * 4. Thermal Protection: If temperature >= 42.0°C, throttles Wi-Fi and notifies peers.
  */
 class IdlePowerStateController(
     private val onAlertTriggered: (ControlPacket.SystemAlertPacket) -> Unit = {}
@@ -50,6 +53,7 @@ class IdlePowerStateController(
                 tier = PowerTierState.ACTIVE,
                 heartbeatIntervalMs = ACTIVE_HEARTBEAT_MS,
                 isWifiRadioThrottled = false,
+                isIdleEcoMode = false,
                 statusNote = "Active (Peak Performance)"
             )
         }
@@ -59,21 +63,21 @@ class IdlePowerStateController(
         batteryPct: Int,
         tempCelsius: Float,
         isBackpackMode: Boolean,
-        hasActiveTransfersOrStreams: Boolean
+        hasActiveTransfersOrStreams: Boolean,
+        nowEpochMs: Long = System.currentTimeMillis()
     ): IdlePowerSnapshot {
-        val now = System.currentTimeMillis()
         if (hasActiveTransfersOrStreams) {
-            lastActivityEpochMs = now
+            lastActivityEpochMs = nowEpochMs
         }
-        val idleMs = (now - lastActivityEpochMs).coerceAtLeast(0L)
+        val idleMs = (nowEpochMs - lastActivityEpochMs).coerceAtLeast(0L)
 
         // Thermal evaluation
         val isHot = tempCelsius >= THERMAL_CRITICAL_TEMP_C
         val isRecovered = tempCelsius <= THERMAL_RECOVERY_TEMP_C
         val thermalThrottled = if (isHot) true else if (isRecovered) false else _powerState.value.isThermalThrottled
 
-        if (isHot && (now - lastThermalWarningMs) > THERMAL_ALERT_COOLDOWN_MS) {
-            lastThermalWarningMs = now
+        if (isHot && (nowEpochMs - lastThermalWarningMs) > THERMAL_ALERT_COOLDOWN_MS) {
+            lastThermalWarningMs = nowEpochMs
             onAlertTriggered(
                 ControlPacket.SystemAlertPacket(
                     deviceId = "",
@@ -83,14 +87,14 @@ class IdlePowerStateController(
                     message = "Temperature reached ${tempCelsius}°C. High-power radios throttled to cool device.",
                     tempCelsius = tempCelsius,
                     batteryPct = batteryPct,
-                    timestampMs = now
+                    timestampMs = nowEpochMs
                 )
             )
         }
 
-        // Tier evaluation
-        val isDeepDormant = (!hasActiveTransfersOrStreams && (idleMs >= DEEP_DORMANT_TIMEOUT_MS || batteryPct < LOW_BATTERY_THRESHOLD_PCT)) || thermalThrottled
-        val isStandby = !hasActiveTransfersOrStreams && (idleMs >= STANDBY_TIMEOUT_MS || isBackpackMode)
+        val dormantThresholdMs = if (isBackpackMode) BACKPACK_DEEP_DORMANT_TIMEOUT_MS else DEEP_DORMANT_TIMEOUT_MS
+        val isDeepDormant = (!hasActiveTransfersOrStreams && (idleMs >= dormantThresholdMs || batteryPct < LOW_BATTERY_THRESHOLD_PCT)) || thermalThrottled
+        val isStandby = !hasActiveTransfersOrStreams && idleMs >= STANDBY_TIMEOUT_MS
 
         val nextTier = when {
             isDeepDormant -> PowerTierState.DEEP_DORMANT
@@ -100,16 +104,20 @@ class IdlePowerStateController(
 
         val nextHeartbeatInterval = when (nextTier) {
             PowerTierState.DEEP_DORMANT -> DORMANT_HEARTBEAT_MS
-            PowerTierState.STANDBY -> ACTIVE_HEARTBEAT_MS
+            PowerTierState.STANDBY -> if (isBackpackMode) BACKPACK_STANDBY_HEARTBEAT_MS else ACTIVE_HEARTBEAT_MS
             PowerTierState.ACTIVE -> ACTIVE_HEARTBEAT_MS
         }
 
-        val wifiThrottled = nextTier != PowerTierState.ACTIVE || thermalThrottled
+        // Preserve intentional Hotspot/LAN during Backpack Mode unless overheating
+        val wifiThrottled = (nextTier != PowerTierState.ACTIVE && !isBackpackMode) || thermalThrottled
+        val isIdleEco = !hasActiveTransfersOrStreams && nextTier != PowerTierState.ACTIVE
 
         val note = when {
             thermalThrottled -> "Thermal Throttling (${tempCelsius}°C) — Wi-Fi stepped down"
+            isBackpackMode && nextTier == PowerTierState.DEEP_DORMANT -> "Backpack Eco Sleep (6hr+ Battery Saver · BT Instant Wake)"
             nextTier == PowerTierState.DEEP_DORMANT -> "Connected (Eco) · Bluetooth Instant Wake"
-            nextTier == PowerTierState.STANDBY -> "Standby Mode (Wi-Fi paused · Bluetooth Active)"
+            nextTier == PowerTierState.STANDBY -> "Standby Mode (Low-Duty Heartbeat · Bluetooth Active)"
+            isBackpackMode -> "Backpack Mode Active (Speaker Guard + Thermal Monitor)"
             else -> "Active (Peak Performance)"
         }
 
@@ -118,6 +126,7 @@ class IdlePowerStateController(
             heartbeatIntervalMs = nextHeartbeatInterval,
             isWifiRadioThrottled = wifiThrottled,
             isThermalThrottled = thermalThrottled,
+            isIdleEcoMode = isIdleEco,
             lastActivityElapsedMs = idleMs,
             statusNote = note
         )
@@ -127,8 +136,10 @@ class IdlePowerStateController(
 
     companion object {
         const val ACTIVE_HEARTBEAT_MS = 5_000L
+        const val BACKPACK_STANDBY_HEARTBEAT_MS = 15_000L
         const val DORMANT_HEARTBEAT_MS = 45_000L
         const val STANDBY_TIMEOUT_MS = 5 * 60 * 1000L // 5 minutes
+        const val BACKPACK_DEEP_DORMANT_TIMEOUT_MS = 15 * 60 * 1000L // 15 minutes for 6hr+ backpack
         const val DEEP_DORMANT_TIMEOUT_MS = 30 * 60 * 1000L // 30 minutes
         const val LOW_BATTERY_THRESHOLD_PCT = 20
         const val THERMAL_CRITICAL_TEMP_C = 42.0f

@@ -11,6 +11,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -20,8 +21,8 @@ import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 import android.util.Base64
-import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -34,11 +35,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
-
-import android.content.SharedPreferences
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 
 @Serializable
@@ -48,7 +47,8 @@ data class SentSmsCacheEntry(
     val recipient: String,
     val normalizedRecipient: String,
     val body: String,
-    val timestampMs: Long
+    val timestampMs: Long,
+    val simSlotIndex: Int = -1
 )
 
 @Serializable
@@ -64,6 +64,7 @@ data class PeerPersonalDataSnapshot(
 data class PersonalDataUiState(
     val isSmsSyncEnabled: Boolean = true,
     val activePeerId: String = "",
+    val selectedSimSlotIndex: Int = -1,
     val contacts: List<SyncedContactEntry> = emptyList(),
     val compactContactsJson: String = "",
     val callHistory: List<CallLogRecord> = emptyList(),
@@ -88,19 +89,16 @@ data class PersonalDataUiState(
  *
  * 1. Contacts Sync (`ContactsContract.CommonDataKinds.Phone.CONTENT_URI`) with compact JSON + thumbnail.
  * 2. Call History Sync (`CallLog.Calls.CONTENT_URI`, latest 100 entries) on request or whenever a call ends.
- * 3. Two-Way SMS & Live OTP Extractor:
- *    - Queries SMS conversations and full drill-down thread message history from `Telephony.Sms.CONTENT_URI`.
- *    - Role-aware Sync Direction: When `isHubRole == false` (Companion device), tapping Refresh on Contacts,
- *      Call Logs, or SMS sends `DataSyncRequestPacket(requestContacts, requestCallLogs, requestSms)`
- *      (or `GET_THREAD_MESSAGES`) to the SIM Host, which queries its local ContentResolver and responds.
- *    - Registers a dynamic `BroadcastReceiver` for `Telephony.Sms.Intents.SMS_RECEIVED_ACTION`.
- *    - Extracts 4-8 digit bank/login OTP codes via `(?:\b\d{4,8}\b)` and immediately pushes an
- *      [ControlPacket.SmsSyncPacket] to Secondary devices, which display a high-priority notification
- *      with a one-tap "Copy OTP" action.
- *    - Executes silent outgoing SMS replies on the SIM Host using `SmsManager.sendMultipartTextMessage()`.
+ * 3. Two-Way SMS, Dual-SIM Selection & Live OTP Extractor:
+ *    - Strictly partitions contacts, call logs, and SMS by `sourceDeviceId` so multiple connected
+ *      phones never overwrite each other's data.
+ *    - Supports Dual-SIM outgoing SMS via `SubscriptionManager` + `SmsManager.getSmsManagerForSubscriptionId`.
+ *    - Auto-copies incoming 4-8 digit OTPs to clipboard when `autoCopyOtpEnabled` is true.
  */
 class PersonalDataSyncManager(
     private val context: Context,
+    private val localDeviceIdProvider: () -> String = { "" },
+    private val autoCopyOtpProvider: () -> Boolean = { true },
     private val onSendPacket: (ControlPacket) -> Boolean
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -174,13 +172,14 @@ class PersonalDataSyncManager(
         )
     }
 
+    fun setSelectedSimSlotIndex(slotIndex: Int) {
+        _state.value = _state.value.copy(selectedSimSlotIndex = slotIndex.coerceIn(-1, 1))
+    }
+
     // =========================================================================
     // Role-Aware Sync Direction Helpers (Host vs. Companion)
     // =========================================================================
 
-    /**
-     * Sends a targeted [DataSyncRequestPacket] from a Secondary/Companion device to the SIM Host.
-     */
     fun requestDataSyncFromHost(
         requestContacts: Boolean = false,
         requestCallLogs: Boolean = false,
@@ -341,12 +340,6 @@ class PersonalDataSyncManager(
         }
     }
 
-    /**
-     * Loads full drill-down SMS message history for [threadId].
-     * On the SIM Host (`isHubRole == true`), queries local `Telephony.Sms.CONTENT_URI` and broadcasts to peers.
-     * On a Secondary Companion (`isHubRole == false`), sends `DataSyncRequestPacket(scope = GET_THREAD_MESSAGES, threadId = threadId)`
-     * to the SIM Host (while immediately showing any cached messages for that thread).
-     */
     fun loadOrRequestThreadMessages(
         threadId: Long,
         address: String? = null,
@@ -386,7 +379,8 @@ class PersonalDataSyncManager(
                 threads = threads,
                 incomingOtp = null,
                 threadId = threadId,
-                threadMessages = messages
+                threadMessages = messages,
+                sourceDeviceId = localDeviceIdProvider()
             )
         )
         return messages
@@ -396,11 +390,6 @@ class PersonalDataSyncManager(
     // 1. Contacts Sync
     // =========================================================================
 
-    /**
-     * Queries `ContactsContract.CommonDataKinds.Phone.CONTENT_URI` on the SIM Host,
-     * serializes contact name, normalized phone number, photo URI, and optional compact
-     * thumbnail Base64 into a [ControlPacket.ContactsSyncPacket], and sends it to Secondary peers.
-     */
     @SuppressLint("Range")
     fun queryLocalContacts(maxContacts: Int = Int.MAX_VALUE): List<SyncedContactEntry> {
         if (!hasPermission(Manifest.permission.READ_CONTACTS)) return emptyList()
@@ -469,7 +458,8 @@ class PersonalDataSyncManager(
             contacts = page,
             syncedAtMs = now,
             pageOffset = safeOffset,
-            hasMore = hasMore
+            hasMore = hasMore,
+            sourceDeviceId = localDeviceIdProvider()
         )
         val sent = onSendPacket(packet)
         val merged = if (safeOffset > 0) {
@@ -491,7 +481,8 @@ class PersonalDataSyncManager(
         return merged
     }
 
-    fun onRemoteContactsReceived(packet: ControlPacket.ContactsSyncPacket) {
+    fun onRemoteContactsReceived(packet: ControlPacket.ContactsSyncPacket, fallbackPeerId: String = "") {
+        val sourceId = packet.sourceDeviceId.ifBlank { fallbackPeerId }.trim()
         val merged = if (packet.pageOffset > 0) {
             (_state.value.contacts + packet.contacts)
                 .distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
@@ -501,10 +492,16 @@ class PersonalDataSyncManager(
         } else {
             _state.value.contacts
         }
+        val now = if (packet.syncedAtMs > 0L) packet.syncedAtMs else System.currentTimeMillis()
+        if (sourceId.isNotEmpty()) {
+            val prev = perPeerSnapshots[sourceId] ?: PeerPersonalDataSnapshot()
+            perPeerSnapshots[sourceId] = prev.copy(contacts = merged, lastContactsSyncMs = now)
+        }
         _state.value = _state.value.copy(
+            activePeerId = sourceId.ifBlank { _state.value.activePeerId },
             contacts = merged,
             hasMoreContacts = packet.hasMore,
-            lastContactsSyncMs = if (packet.syncedAtMs > 0L) packet.syncedAtMs else System.currentTimeMillis(),
+            lastContactsSyncMs = now,
             lastStatusNote = "Received ${packet.contacts.size} contacts from SIM Host"
         )
         persistCurrentPeerSnapshot()
@@ -514,9 +511,6 @@ class PersonalDataSyncManager(
     // 2. Call History Sync (Latest 100 entries)
     // =========================================================================
 
-    /**
-     * Queries the latest [limit] (default 100) entries from `CallLog.Calls.CONTENT_URI`.
-     */
     @SuppressLint("MissingPermission")
     fun queryCallHistory(limit: Int = Int.MAX_VALUE): List<CallLogRecord> {
         if (!hasPermission(Manifest.permission.READ_CALL_LOG)) return emptyList()
@@ -593,7 +587,8 @@ class PersonalDataSyncManager(
             entries = page,
             syncedAtMs = now,
             pageOffset = safeOffset,
-            hasMore = hasMore
+            hasMore = hasMore,
+            sourceDeviceId = localDeviceIdProvider()
         )
         val sent = onSendPacket(packet)
         val merged = if (safeOffset > 0) {
@@ -624,7 +619,8 @@ class PersonalDataSyncManager(
         }
     }
 
-    fun onRemoteCallHistoryReceived(packet: ControlPacket.CallHistorySyncPacket) {
+    fun onRemoteCallHistoryReceived(packet: ControlPacket.CallHistorySyncPacket, fallbackPeerId: String = "") {
+        val sourceId = packet.sourceDeviceId.ifBlank { fallbackPeerId }.trim()
         val merged = when {
             packet.pageOffset > 0 ->
                 (_state.value.callHistory + packet.entries).distinctBy { "${it.id}_${it.timestampMs}" }
@@ -634,10 +630,16 @@ class PersonalDataSyncManager(
                     .distinctBy { "${it.id}_${it.timestampMs}" }
                     .sortedByDescending { it.timestampMs }
         }
+        val now = if (packet.syncedAtMs > 0L) packet.syncedAtMs else System.currentTimeMillis()
+        if (sourceId.isNotEmpty()) {
+            val prev = perPeerSnapshots[sourceId] ?: PeerPersonalDataSnapshot()
+            perPeerSnapshots[sourceId] = prev.copy(callHistory = merged, lastCallHistorySyncMs = now)
+        }
         _state.value = _state.value.copy(
+            activePeerId = sourceId.ifBlank { _state.value.activePeerId },
             callHistory = merged,
             hasMoreCallHistory = packet.hasMore,
-            lastCallHistorySyncMs = if (packet.syncedAtMs > 0L) packet.syncedAtMs else System.currentTimeMillis(),
+            lastCallHistorySyncMs = now,
             lastStatusNote = "Received ${packet.entries.size} call log entries from SIM Host"
         )
         persistCurrentPeerSnapshot()
@@ -647,10 +649,6 @@ class PersonalDataSyncManager(
     // 3. Two-Way SMS, Drill-Down Thread History & Live OTP Extractor
     // =========================================================================
 
-    /**
-     * Queries full SMS conversation messages for a specific [threadId] from `Telephony.Sms.CONTENT_URI`
-     * ordered chronologically (oldest to newest) for drill-down chat history.
-     */
     fun querySmsThreadMessages(
         threadId: Long,
         limit: Int = MAX_MESSAGES_PER_THREAD_DRILLDOWN
@@ -830,7 +828,8 @@ class PersonalDataSyncManager(
             threadId = activeTid,
             threadMessages = activeMessages,
             pageOffset = safeOffset,
-            hasMore = hasMore
+            hasMore = hasMore,
+            sourceDeviceId = localDeviceIdProvider()
         )
         val sent = onSendPacket(packet)
         val mergedThreads = when {
@@ -865,10 +864,6 @@ class PersonalDataSyncManager(
         return mergedThreads
     }
 
-    /**
-     * Handles a live incoming SMS on the SIM Host: extracts any 4-8 digit OTP via Regex
-     * `(?:\b\d{4,8}\b)` and immediately sends an [ControlPacket.SmsSyncPacket] to Secondary devices.
-     */
     fun onIncomingSmsCaptured(
         sender: String,
         body: String,
@@ -926,7 +921,8 @@ class PersonalDataSyncManager(
 
         val packet = ControlPacket.SmsSyncPacket(
             threads = currentThreads,
-            incomingOtp = otpPayload
+            incomingOtp = otpPayload,
+            sourceDeviceId = localDeviceIdProvider()
         )
         onSendPacket(packet)
 
@@ -950,13 +946,9 @@ class PersonalDataSyncManager(
         return otpPayload
     }
 
-    /**
-     * Invoked on the Secondary device when [ControlPacket.SmsSyncPacket] arrives from the SIM Host.
-     * Updates the SMS conversation list, full drill-down thread messages, and posts a high-priority
-     * notification with a one-tap "Copy OTP" action whenever [ControlPacket.SmsSyncPacket.incomingOtp] is present.
-     */
-    fun onRemoteSmsSyncReceived(packet: ControlPacket.SmsSyncPacket) {
+    fun onRemoteSmsSyncReceived(packet: ControlPacket.SmsSyncPacket, fallbackPeerId: String = "") {
         if (!smsSyncEnabled) return
+        val sourceId = packet.sourceDeviceId.ifBlank { fallbackPeerId }.trim()
         val otp = packet.incomingOtp
         val updatedOtps = if (otp != null) {
             (listOf(otp) + _state.value.recentOtps).distinctBy { "${it.code}_${it.receivedAtMs}" }.take(10)
@@ -997,7 +989,14 @@ class PersonalDataSyncManager(
             else -> emptyList()
         }
 
+        val now = System.currentTimeMillis()
+        if (sourceId.isNotEmpty()) {
+            val prev = perPeerSnapshots[sourceId] ?: PeerPersonalDataSnapshot()
+            perPeerSnapshots[sourceId] = prev.copy(smsThreads = incomingThreads, lastSmsSyncMs = now)
+        }
+
         _state.value = _state.value.copy(
+            activePeerId = sourceId.ifBlank { _state.value.activePeerId },
             smsThreads = incomingThreads,
             hasMoreSmsThreads = packet.hasMore,
             activeThreadId = resolvedActiveThreadId,
@@ -1005,7 +1004,7 @@ class PersonalDataSyncManager(
             threadMessagesByThreadId = updatedThreadMap,
             latestOtp = otp ?: _state.value.latestOtp,
             recentOtps = updatedOtps,
-            lastSmsSyncMs = System.currentTimeMillis(),
+            lastSmsSyncMs = now,
             lastStatusNote = when {
                 otp != null -> "OTP ${otp.code} received from ${otp.sender}"
                 packet.threadId != null && packet.threadMessages.isNotEmpty() ->
@@ -1016,67 +1015,97 @@ class PersonalDataSyncManager(
         persistCurrentPeerSnapshot()
 
         if (otp != null) {
+            if (autoCopyOtpProvider()) {
+                runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("OTP", otp.code))
+                }
+            }
             postHighPriorityOtpNotification(otp)
         }
     }
 
-    /**
-     * Dispatches an outgoing SMS reply from the Secondary device to the SIM Host.
-     */
     fun sendReplyFromSecondary(
         recipient: String,
         body: String,
-        threadId: Long? = null
+        threadId: Long? = null,
+        simSlotIndex: Int = _state.value.selectedSimSlotIndex
     ): Boolean {
         val cleanRecipient = recipient.trim()
         val cleanBody = body.trim()
         if (cleanRecipient.isEmpty() || cleanBody.isEmpty()) return false
 
+        val now = System.currentTimeMillis()
+        val resolvedThreadId = threadId?.takeIf { it > 0L }
+            ?: _state.value.smsThreads.firstOrNull {
+                normalizePhone(it.address).takeLast(10) == normalizePhone(cleanRecipient).takeLast(10)
+            }?.threadId
+            ?: 0L
+
         val cmd = ControlPacket.SendSmsCommand(
             recipient = cleanRecipient,
             body = cleanBody,
-            threadId = threadId,
-            requestId = "sms-${System.currentTimeMillis()}"
+            threadId = resolvedThreadId,
+            requestId = "sms-$now",
+            simSlotIndex = simSlotIndex
         )
         val sent = onSendPacket(cmd)
 
-        val now = System.currentTimeMillis()
         val optimisticMsg = SmsMessageEntry(
             messageId = now,
             sender = cleanRecipient,
             body = cleanBody,
             timestampMs = now,
             isOutgoing = true,
-            isRead = true
+            isRead = true,
+            simSlotIndex = simSlotIndex
         )
-        val updatedActiveMessages = if (threadId != null && threadId == _state.value.activeThreadId) {
-            _state.value.activeThreadMessages + optimisticMsg
-        } else {
-            _state.value.activeThreadMessages
+        val updatedActiveMessages = _state.value.activeThreadMessages + optimisticMsg
+        val updatedMap = _state.value.threadMessagesByThreadId +
+            (resolvedThreadId to ((_state.value.threadMessagesByThreadId[resolvedThreadId].orEmpty()) + optimisticMsg))
+
+        val existingThreads = _state.value.smsThreads.toMutableList()
+        val existingIdx = existingThreads.indexOfFirst {
+            it.threadId == resolvedThreadId ||
+                (normalizePhone(it.address).takeLast(10) == normalizePhone(cleanRecipient).takeLast(10) && normalizePhone(cleanRecipient).isNotEmpty())
         }
-        val updatedMap = if (threadId != null) {
-            val prev = _state.value.threadMessagesByThreadId[threadId].orEmpty()
-            _state.value.threadMessagesByThreadId + (threadId to (prev + optimisticMsg))
+        if (existingIdx >= 0) {
+            val prev = existingThreads[existingIdx]
+            existingThreads[existingIdx] = prev.copy(
+                snippet = cleanBody,
+                lastTimestampMs = now,
+                recentMessages = (prev.recentMessages + optimisticMsg).takeLast(MAX_MESSAGES_PER_THREAD)
+            )
         } else {
-            _state.value.threadMessagesByThreadId
+            existingThreads.add(
+                0,
+                SmsThreadSummary(
+                    threadId = resolvedThreadId,
+                    address = cleanRecipient,
+                    contactName = lookupContactNameByNumber(cleanRecipient),
+                    snippet = cleanBody,
+                    lastTimestampMs = now,
+                    unreadCount = 0,
+                    recentMessages = listOf(optimisticMsg)
+                )
+            )
         }
 
+        val simNote = if (simSlotIndex >= 0) " (SIM ${simSlotIndex + 1})" else ""
         _state.value = _state.value.copy(
+            smsThreads = existingThreads,
+            activeThreadId = resolvedThreadId,
             activeThreadMessages = updatedActiveMessages,
             threadMessagesByThreadId = updatedMap,
             lastStatusNote = if (sent) {
-                "Sent SMS reply to $cleanRecipient via SIM Host"
+                "Sent SMS reply to $cleanRecipient$simNote via SIM Host"
             } else {
-                "Failed to route SMS reply to SIM Host"
+                "Queued SMS reply to $cleanRecipient$simNote"
             }
         )
         return sent
     }
 
-    /**
-     * Executes silent outgoing SMS transmission on the SIM Host when [ControlPacket.SendSmsCommand]
-     * arrives from a Secondary device, using `SmsManager.sendMultipartTextMessage()`.
-     */
     @SuppressLint("MissingPermission")
     fun handleIncomingSendSmsCommand(command: ControlPacket.SendSmsCommand): Boolean {
         val recipient = command.recipient.trim()
@@ -1091,13 +1120,7 @@ class PersonalDataSyncManager(
         }
 
         return runCatching {
-            val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(SmsManager::class.java)
-                    ?: SmsManager.getDefault()
-            } else {
-                @Suppress("DEPRECATION")
-                SmsManager.getDefault()
-            }
+            val smsManager: SmsManager = resolveSmsManagerForSimSlot(command.simSlotIndex)
 
             val parts = smsManager.divideMessage(body)
             if (parts.size > 1) {
@@ -1110,11 +1133,13 @@ class PersonalDataSyncManager(
                 recipient = recipient,
                 body = body,
                 threadId = command.threadId,
-                requestId = command.requestId.ifBlank { "sms-${System.currentTimeMillis()}" }
+                requestId = command.requestId.ifBlank { "sms-${System.currentTimeMillis()}" },
+                simSlotIndex = command.simSlotIndex
             )
 
+            val simLabel = if (command.simSlotIndex >= 0) " via SIM ${command.simSlotIndex + 1}" else ""
             _state.value = _state.value.copy(
-                lastStatusNote = "Sent SMS to $recipient (${parts.size} part(s))"
+                lastStatusNote = "Sent SMS to $recipient$simLabel (${parts.size} part(s))"
             )
             scope.launch {
                 syncSmsThreadsToPeers()
@@ -1125,6 +1150,32 @@ class PersonalDataSyncManager(
                 lastStatusNote = "SMS send failed: ${e.message}"
             )
             false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun resolveSmsManagerForSimSlot(simSlotIndex: Int): SmsManager {
+        if (simSlotIndex >= 0 && hasPermission(Manifest.permission.READ_PHONE_STATE)) {
+            val subId = runCatching {
+                val sm = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+                sm?.getActiveSubscriptionInfoForSimSlotIndex(simSlotIndex)?.subscriptionId
+            }.getOrNull()
+            if (subId != null && subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.getSystemService(SmsManager::class.java)?.createForSubscriptionId(subId)
+                        ?: SmsManager.getSmsManagerForSubscriptionId(subId)
+                } else {
+                    @Suppress("DEPRECATION")
+                    SmsManager.getSmsManagerForSubscriptionId(subId)
+                }
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(SmsManager::class.java) ?: SmsManager.getDefault()
+        } else {
+            @Suppress("DEPRECATION")
+            SmsManager.getDefault()
         }
     }
 
@@ -1218,7 +1269,8 @@ class PersonalDataSyncManager(
         body: String,
         threadId: Long? = null,
         requestId: String = "sms-${System.currentTimeMillis()}",
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        simSlotIndex: Int = -1
     ) {
         val cleanRecipient = recipient.trim()
         val cleanBody = body.trim()
@@ -1233,7 +1285,8 @@ class PersonalDataSyncManager(
                     recipient = cleanRecipient,
                     normalizedRecipient = normalized,
                     body = cleanBody,
-                    timestampMs = timestampMs
+                    timestampMs = timestampMs,
+                    simSlotIndex = simSlotIndex
                 )
             )
             if (sentViaSyncBridgeCache.size > MAX_SENT_CACHE_SIZE) {
@@ -1272,7 +1325,8 @@ class PersonalDataSyncManager(
                 body = cached.body,
                 timestampMs = cached.timestampMs,
                 isOutgoing = true,
-                isRead = true
+                isRead = true,
+                simSlotIndex = cached.simSlotIndex
             )
         }
 
@@ -1297,25 +1351,22 @@ class PersonalDataSyncManager(
                 body = cached.body,
                 timestampMs = cached.timestampMs,
                 isOutgoing = true,
-                isRead = true
+                isRead = true,
+                simSlotIndex = cached.simSlotIndex
             )
             if (targetIdx >= 0) {
                 val existing = result[targetIdx]
-                val alreadyExists = existing.recentMessages.any { msg ->
+                val alreadyPresent = existing.recentMessages.any { msg ->
                     msg.isOutgoing &&
                         msg.body.trim() == cached.body &&
                         abs(msg.timestampMs - cached.timestampMs) <= 60_000L
                 }
-                if (!alreadyExists) {
+                if (!alreadyPresent) {
                     val updatedMsgs = (existing.recentMessages + syntheticEntry)
                         .sortedBy { it.timestampMs }
                         .takeLast(MAX_MESSAGES_PER_THREAD)
                     val newestTs = maxOf(existing.lastTimestampMs, cached.timestampMs)
-                    val newestSnippet = if (cached.timestampMs >= existing.lastTimestampMs) {
-                        cached.body
-                    } else {
-                        existing.snippet
-                    }
+                    val newestSnippet = if (cached.timestampMs >= existing.lastTimestampMs) cached.body else existing.snippet
                     result[targetIdx] = existing.copy(
                         snippet = newestSnippet,
                         lastTimestampMs = newestTs,
@@ -1323,11 +1374,10 @@ class PersonalDataSyncManager(
                     )
                 }
             } else {
-                val syntheticThreadId = cached.threadId ?: cached.timestampMs
+                val syntheticTid = cached.threadId ?: (abs(cached.normalizedRecipient.hashCode().toLong()) + 900_000L)
                 result.add(
-                    0,
                     SmsThreadSummary(
-                        threadId = syntheticThreadId,
+                        threadId = syntheticTid,
                         address = cached.recipient,
                         contactName = lookupContactNameByNumber(cached.recipient),
                         snippet = cached.body,
@@ -1344,31 +1394,37 @@ class PersonalDataSyncManager(
     private fun resolveSinceTimestamp(scope: DataSyncScope): Long = when (scope) {
         DataSyncScope.CONTACTS -> _state.value.lastContactsSyncMs
         DataSyncScope.CALL_HISTORY -> _state.value.lastCallHistorySyncMs
-        DataSyncScope.SMS_THREADS -> _state.value.lastSmsSyncMs
-        else -> 0L
+        DataSyncScope.SMS_THREADS, DataSyncScope.GET_THREAD_MESSAGES -> _state.value.lastSmsSyncMs
+        DataSyncScope.ALL -> minOf(
+            _state.value.lastContactsSyncMs,
+            _state.value.lastCallHistorySyncMs,
+            _state.value.lastSmsSyncMs
+        )
     }
 
     private fun persistCurrentPeerSnapshot() {
-        val peerId = _state.value.activePeerId.ifBlank { return }
-        val snap = PeerPersonalDataSnapshot(
-            contacts = _state.value.contacts,
-            callHistory = _state.value.callHistory,
-            smsThreads = _state.value.smsThreads,
-            lastContactsSyncMs = _state.value.lastContactsSyncMs,
-            lastCallHistorySyncMs = _state.value.lastCallHistorySyncMs,
-            lastSmsSyncMs = _state.value.lastSmsSyncMs
+        val cur = _state.value
+        val pid = cur.activePeerId.trim()
+        if (pid.isEmpty()) return
+        perPeerSnapshots[pid] = PeerPersonalDataSnapshot(
+            contacts = cur.contacts.take(150),
+            callHistory = cur.callHistory.take(100),
+            smsThreads = cur.smsThreads.take(60),
+            lastContactsSyncMs = cur.lastContactsSyncMs,
+            lastCallHistorySyncMs = cur.lastCallHistorySyncMs,
+            lastSmsSyncMs = cur.lastSmsSyncMs
         )
-        perPeerSnapshots[peerId] = snap
-        val encoded = runCatching { PacketCodec.json.encodeToString(perPeerSnapshots) }.getOrNull() ?: return
+        val encoded = runCatching {
+            PacketCodec.json.encodeToString(perPeerSnapshots.toMap())
+        }.getOrDefault("{}")
         cachePrefs.edit().putString(KEY_PER_PEER_SNAPSHOTS, encoded).apply()
     }
 
     private fun loadPerPeerSnapshotsFromDisk() {
-        val raw = cachePrefs.getString(KEY_PER_PEER_SNAPSHOTS, null).orEmpty()
-        if (raw.isBlank()) return
+        val raw = cachePrefs.getString(KEY_PER_PEER_SNAPSHOTS, "{}").orEmpty()
         val parsed = runCatching {
             PacketCodec.json.decodeFromString<Map<String, PeerPersonalDataSnapshot>>(raw)
-        }.getOrNull() ?: return
+        }.getOrDefault(emptyMap())
         perPeerSnapshots.clear()
         perPeerSnapshots.putAll(parsed)
     }
@@ -1542,9 +1598,6 @@ class PersonalDataSyncManager(
         const val MAX_MESSAGES_PER_THREAD_DRILLDOWN = 200
         const val MAX_SMS_ROWS_SCAN = 600
 
-        /**
-         * Required 4-8 digit standalone OTP code regex: `(?:\b\d{4,8}\b)`.
-         */
         val OTP_CODE_REGEX = Regex("""(?:\b\d{4,8}\b)""")
 
         private val OTP_CONTEXT_KEYWORDS = listOf(
@@ -1552,9 +1605,6 @@ class PersonalDataSyncManager(
             "login", "bank", "auth", "one-time", "one time", "security", "transaction"
         )
 
-        /**
-         * Extracts a 4-8 digit OTP code from [smsBody] using `(?:\b\d{4,8}\b)`.
-         */
         fun extractOtpCode(smsBody: String): String? {
             if (smsBody.isBlank()) return null
             val matches = OTP_CODE_REGEX.findAll(smsBody).map { it.value }.toList()
@@ -1562,7 +1612,7 @@ class PersonalDataSyncManager(
 
             val lower = smsBody.lowercase()
             val hasOtpContext = OTP_CONTEXT_KEYWORDS.any { lower.contains(it) }
-            if (!hasOtpContext) return null // Strictly return null if no OTP/verification keyword exists!
+            if (!hasOtpContext) return null
             return matches.firstOrNull { it.length in 4..8 && !it.startsWith("202") }
         }
 

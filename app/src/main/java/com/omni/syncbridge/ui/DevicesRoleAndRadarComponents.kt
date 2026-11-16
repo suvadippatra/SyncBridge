@@ -14,7 +14,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,7 +31,6 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.TabletMac
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Icon
@@ -51,7 +49,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.testTag
@@ -64,13 +61,13 @@ import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.TransportType
 import com.omni.syncbridge.data.DeviceFormFactor
 import com.omni.syncbridge.transport.PowerTierState
-import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Interactive Material 3 Shape Role Cards (replaces the old 3-divided SegmentedButton).
- * Asks the user to choose/confirm their Role (Host, Receiver, Simultaneous) with animated
- * geometric Canvas icons before triggering active discovery radar.
+ * Interactive Material 3 Role Cards with clear, self-explanatory Device Role graphics:
+ * - Host: Smartphone with SIM notch + outward radio broadcast arcs.
+ * - Receiver: Companion Tablet receiving inward radio waves.
+ * - Simultaneous: Dual Phone + Tablet linked by two-way sync arrows (⇄).
  */
 @Composable
 fun InteractiveRoleSelectorCard(
@@ -83,7 +80,7 @@ fun InteractiveRoleSelectorCard(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
+            animation = tween(durationMillis = 2800, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "role_phase"
@@ -191,13 +188,13 @@ fun InteractiveRoleSelectorCard(
                             )
                             Text(
                                 text = when (mode) {
-                                    TopologyMode.HOST -> "Share SIM & Media"
-                                    TopologyMode.RECEIVER -> "Companion View"
-                                    TopologyMode.SIMULTANEOUS -> "2-Way Mesh"
+                                    TopologyMode.HOST -> "Shares SIM & files"
+                                    TopologyMode.RECEIVER -> "Uses the host"
+                                    TopologyMode.SIMULTANEOUS -> "Shares both ways"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isSelected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
@@ -225,7 +222,7 @@ private fun AnimatedRoleShapeBadge(
         MaterialTheme.colorScheme.onSurfaceVariant
     }
     val container = if (isSelected) {
-        MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.82f)
     } else {
         MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
     }
@@ -239,77 +236,104 @@ private fun AnimatedRoleShapeBadge(
     Surface(
         shape = badgeShape,
         color = container,
-        modifier = Modifier.size(44.dp)
+        modifier = Modifier.size(46.dp)
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val cx = size.width / 2f
             val cy = size.height / 2f
-            val r = size.minDimension * 0.34f
             when (mode) {
                 TopologyMode.HOST -> {
-                    // Broadcasting polygon + expanding radio arcs
-                    rotate(degrees = if (isSelected) animPhase * 360f else 0f, pivot = Offset(cx, cy)) {
-                        val tri = Path().apply {
-                            for (i in 0..2) {
-                                val a = Math.toRadians((i * 120.0) - 90.0)
-                                val px = cx + (r * 0.72f * cos(a)).toFloat()
-                                val py = cy + (r * 0.72f * sin(a)).toFloat()
-                                if (i == 0) moveTo(px, py) else lineTo(px, py)
-                            }
-                            close()
-                        }
-                        drawPath(
-                            path = tri,
-                            color = accent,
-                            style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    // Phone silhouette on left + outward radio broadcast arcs on right
+                    val phoneX = cx - 7.dp.toPx()
+                    drawRoundRect(
+                        color = accent,
+                        topLeft = Offset(phoneX - 6.dp.toPx(), cy - 10.dp.toPx()),
+                        size = Size(12.dp.toPx(), 20.dp.toPx()),
+                        cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    // Small SIM card dot inside phone
+                    drawCircle(
+                        color = accent,
+                        radius = 2.dp.toPx(),
+                        center = Offset(phoneX, cy)
+                    )
+                    // Outward radio arcs
+                    for (i in 0..1) {
+                        val waveOffset = if (isSelected) ((animPhase + i * 0.5f) % 1f) * 5.dp.toPx() else (i * 4).dp.toPx()
+                        val arcRadius = 6.dp.toPx() + waveOffset
+                        drawArc(
+                            color = accent.copy(alpha = if (isSelected) 0.85f else 0.55f),
+                            startAngle = -45f,
+                            sweepAngle = 90f,
+                            useCenter = false,
+                            topLeft = Offset(phoneX + 3.dp.toPx() - arcRadius, cy - arcRadius),
+                            size = Size(arcRadius * 2f, arcRadius * 2f),
+                            style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
                         )
                     }
-                    val pulseR = r * (0.85f + 0.35f * sin(animPhase * 2 * Math.PI).toFloat())
-                    drawCircle(
-                        color = accent.copy(alpha = if (isSelected) 0.45f else 0.2f),
-                        radius = pulseR,
-                        center = Offset(cx, cy),
-                        style = Stroke(width = 1.6.dp.toPx())
-                    )
                 }
 
                 TopologyMode.RECEIVER -> {
-                    // Concentric target rings converging inward
-                    val innerR = r * (0.45f + 0.2f * cos(animPhase * 2 * Math.PI).toFloat())
-                    drawCircle(
-                        color = accent.copy(alpha = 0.35f),
-                        radius = r * 1.05f,
-                        center = Offset(cx, cy),
-                        style = Stroke(width = 1.8.dp.toPx())
+                    // Companion Tablet silhouette on right + incoming wave arrow from left
+                    val tabX = cx + 4.dp.toPx()
+                    drawRoundRect(
+                        color = accent,
+                        topLeft = Offset(tabX - 8.dp.toPx(), cy - 11.dp.toPx()),
+                        size = Size(16.dp.toPx(), 22.dp.toPx()),
+                        cornerRadius = CornerRadius(3.5.dp.toPx(), 3.5.dp.toPx()),
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    // Incoming signal arrow pointing into the tablet
+                    val shift = if (isSelected) (animPhase * 4.dp.toPx()) else 2.dp.toPx()
+                    val arrowEndX = tabX - 5.dp.toPx() + shift * 0.4f
+                    drawLine(
+                        color = accent,
+                        start = Offset(cx - 13.dp.toPx(), cy),
+                        end = Offset(arrowEndX, cy),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
                     )
                     drawCircle(
                         color = accent,
-                        radius = innerR,
-                        center = Offset(cx, cy)
+                        radius = 2.6.dp.toPx(),
+                        center = Offset(tabX, cy)
                     )
                 }
 
                 TopologyMode.SIMULTANEOUS -> {
-                    // Dual-orbiting nodes representing two-way sync
-                    rotate(degrees = if (isSelected) animPhase * 360f else 45f, pivot = Offset(cx, cy)) {
-                        drawRoundRect(
-                            color = accent.copy(alpha = 0.35f),
-                            topLeft = Offset(cx - r * 0.85f, cy - r * 0.85f),
-                            size = Size(r * 1.7f, r * 1.7f),
-                            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                            style = Stroke(width = 1.8.dp.toPx())
-                        )
-                        drawCircle(
-                            color = accent,
-                            radius = 3.5.dp.toPx(),
-                            center = Offset(cx - r * 0.65f, cy)
-                        )
-                        drawCircle(
-                            color = accent,
-                            radius = 3.5.dp.toPx(),
-                            center = Offset(cx + r * 0.65f, cy)
-                        )
-                    }
+                    // Dual devices (Phone on left, Tablet on right) with bi-directional sync arrows (⇄)
+                    val leftDevX = cx - 9.dp.toPx()
+                    val rightDevX = cx + 9.dp.toPx()
+                    drawRoundRect(
+                        color = accent,
+                        topLeft = Offset(leftDevX - 4.5.dp.toPx(), cy - 8.dp.toPx()),
+                        size = Size(9.dp.toPx(), 16.dp.toPx()),
+                        cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()),
+                        style = Stroke(width = 1.8.dp.toPx())
+                    )
+                    drawRoundRect(
+                        color = accent,
+                        topLeft = Offset(rightDevX - 5.5.dp.toPx(), cy - 9.dp.toPx()),
+                        size = Size(11.dp.toPx(), 18.dp.toPx()),
+                        cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()),
+                        style = Stroke(width = 1.8.dp.toPx())
+                    )
+                    // Bi-directional horizontal bridge lines
+                    drawLine(
+                        color = accent,
+                        start = Offset(leftDevX + 5.dp.toPx(), cy - 3.dp.toPx()),
+                        end = Offset(rightDevX - 6.dp.toPx(), cy - 3.dp.toPx()),
+                        strokeWidth = 1.8.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = accent,
+                        start = Offset(rightDevX - 6.dp.toPx(), cy + 3.dp.toPx()),
+                        end = Offset(leftDevX + 5.dp.toPx(), cy + 3.dp.toPx()),
+                        strokeWidth = 1.8.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
                 }
             }
         }
@@ -317,7 +341,9 @@ private fun AnimatedRoleShapeBadge(
 }
 
 /**
- * Pill-shaped quick connection action cards with animated icons shown at the top of Devices.
+ * Pill-shaped quick connection action cards shown at the top of Devices.
+ * Note: "Hotspot Link" has been moved inside each connected device's internal workspace
+ * (both in the Device Top Bar and Device Settings page).
  */
 @Composable
 fun PillQuickConnectRow(
@@ -325,7 +351,7 @@ fun PillQuickConnectRow(
     hasConnectedPeers: Boolean,
     onScanBt: () -> Unit,
     onOpenQr: () -> Unit,
-    onHotspotLink: () -> Unit
+    onHotspotLink: () -> Unit = {}
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "pill_connect_anim")
     val pulse by infiniteTransition.animateFloat(
@@ -353,10 +379,10 @@ fun PillQuickConnectRow(
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             PillActionCard(
-                label = if (isScanningTriggered) "Scanning..." else "Scan BT",
+                label = if (isScanningTriggered) "Searching..." else "Scan BT",
                 icon = Icons.Default.Radar,
                 isPrimary = false,
                 pulseScale = if (isScanningTriggered) pulse else 1f,
@@ -374,16 +400,6 @@ fun PillQuickConnectRow(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("open_qr_pairing_button")
-            )
-            PillActionCard(
-                label = "Hotspot Link",
-                icon = Icons.Default.Wifi,
-                isPrimary = false,
-                pulseScale = 1f,
-                onClick = onHotspotLink,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("quick_hotspot_button")
             )
         }
     }
@@ -421,7 +437,7 @@ private fun PillActionCard(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
@@ -455,6 +471,11 @@ private fun PillActionCard(
     }
 }
 
+/**
+ * Adaptive Discovery Radar & Link Card:
+ * - The radar scanning animation is ONLY shown when actively searching for a new device (`isScanning == true`)
+ *   or when displaying an active peer link (`primaryPeer != null`).
+ */
 @Composable
 fun HeroDiscoveryAndLinkCard(
     localNode: PeerDeviceState,
@@ -462,53 +483,56 @@ fun HeroDiscoveryAndLinkCard(
     primaryPeer: PeerDeviceState?,
     activeTransport: TransportType,
     isScanning: Boolean,
+    isConnecting: Boolean = false,
+    topologyMode: TopologyMode = TopologyMode.SIMULTANEOUS,
     roleConfirmed: Boolean = true,
     powerTier: PowerTierState = PowerTierState.ACTIVE
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "hero_radar_transition")
-    val radarPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "radar_phase"
-    )
-    val linkPulse by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "link_pulse"
-    )
-
-    val isLocalTablet = localNode.isTablet || localFormFactor == DeviceFormFactor.TABLET
-    val isRemoteTablet = primaryPeer?.isTablet ?: true
-
-    ElevatedCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("local_node_card"),
-        shape = RoundedCornerShape(26.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    // Only render the radar animation while actively searching or connecting!
+    AnimatedVisibility(visible = isScanning || isConnecting) {
+        val infiniteTransition = rememberInfiniteTransition(label = "hero_radar_transition")
+        val radarPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "radar_phase"
         )
-    ) {
-        Column(
+        val linkPulse by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "link_pulse"
+        )
+
+        val isLocalTablet = localNode.isTablet || localFormFactor == DeviceFormFactor.TABLET
+        val isRemoteTablet = primaryPeer?.isTablet ?: true
+
+        ElevatedCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .testTag("local_node_card"),
+            shape = RoundedCornerShape(26.dp),
+            colors = CardDefaults.elevatedCardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            )
         ) {
-            AnimatedVisibility(visible = roleConfirmed || isScanning || primaryPeer != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(88.dp),
+                        .height(92.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     ConnectionStateCanvas(
@@ -599,46 +623,49 @@ fun HeroDiscoveryAndLinkCard(
                         }
                     }
                 }
-            }
 
-            val isEcoMode = powerTier == PowerTierState.DEEP_DORMANT
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = when {
-                    isEcoMode && primaryPeer != null -> Color(0xFFE8F5E9)
-                    primaryPeer != null -> MaterialTheme.colorScheme.primaryContainer
-                    else -> MaterialTheme.colorScheme.surfaceVariant
-                }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                val isEcoMode = powerTier == PowerTierState.DEEP_DORMANT
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = when {
+                        isEcoMode && primaryPeer != null -> Color(0xFFE8F5E9)
+                        primaryPeer != null -> MaterialTheme.colorScheme.primaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
                 ) {
-                    if (primaryPeer != null) {
-                        Icon(
-                            imageVector = Icons.Default.CheckCircle,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = if (isEcoMode) Color(0xFF1B5E20) else MaterialTheme.colorScheme.onPrimaryContainer
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (primaryPeer != null) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = if (isEcoMode) Color(0xFF1B5E20) else MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        Text(
+                            text = when {
+                                isEcoMode && primaryPeer != null -> "Connected (Eco Keep-Alive) · ${primaryPeer.deviceName}"
+                                primaryPeer != null -> "${badgeForTransport(activeTransport)} · Linked to ${primaryPeer.customAliasName ?: primaryPeer.deviceName}"
+                                                                isConnecting -> "Connecting to Selected Device..."
+                                else -> when (topologyMode) {
+                                    TopologyMode.RECEIVER -> "Radar Scanning for Host Devices..."
+                                    TopologyMode.HOST -> "Radar Scanning for Receiver Devices..."
+                                    TopologyMode.SIMULTANEOUS -> "Radar Scanning for Nearby Devices..."
+                                }
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = when {
+                                isEcoMode && primaryPeer != null -> Color(0xFF1B5E20)
+                                primaryPeer != null -> MaterialTheme.colorScheme.onPrimaryContainer
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                     }
-                    Text(
-                        text = when {
-                            isEcoMode && primaryPeer != null -> "Connected (Eco Keep-Alive) · ${primaryPeer.deviceName}"
-                            primaryPeer != null -> "${badgeForTransport(activeTransport)} · Linked to ${primaryPeer.customAliasName ?: primaryPeer.deviceName}"
-                            isScanning -> "Searching Nearby Devices..."
-                            !roleConfirmed -> "Tap your Role above, then choose a connection method"
-                            else -> "${localNode.deviceName} · Ready to Pair"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = when {
-                            isEcoMode && primaryPeer != null -> Color(0xFF1B5E20)
-                            primaryPeer != null -> MaterialTheme.colorScheme.onPrimaryContainer
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
                 }
             }
         }
@@ -655,7 +682,6 @@ fun ConnectionStateCanvas(
     modifier: Modifier = Modifier
 ) {
     val sonarBlue = Color(0xFF2979FF)
-    val qrCyan = Color(0xFF00E5FF)
     val emeraldWave = Color(0xFF00E676)
 
     Canvas(modifier = modifier) {
@@ -663,49 +689,26 @@ fun ConnectionStateCanvas(
         val maxRadius = size.minDimension * 0.48f
 
         if (primaryPeer == null) {
-            when {
-                activeTransport == TransportType.WIFI_DIRECT -> {
-                    val ringOffset = 18.dp.toPx()
-                    val ringRadius = maxRadius * 0.65f
-                    val leftCenter = Offset(center.x - ringOffset, center.y)
-                    val rightCenter = Offset(center.x + ringOffset, center.y)
-                    val pulseAlpha = 0.35f + 0.35f * sin(radarPhase * 2 * Math.PI).toFloat()
-
+            if (isScanning) {
+                for (i in 0..2) {
+                    val phase = (radarPhase + i * 0.33f) % 1f
+                    val radius = maxRadius * phase
+                    val alpha = (1f - phase) * 0.65f
                     drawCircle(
-                        color = qrCyan.copy(alpha = pulseAlpha),
-                        radius = ringRadius,
-                        center = leftCenter,
-                        style = Stroke(width = 2.dp.toPx())
+                        color = sonarBlue.copy(alpha = alpha),
+                        radius = radius,
+                        center = center,
+                        style = Stroke(width = 2.5.dp.toPx())
                     )
-                    drawCircle(
-                        color = qrCyan.copy(alpha = pulseAlpha),
-                        radius = ringRadius,
-                        center = rightCenter,
-                        style = Stroke(width = 2.dp.toPx())
-                    )
-                    val diamondSize = 6.dp.toPx()
-                    val diamondPath = Path().apply {
-                        moveTo(center.x, center.y - diamondSize)
-                        lineTo(center.x + diamondSize, center.y)
-                        lineTo(center.x, center.y + diamondSize)
-                        lineTo(center.x - diamondSize, center.y)
-                        close()
-                    }
-                    drawPath(diamondPath, color = qrCyan)
                 }
-
-                else -> {
-                    for (i in 0..2) {
-                        val phase = (radarPhase + i * 0.33f) % 1f
-                        val radius = maxRadius * phase
-                        val alpha = (1f - phase) * (if (isScanning) 0.6f else 0.32f)
-                        drawCircle(
-                            color = sonarBlue.copy(alpha = alpha),
-                            radius = radius,
-                            center = center,
-                            style = Stroke(width = 2.5.dp.toPx())
-                        )
-                    }
+                rotate(degrees = radarPhase * 360f, pivot = center) {
+                    drawLine(
+                        color = sonarBlue.copy(alpha = 0.85f),
+                        start = center,
+                        end = Offset(center.x, center.y - maxRadius),
+                        strokeWidth = 2.5.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
                 }
             }
         } else {

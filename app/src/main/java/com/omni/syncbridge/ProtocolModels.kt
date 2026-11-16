@@ -26,7 +26,7 @@ enum class HotspotBand(val label: String) {
 }
 
 /**
- * Operating topology mode for SyncBridge V4.
+ * Operating topology mode for SyncBridge.
  */
 @Serializable
 enum class TopologyMode(val label: String) {
@@ -34,6 +34,79 @@ enum class TopologyMode(val label: String) {
     RECEIVER("Receiver"),
     SIMULTANEOUS("Simultaneous")
 }
+
+/**
+ * Discovery scanning lifecycle state for the Devices tab radar.
+ */
+@Serializable
+enum class DiscoveryPhase {
+    IDLE,
+    SEARCHING,
+    DONE
+}
+
+/**
+ * Virtual speaker surround position for BeatSync / Dolby-style multi-device spatial audio.
+ */
+@Serializable
+enum class SpeakerPosition(val shortLabel: String, val fullLabel: String) {
+    STEREO("Full", "Full Stereo"),
+    LEFT("L", "Left Channel"),
+    CENTER("C", "Center Vocal"),
+    RIGHT("R", "Right Channel"),
+    SURROUND("S", "Surround Rear")
+}
+
+/**
+ * Audio stream quality / bitrate selector for Studio broadcasts.
+ */
+@Serializable
+enum class AudioQualityPreset(val label: String, val sampleRateHz: Int) {
+    LOSSLESS_48KHZ("48 kHz Lossless Wi-Fi", 48_000),
+    BALANCED_24KHZ("24 kHz Balanced Multi-Peer", 24_000),
+    VOICE_BT_16KHZ("16 kHz Low-Data / Speech", 16_000)
+}
+
+/**
+ * Acoustic EQ preset for BeatSync Spatial Mixer and Media3 AudioProcessor.
+ */
+@Serializable
+enum class AudioEqPreset(val label: String) {
+    FLAT("Flat Studio"),
+    BASS_BOOST("Bass Boost"),
+    CINEMA_DIALOGUE("Cinema Dialogue"),
+    VOCAL_CLARITY("Vocal Clarity")
+}
+
+/**
+ * Per-device volume, channel assignment, and mute configuration within a Studio group.
+ */
+@Serializable
+data class SpeakerConfig(
+    val deviceId: String,
+    val volume: Float = 1.0f,
+    val position: SpeakerPosition = SpeakerPosition.STEREO,
+    val isMuted: Boolean = false
+)
+
+/**
+ * Summary item representing an active or discovered ongoing Studio group shown in the
+ * search-results-style Ongoing Groups list on the Studio tab.
+ */
+@Serializable
+data class StudioGroupSummary(
+    val groupId: String,
+    val groupName: String,
+    val hostDeviceId: String,
+    val hostName: String,
+    val streamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO,
+    val mediaTitle: String? = null,
+    val isPasswordProtected: Boolean = false,
+    val activeMemberCount: Int = 1,
+    val isJoinedOrHostedByMe: Boolean = false,
+    val saltBase64: String = "",
+    val nonceBase64: String = ""
+)
 
 /**
  * Standard module identifiers for [ControlPacket.ModeToggleCommand.moduleToggles].
@@ -54,17 +127,14 @@ object BridgeModuleKeys {
 }
 
 /**
- * Maximum simultaneous connected peers supported in SyncBridge V4.
- */
-const val MAX_CONNECTED_PEERS = 2
-
-/**
  * Computes Bluetooth signal percentage (0..100) from RSSI dBm.
  */
 fun computeBtSignalPercent(rssi: Int): Int = ((rssi + 95) * 100 / 65).coerceIn(0, 100)
 
 /**
  * Capability matrix exchanged between nodes in handshake and heartbeats.
+ * Includes exact Android OS SDK version, dual-SIM slot names, and whether Host allows
+ * connected Receiver devices to initiate Studio broadcasts.
  */
 @Serializable
 data class PeerCapabilityMatrix(
@@ -78,7 +148,12 @@ data class PeerCapabilityMatrix(
     val sessionAuthToken: String = "",
     val supports5Ghz: Boolean = false,
     val androidSdkVersion: Int = 26,
-    val canCaptureSystemAudio: Boolean = false
+    val androidReleaseName: String = "8.0",
+    val canCaptureSystemAudio: Boolean = false,
+    val allowReceiverStudioBroadcast: Boolean = false,
+    val supportsDualSim: Boolean = false,
+    val simSlotLabels: List<String> = emptyList(),
+    val protocolVersion: Int = 2
 )
 
 /**
@@ -97,6 +172,8 @@ data class PeerDeviceState(
     val isMultipointEnabled: Boolean = false,
     val ipAddress: String? = null,
     val httpStreamPort: Int = 45457,
+    val internetProxyPort: Int = 45458,
+    val isHotspotOrProxySharingActive: Boolean = false,
     val clockOffsetMs: Long = 0L,
     val rttMs: Long = 0L,
     val lastSeenEpochMs: Long = 0L,
@@ -126,8 +203,18 @@ data class SavedPeerRecord(
     val savedHotspotSsid: String? = null,
     val savedHotspotPassword: String? = null,
     val hasSimCard: Boolean = false,
+    val androidSdkVersion: Int = 26,
+    val simSlotLabels: List<String> = emptyList(),
     val sessionAuthToken: String = ""
-)
+) {
+    val capabilities: PeerCapabilityMatrix
+        get() = PeerCapabilityMatrix(
+            hasSimCard = hasSimCard,
+            androidSdkVersion = androidSdkVersion,
+            simSlotLabels = simSlotLabels,
+            sessionAuthToken = sessionAuthToken
+        )
+}
 
 @Serializable
 enum class StudioStreamType {
@@ -192,7 +279,8 @@ data class SmsMessageEntry(
     val body: String,
     val timestampMs: Long,
     val isOutgoing: Boolean,
-    val isRead: Boolean = true
+    val isRead: Boolean = true,
+    val simSlotIndex: Int = -1
 )
 
 @Serializable
@@ -240,7 +328,8 @@ data class CallLogRecord(
     val cachedName: String? = null,
     val callType: CallLogEntryType,
     val timestampMs: Long,
-    val durationSec: Long
+    val durationSec: Long,
+    val simSlotIndex: Int = -1
 )
 
 @Serializable
@@ -256,19 +345,19 @@ typealias DataSyncRequestPacket = ControlPacket.DataSyncRequest
 typealias TransportHealthState = com.omni.syncbridge.transport.TransportHealthState
 typealias PowerTierState = com.omni.syncbridge.transport.PowerTierState
 
-
 /**
  * Unified peer-to-peer control and telemetry packet protocol for SyncBridge.
- * Uses Kotlinx Serialization polymorphic discrimination via [packetType].
+ * Uses Kotlinx Serialization polymorphic discrimination via `packetType`.
  */
 @Serializable
 sealed interface ControlPacket {
 
-    /**
-     * 512-byte timed probe burst transmitted over an active Bluetooth RFCOMM link every 5 seconds
-     * during the Heartbeat cycle to measure true round-trip transfer duration (RTT) and compute
-     * a smooth 0..100% Bluetooth Connection Strength percentage via a 3-sample EMA.
-     */
+    @Serializable
+    @SerialName("unknown_packet")
+    data class UnknownControlPacket(
+        val rawType: String = "unknown"
+    ) : ControlPacket
+
     @Serializable
     @SerialName("heartbeat_burst_ping")
     data class HeartbeatBurstPing(
@@ -332,7 +421,8 @@ sealed interface ControlPacket {
         val isMuted: Boolean = false,
         val isOnHold: Boolean = false,
         val callDurationSec: Int = 0,
-        val isHostDefaultDialer: Boolean = true
+        val isHostDefaultDialer: Boolean = true,
+        val simSlotIndex: Int = -1
     ) : ControlPacket
 
     @Serializable
@@ -342,6 +432,7 @@ sealed interface ControlPacket {
         val dialNumber: String? = null,
         val audioRoute: AudioRouteTarget = AudioRouteTarget.AUTO,
         val dtmfDigit: String? = null,
+        val simSlotIndex: Int = -1,
         val commandId: String = "call-${System.nanoTime()}"
     ) : ControlPacket
 
@@ -353,7 +444,8 @@ sealed interface ControlPacket {
         val threadId: Long? = null,
         val threadMessages: List<SmsMessageEntry> = emptyList(),
         val pageOffset: Int = 0,
-        val hasMore: Boolean = false
+        val hasMore: Boolean = false,
+        val sourceDeviceId: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -363,7 +455,22 @@ sealed interface ControlPacket {
         val preferredBand: HotspotBand = HotspotBand.BAND_5GHZ,
         val preferredSsid: String? = null,
         val preferredPassphrase: String? = null,
-        val targetIp: String? = null
+        val targetIp: String? = null,
+        val enableInternetProxy: Boolean = true,
+        val proxyPort: Int = 45458
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("hotspot_status")
+    data class HotspotStatusPacket(
+        val isActive: Boolean,
+        val ssid: String? = null,
+        val passphrase: String? = null,
+        val internetSharedNatively: Boolean = false,
+        val isProxyRunning: Boolean = true,
+        val proxyPort: Int = 45458,
+        val hostIp: String? = null,
+        val statusMessage: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -425,7 +532,8 @@ sealed interface ControlPacket {
         val contacts: List<SyncedContactEntry>,
         val syncedAtMs: Long = 0L,
         val pageOffset: Int = 0,
-        val hasMore: Boolean = false
+        val hasMore: Boolean = false,
+        val sourceDeviceId: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -434,7 +542,8 @@ sealed interface ControlPacket {
         val entries: List<CallLogRecord>,
         val syncedAtMs: Long = 0L,
         val pageOffset: Int = 0,
-        val hasMore: Boolean = false
+        val hasMore: Boolean = false,
+        val sourceDeviceId: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -443,7 +552,8 @@ sealed interface ControlPacket {
         val recipient: String,
         val body: String,
         val threadId: Long? = null,
-        val requestId: String = ""
+        val requestId: String = "",
+        val simSlotIndex: Int = -1
     ) : ControlPacket
 
     @Serializable
@@ -464,7 +574,8 @@ sealed interface ControlPacket {
         val deviceId: String,
         val deviceName: String,
         val isTablet: Boolean = false,
-        val capabilities: PeerCapabilityMatrix = PeerCapabilityMatrix()
+        val capabilities: PeerCapabilityMatrix = PeerCapabilityMatrix(),
+        val protocolVersion: Int = 2
     ) : ControlPacket
 
     @Serializable
@@ -482,6 +593,9 @@ sealed interface ControlPacket {
         val btMac: String = "",
         val wifiDirectMac: String = "",
         val lastKnownIp: String? = null,
+        val lanIpv4: String = lastKnownIp.orEmpty(),
+        val lanPrefixLength: Int = 24,
+        val protocolVersion: Int = 2,
         val ipAddress: String? = lastKnownIp,
         val port: Int = controlPort,
         val sessionPin: String? = sessionAuthToken
@@ -509,6 +623,7 @@ sealed interface ControlPacket {
     @SerialName("studio_group_invite")
     data class StudioGroupInvitePacket(
         val groupId: String,
+        val groupName: String = "",
         val hostDeviceId: String,
         val hostName: String,
         val streamType: StudioStreamType = StudioStreamType.LOCAL_AUDIO,
@@ -516,7 +631,11 @@ sealed interface ControlPacket {
         val mediaTitle: String? = null,
         val title: String = mediaTitle.orEmpty(),
         val isPasswordProtected: Boolean = false,
-        val groupPassword: String = ""
+        val groupPassword: String = "",
+        val saltBase64: String = "",
+        val nonceBase64: String = "",
+        val activeMemberCount: Int = 1,
+        val isGroupClosed: Boolean = false
     ) : ControlPacket
 
     @Serializable
@@ -526,7 +645,26 @@ sealed interface ControlPacket {
         val peerDeviceId: String,
         val peerName: String = "",
         val accepted: Boolean,
-        val enteredPassword: String = ""
+        val enteredPassword: String = "",
+        val hmacProofBase64: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("studio_group_update")
+    data class StudioGroupUpdatePacket(
+        val groupId: String,
+        val groupName: String,
+        val activeMemberCount: Int = 1,
+        val isClosed: Boolean = false
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("studio_speaker_config")
+    data class StudioSpeakerConfigCommand(
+        val peerId: String,
+        val volume: Float = 1.0f,
+        val position: SpeakerPosition = SpeakerPosition.STEREO,
+        val isMuted: Boolean = false
     ) : ControlPacket
 
     @Serializable
@@ -556,39 +694,37 @@ sealed interface ControlPacket {
     @SerialName("notification_dismiss")
     data class NotificationDismissCommand(
         val notificationKey: String,
-        val commandId: String = "dismiss-${System.nanoTime()}"
-    ) : ControlPacket
-
-    @Serializable
-    @SerialName("delta_sync_request")
-    data class DeltaSyncRequestPacket(
-        val scope: DataSyncScope = DataSyncScope.ALL,
-        val sinceTimestampMs: Long = 0L,
-        val pageOffset: Int = 0,
-        val pageSize: Int = 30
+        val commandId: String = "notif-dismiss-${System.nanoTime()}"
     ) : ControlPacket
 
     @Serializable
     @SerialName("studio_member_mute")
     data class StudioMemberMuteCommand(
-        val peerId: String,
+        val peerDeviceId: String,
         val isMuted: Boolean
+    ) : ControlPacket {
+        val peerId: String get() = peerDeviceId
+    }
+
+    @Serializable
+    @SerialName("delta_sync_request")
+    data class DeltaSyncRequestPacket(
+        val scope: DataSyncScope,
+        val sinceTimestampMs: Long = 0L,
+        val pageOffset: Int = 0,
+        val pageSize: Int = 30
     ) : ControlPacket
 }
 
 @Serializable
-enum class HeadsetHandoffAction {
-    CONNECT_FOR_CALL,
-    RELEASE_FROM_CALL,
-    RESTORE_COMPANION
-}
-
-@Serializable
 enum class AlertCategory {
-    HEADPHONE_DISCONNECTED,
-    THERMAL_OVERHEAT,
     BATTERY_LOW,
-    BACKPACK_FIREWALL_MUTED
+    THERMAL_WARNING,
+    THERMAL_CRITICAL,
+    THERMAL_OVERHEAT,
+    HEADPHONE_DISCONNECTED,
+    CONNECTION_DROP,
+    SECURITY_EVENT
 }
 
 @Serializable
@@ -598,31 +734,40 @@ enum class AlertSeverity {
     CRITICAL
 }
 
+@Serializable
+enum class HeadsetHandoffAction {
+    CLAIM_FOR_SIM_CALL,
+    RELEASE_TO_COMPANION,
+    QUERY_STATUS,
+    RELEASE_FROM_CALL,
+    RESTORE_COMPANION,
+    CONNECT_FOR_CALL
+}
+
+@Serializable
+enum class HeadphoneRoutingMode(val label: String) {
+    MULTIPOINT("Multipoint Dual-Pairing"),
+    SINGLE_POINT_BYPASS("Single-Point Auto-Handover"),
+    DISABLED("Disabled")
+}
+
 object PacketCodec {
     val json: Json = Json {
-        classDiscriminator = "packetType"
-        encodeDefaults = true
         ignoreUnknownKeys = true
+        encodeDefaults = true
         isLenient = true
-        prettyPrint = false
-    }
-
-    val prettyJson: Json = Json {
         classDiscriminator = "packetType"
-        encodeDefaults = true
-        ignoreUnknownKeys = true
-        prettyPrint = true
     }
 
-    fun encodePacket(packet: ControlPacket, pretty: Boolean = false): String =
-        if (pretty) prettyJson.encodeToString(packet) else json.encodeToString(packet)
+    fun encodePacket(packet: ControlPacket): String = json.encodeToString(packet)
 
-    fun decodePacket(raw: String): ControlPacket =
-        json.decodeFromString(raw)
+    fun decodePacket(rawJson: String): ControlPacket = runCatching {
+        json.decodeFromString<ControlPacket>(rawJson)
+    }.getOrElse {
+        ControlPacket.UnknownControlPacket(rawType = rawJson.take(120))
+    }
 
-    fun encodeDeviceState(state: PeerDeviceState, pretty: Boolean = false): String =
-        if (pretty) prettyJson.encodeToString(state) else json.encodeToString(state)
+    fun encodeDeviceState(state: PeerDeviceState): String = json.encodeToString(state)
 
-    fun decodeDeviceState(raw: String): PeerDeviceState =
-        json.decodeFromString(raw)
+    fun decodeDeviceState(rawJson: String): PeerDeviceState = json.decodeFromString(rawJson)
 }

@@ -4,6 +4,28 @@ plugins {
   alias(libs.plugins.kotlin.serialization)
 }
 
+val rawAppVersionName: String =
+  providers.gradleProperty("appVersionName")
+    .orElse(providers.environmentVariable("APP_VERSION_NAME"))
+    .orElse("1.3.1")
+    .get()
+    .trim()
+    .removePrefix("v")
+
+fun computeVersionCode(versionName: String): Int {
+  val core = versionName.substringBefore('-')
+  val parts = core.split('.').mapNotNull { it.toIntOrNull() }
+  return when {
+    parts.size >= 3 -> (parts[0].coerceAtLeast(1) * 1_000_000) +
+      (parts[1].coerceIn(0, 999) * 1_000) +
+      (parts[2].coerceIn(0, 999))
+    parts.size == 2 -> (parts[0].coerceAtLeast(1) * 1_000_000) +
+      (parts[1].coerceIn(0, 999) * 1_000)
+    parts.size == 1 -> parts[0].coerceAtLeast(1) * 1_000_000
+    else -> 1_003_001
+  }
+}
+
 android {
   namespace = "com.omni.syncbridge"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -12,25 +34,34 @@ android {
     applicationId = "com.omni.syncbridge"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0.0"
+    versionName = rawAppVersionName
+    versionCode = computeVersionCode(rawAppVersionName)
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     ndk {
-      abiFilters += listOf("arm64-v8a")
+      abiFilters += listOf("arm64-v8a", "x86_64")
     }
   }
 
   signingConfigs {
+    create("debugConfig") {
+      val debugKeyFile = rootProject.file("debug.keystore")
+      if (debugKeyFile.exists()) {
+        storeFile = debugKeyFile
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+      }
+    }
     create("release") {
       val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/release-key.jks"
       val keyFile = file(keystorePath)
       if (keyFile.exists()) {
         storeFile = keyFile
-        storePassword = System.getenv("STORE_PASSWORD")
+        storePassword = System.getenv("STORE_PASSWORD") ?: "SyncBridgeRelease2026"
         keyAlias = System.getenv("KEY_ALIAS") ?: "key0"
-        keyPassword = System.getenv("KEY_PASSWORD")
+        keyPassword = System.getenv("KEY_PASSWORD") ?: "SyncBridgeRelease2026"
       }
     }
   }
@@ -41,15 +72,24 @@ android {
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      val keyFile = file(System.getenv("KEYSTORE_PATH") ?: "${rootDir}/release-key.jks")
-      if (keyFile.exists() && System.getenv("STORE_PASSWORD") != null) {
-        signingConfig = signingConfigs.getByName("release")
-      } else {
-        signingConfig = signingConfigs.getByName("debug")
+      val releaseSign = signingConfigs.getByName("release")
+      val debugSign = signingConfigs.getByName("debugConfig")
+      val hasKey = releaseSign.storeFile?.exists() == true
+      if (System.getenv("CI") == "true" && !hasKey) {
+        throw GradleException("Release signing keystore missing in CI. Ensure release-key.jks or KEYSTORE_BASE64 is present.")
+      }
+      signingConfig = when {
+        hasKey -> releaseSign
+        debugSign.storeFile?.exists() == true -> debugSign
+        else -> signingConfigs.getByName("debug")
       }
     }
     debug {
       isMinifyEnabled = false
+      val debugSign = signingConfigs.getByName("debugConfig")
+      if (debugSign.storeFile?.exists() == true) {
+        signingConfig = debugSign
+      }
     }
   }
 
@@ -123,20 +163,20 @@ dependencies {
   // Offline QR Code Generation & Barcode Decoding (ZXing Core)
   implementation(libs.zxing.core)
 
-
   // Unit & Robolectric Testing
   testImplementation(libs.junit)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
+  testImplementation(platform(libs.androidx.compose.bom))
   testImplementation(libs.androidx.compose.ui.test.junit4)
 
+  // AndroidX Instrumentation & Compose UI Testing
+  androidTestImplementation(libs.androidx.junit)
+  androidTestImplementation(libs.androidx.espresso.core)
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
-  androidTestImplementation(libs.androidx.espresso.core)
-  androidTestImplementation(libs.androidx.junit)
-  androidTestImplementation(libs.androidx.runner)
-  debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
+  debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

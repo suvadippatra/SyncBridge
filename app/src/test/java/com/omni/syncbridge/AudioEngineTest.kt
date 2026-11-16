@@ -72,10 +72,10 @@ class AudioEngineTest {
         engine.setActionDelayMs(2000L)
         assertEquals(1000L, engine.state.value.actionDelayMs)
 
-        engine.setPerDeviceAcousticOffsetMs("peer-1", -250L)
-        assertEquals(-100L, engine.state.value.perDeviceOffsetsMs["peer-1"])
-        engine.setPerDeviceAcousticOffsetMs("peer-1", 250L)
-        assertEquals(100L, engine.state.value.perDeviceOffsetsMs["peer-1"])
+        engine.setPerDeviceAcousticOffsetMs("peer-1", -450L)
+        assertEquals(-300L, engine.state.value.perDeviceOffsetsMs["peer-1"])
+        engine.setPerDeviceAcousticOffsetMs("peer-1", 450L)
+        assertEquals(300L, engine.state.value.perDeviceOffsetsMs["peer-1"])
 
         engine.release()
     }
@@ -167,19 +167,22 @@ class AudioEngineTest {
         engine.setGroupMemberActive("node-receiver01", active = true)
         assertFalse(engine.state.value.mutedGroupMemberIds.contains("node-receiver01"))
 
-        // 4. Receiver invite accept/decline flow
+        // 4. Receiver invite flow: Open audio group auto-joins; Password group awaits password
         engine.handleIncomingStudioGroupInvite(
             ControlPacket.StudioGroupInvitePacket(
-                groupId = "grp-remote",
+                groupId = "grp-remote-locked",
+                groupName = "Group 11:18 AM",
                 hostDeviceId = "node-remote-host",
                 hostName = "Pixel Host",
-                streamType = StudioStreamType.LIVE_MIC
+                streamType = StudioStreamType.LIVE_MIC,
+                isPasswordProtected = true,
+                groupPassword = "1234"
             )
         )
         assertNotNull(engine.state.value.incomingGroupInvite)
-        engine.respondToStudioGroupInvite(accept = true)
+        engine.respondToStudioGroupInvite(accept = true, enteredPassword = "1234")
         assertNull(engine.state.value.incomingGroupInvite)
-        assertEquals("grp-remote", engine.state.value.activeGroupId)
+        assertEquals("grp-remote-locked", engine.state.value.activeGroupId)
 
         // 5. Verify exact seekToExactPositionMs does NOT add +10,000ms
         val seekCmd = engine.seekToExactPositionMs(24_500L)
@@ -205,10 +208,10 @@ class AudioEngineTest {
         val engine = MultiSpeakerAudioEngine(app, "node-test", routerProvider = { null })
         val player = engine.getOrCreateExoPlayer()
 
-        // At position 0ms: expected 20ms -> |0 - 20| = 20ms <= 35ms (no correction)
-        assertFalse(engine.checkAndCorrectPlayerDrift(player, expectedSyncedPos = 20L))
+        // At position 0ms: expected 15ms -> |0 - 15| = 15ms < 20ms (no correction)
+        assertFalse(engine.checkAndCorrectPlayerDrift(player, expectedSyncedPos = 15L))
 
-        // At position 0ms: expected 120ms -> |0 - 120| = 120ms > 35ms (triggers seekTo)
+        // At position 0ms: expected 120ms -> |0 - 120| = 120ms >= 20ms (triggers drift correction)
         assertTrue(engine.checkAndCorrectPlayerDrift(player, expectedSyncedPos = 120L))
         assertEquals(-120L, engine.state.value.lastDriftCorrectionMs)
 

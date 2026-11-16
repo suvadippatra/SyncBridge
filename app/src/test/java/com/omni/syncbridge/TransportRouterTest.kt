@@ -113,7 +113,7 @@ class TransportRouterTest {
     }
 
     @Test
-    fun `HandshakeHelloPacket deduplicates peerMap across Bluetooth and TCP and enforces MAX_CONNECTED_PEERS = 2`() = runTest {
+    fun `HandshakeHelloPacket deduplicates peerMap across Bluetooth and TCP and supports unlimited peers`() = runTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val router = TransportRouter(ctx)
 
@@ -167,7 +167,7 @@ class TransportRouterTest {
         )
         assertEquals(2, router.peers.value.size)
 
-        // 4. Peer 3 attempts to connect -> rejected because MAX_CONNECTED_PEERS = 2
+        // 4. Peer 3 connects -> accepted (no 2-device limit!)
         router.processIncomingPacketForTest(
             peerKey = "bt-AA:BB:CC:DD:EE:03",
             btAddress = "AA:BB:CC:DD:EE:03",
@@ -179,8 +179,8 @@ class TransportRouterTest {
             ),
             transport = TransportType.BLUETOOTH_RFCOMM
         )
-        assertEquals(MAX_CONNECTED_PEERS, router.peers.value.size)
-        assertFalse(router.peers.value.any { it.deviceId == "node-extra03" })
+        assertEquals(3, router.peers.value.size)
+        assertTrue(router.peers.value.any { it.deviceId == "node-extra03" })
 
         router.destroy()
     }

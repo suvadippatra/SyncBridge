@@ -83,3 +83,16 @@
 # ----------------------------------------------------------------------------
 -dontwarn kotlinx.coroutines.**
 -keepclassmembers class kotlinx.coroutines.** { *; }
+
+
+# ----------------------------------------------------------------------------
+# Reflected Tethering, SoftAp, VPN & Telecom System Classes (WP0)
+# ----------------------------------------------------------------------------
+-keep class android.net.TetheringManager** { *; }
+-keep class android.net.wifi.SoftApConfiguration** { *; }
+-keep class com.android.internal.telephony.ITelecomService** { *; }
+-keep class com.omni.syncbridge.SpeakerPosition** { *; }
+-keep class com.omni.syncbridge.SpeakerConfig** { *; }
+-keep class com.omni.syncbridge.StudioGroupSummary** { *; }
+-dontwarn android.net.**
+-dontwarn com.android.internal.telephony.**

@@ -19,16 +19,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /**
  * Persistent ForegroundService hosting [TransportRouter] for simultaneous Hub -> Secondary
- * multi-transport connectivity (LAN/Hotspot TCP, Wi-Fi Direct P2P, Bluetooth RFCOMM).
+ * multi-transport connectivity (LAN/Hotspot TCP, Wi-Fi Direct P2P, Bluetooth RFCOMM)
+ * and posting background Studio Open-Group Audio / Video notifications when the app UI is closed.
+ *
+ * Battery-Efficiency & Android 14+ Hardening:
+ * - Only acquires CPU [PowerManager.PARTIAL_WAKE_LOCK] and [WifiManager.WIFI_MODE_FULL_LOW_LATENCY]
+ *   when audio/video streaming or file transfers are actively running (`updateDynamicPowerLocks`),
+ *   releasing them immediately on standby so idle battery drain is near zero.
+ * - Uses `.distinctUntilChanged()` on notification updates so `NotificationManager.notify()` is never
+ *   spammed every 5 seconds during background heartbeats.
+ * - Uses safe `MEDIA_PLAYBACK | CONNECTED_DEVICE` foreground service types so Android 14/15 never
+ *   throws `SecurityException` on startup.
  */
 class HybridTransportService : Service() {
 
@@ -41,6 +54,10 @@ class HybridTransportService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var notificationUpdateJob: Job? = null
+    private var studioNotificationJob: Job? = null
+    private var powerLockMonitorJob: Job? = null
+    private var wakeLockRenewalJob: Job? = null
+    private var lastNotifiedVideoGroupId: String? = null
 
     inner class LocalBinder : Binder() {
         fun getService(): HybridTransportService = this@HybridTransportService
@@ -64,6 +81,19 @@ class HybridTransportService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_LEAVE_STUDIO_GROUP -> {
+                router.audioEngine.leaveOrCloseBroadcastGroup()
+                router.audioEngine.stopReceiverPipeline()
+                getSystemService(NotificationManager::class.java)?.cancel(STUDIO_MEDIA_NOTIFICATION_ID)
+                return START_STICKY
+            }
+
+            ACTION_MUTE_STUDIO_GROUP -> {
+                val isCurrentlyMuted = router.audioEngine.state.value.mutedGroupMemberIds.contains(router.localDeviceId)
+                router.audioEngine.setGroupMemberMuted(router.localDeviceId, !isCurrentlyMuted)
+                return START_STICKY
+            }
+
             ACTION_REQUEST_HIGH_BANDWIDTH -> {
                 router.requestHighBandwidthLink()
                 return START_STICKY
@@ -78,7 +108,6 @@ class HybridTransportService : Service() {
                 }
                 val backpackMode = intent?.getBooleanExtra(EXTRA_BACKPACK_MODE, false) ?: false
                 startForegroundWithType(buildNotification("Starting hybrid transports...", 0))
-                acquireLocks()
                 if (!router.health.value.isStarted) {
                     router.start(hubMode = hubMode, backpackMode = backpackMode)
                 } else {
@@ -87,13 +116,16 @@ class HybridTransportService : Service() {
                 }
                 _isServiceRunning.value = true
                 observeRouterForNotification()
+                observeStudioGroupForBackgroundNotifications()
+                observeActiveWorkForPowerLocks()
                 return START_STICKY
             }
         }
     }
 
     override fun onBind(intent: Intent?): IBinder {
-        if (!router.health.value.isStarted) {
+        // Only auto-start the foreground transport service if initial permission onboarding is complete!
+        if (!router.health.value.isStarted && router.settingsStore.hasCompletedPermissionOnboarding.value) {
             val defaultHub = router.settingsStore.resolveIsHubRole()
             start(applicationContext, hubMode = defaultHub)
         }
@@ -117,25 +149,184 @@ class HybridTransportService : Service() {
     private fun stopTransportEngine() {
         notificationUpdateJob?.cancel()
         notificationUpdateJob = null
+        studioNotificationJob?.cancel()
+        studioNotificationJob = null
+        powerLockMonitorJob?.cancel()
+        powerLockMonitorJob = null
+        wakeLockRenewalJob?.cancel()
+        wakeLockRenewalJob = null
         _isServiceRunning.value = false
         router.stop()
-        releaseLocks()
+        releaseAllLocks()
     }
 
     private fun observeRouterForNotification() {
         notificationUpdateJob?.cancel()
         notificationUpdateJob = serviceScope.launch {
             combine(router.peers, router.health) { peers, health ->
-                val roleLabel = if (health.isHubRole) "Hub" else "Secondary"
+                val roleLabel = when (router.settingsStore.topologyMode.value) {
+                    TopologyMode.HOST -> "Host"
+                    TopologyMode.RECEIVER -> "Receiver"
+                    TopologyMode.SIMULTANEOUS -> "Simultaneous"
+                }
                 val backpackLabel = if (health.isBackpackMode) " · Backpack" else ""
-                val summary = "$roleLabel$backpackLabel · ${peers.size} peer(s) · " +
+                val summary = "$roleLabel$backpackLabel · ${peers.size} connected · " +
                     "TCP:${health.tcpConnectedCount} BT:${health.bluetoothConnectedCount}"
                 summary to peers.size
-            }.collect { (summary, peerCount) ->
-                val mgr = getSystemService(NotificationManager::class.java)
-                mgr?.notify(NOTIFICATION_ID, buildNotification(summary, peerCount))
+            }
+                .distinctUntilChanged()
+                .collect { (summary, peerCount) ->
+                    val mgr = getSystemService(NotificationManager::class.java)
+                    mgr?.notify(NOTIFICATION_ID, buildNotification(summary, peerCount))
+                }
+        }
+    }
+
+    /**
+     * Optimizes 6hr+ Backpack Mode battery life while keeping long sessions resilient:
+     * - Holds [WifiManager.WIFI_MODE_FULL_LOW_LATENCY] ONLY while audio/video streaming, live
+     *   capture, or file transfers are actively running (so idle Backpack standby uses DTIM sleep).
+     * - Holds [PowerManager.PARTIAL_WAKE_LOCK] during active streams/transfers OR Backpack Mode
+     *   and renews it every 2 hours so sessions running 6–12+ hours never expire at 4 hours.
+     */
+    private fun observeActiveWorkForPowerLocks() {
+        powerLockMonitorJob?.cancel()
+        powerLockMonitorJob = serviceScope.launch {
+            combine(
+                router.audioEngine.state,
+                router.fileAndStreamServer.state,
+                router.health
+            ) { audio, files, health ->
+                val needsLowLatencyWifi = audio.hasActiveMediaOrStream || files.activeTransfers.isNotEmpty()
+                val needsCpuWakeLock = needsLowLatencyWifi || health.isBackpackMode
+                needsCpuWakeLock to needsLowLatencyWifi
+            }
+                .distinctUntilChanged()
+                .collect { (needsCpuWakeLock, needsLowLatencyWifi) ->
+                    if (needsCpuWakeLock) {
+                        startCpuWakeLockWithRenewal()
+                    } else {
+                        stopCpuWakeLock()
+                    }
+                    if (needsLowLatencyWifi) {
+                        acquireWifiLock()
+                    } else {
+                        releaseWifiLock()
+                    }
+                }
+        }
+    }
+
+    /**
+     * Posts background playback controls (`Mute` / `Leave`) when an Open audio group auto-plays
+     * in the background, and posts a high-priority `"Tap to open & watch"` alert when an Open
+     * video group invite arrives while the user is not watching.
+     */
+    private fun observeStudioGroupForBackgroundNotifications() {
+        studioNotificationJob?.cancel()
+        studioNotificationJob = serviceScope.launch {
+            router.audioEngine.state.collect { audio ->
+                val mgr = getSystemService(NotificationManager::class.java) ?: return@collect
+
+                // 1. Open Audio Group Auto-Receiving Notification
+                if (audio.isReceiving && !audio.activeGroupId.isNullOrBlank()) {
+                    val isMuted = audio.mutedGroupMemberIds.contains(router.localDeviceId)
+                    val groupLabel = audio.groupName.ifBlank { "Studio Audio Group" }
+                    mgr.notify(
+                        STUDIO_MEDIA_NOTIFICATION_ID,
+                        buildStudioAudioNotification(groupLabel, audio.currentMediaTitle, isMuted)
+                    )
+                } else {
+                    mgr.cancel(STUDIO_MEDIA_NOTIFICATION_ID)
+                }
+
+                // 2. Incoming Video Stream Notification ("Tap to open & watch")
+                val invite = audio.incomingGroupInvite
+                if (invite != null &&
+                    !invite.isGroupClosed &&
+                    invite.streamType == StudioStreamType.LOCAL_VIDEO &&
+                    invite.groupId != lastNotifiedVideoGroupId
+                ) {
+                    lastNotifiedVideoGroupId = invite.groupId
+                    mgr.notify(
+                        STUDIO_VIDEO_NOTIFICATION_ID,
+                        buildIncomingVideoNotification(
+                            groupName = invite.groupName.ifBlank { "Studio Video" },
+                            hostName = invite.hostName,
+                            videoTitle = invite.mediaTitle ?: "Synchronized Video Stream"
+                        )
+                    )
+                }
             }
         }
+    }
+
+    private fun buildStudioAudioNotification(
+        groupName: String,
+        mediaTitle: String?,
+        isMuted: Boolean
+    ): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            10,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val muteIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_MUTE_STUDIO_GROUP
+        }
+        val mutePi = PendingIntent.getService(
+            this,
+            11,
+            muteIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val leaveIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_LEAVE_STUDIO_GROUP
+        }
+        val leavePi = PendingIntent.getService(
+            this,
+            12,
+            leaveIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_syncbridge)
+            .setContentTitle("Playing from $groupName")
+            .setContentText(mediaTitle?.takeIf { it.isNotBlank() } ?: "Live Synchronized Audio Stream")
+            .setContentIntent(contentPi)
+            .setOngoing(true)
+            .addAction(0, if (isMuted) "Unmute" else "Mute", mutePi)
+            .addAction(0, "Leave Group", leavePi)
+            .build()
+    }
+
+    private fun buildIncomingVideoNotification(
+        groupName: String,
+        hostName: String,
+        videoTitle: String
+    ): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            20,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, MEDIA_ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_syncbridge)
+            .setContentTitle("$groupName ($hostName) is streaming video")
+            .setContentText("$videoTitle — Tap to open SyncBridge & watch")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentPi)
+            .build()
     }
 
     private fun startForegroundWithType(notification: Notification) {
@@ -149,29 +340,40 @@ class HybridTransportService : Service() {
                 } else {
                     true
                 }
-                val hasRecordAudio = androidx.core.content.ContextCompat.checkSelfPermission(
-                    this,
-                    android.Manifest.permission.RECORD_AUDIO
-                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-
                 var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                 if (hasBtConnect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                }
-                if (hasRecordAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 }
                 startForeground(NOTIFICATION_ID, notification, types)
             }.recover {
-                startForeground(NOTIFICATION_ID, notification)
+                runCatching {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                }.recover {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
 
-    private fun acquireLocks() {
+    private fun startCpuWakeLockWithRenewal() {
+        acquireCpuWakeLockOnce()
+        if (wakeLockRenewalJob?.isActive == true) return
+        wakeLockRenewalJob = serviceScope.launch {
+            while (isActive) {
+                delay(WAKE_LOCK_RENEWAL_INTERVAL_MS)
+                if (!isActive) break
+                acquireCpuWakeLockOnce()
+            }
+        }
+    }
+
+    private fun acquireCpuWakeLockOnce() {
         runCatching {
             if (wakeLock == null) {
                 val pm = getSystemService(PowerManager::class.java)
@@ -182,10 +384,21 @@ class HybridTransportService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(60 * 60 * 1000L)
-            }
+            // Refresh 4-hour safety window cleanly every 2 hours so 6hr+ sessions never drop
+            wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
         }
+    }
+
+    private fun stopCpuWakeLock() {
+        wakeLockRenewalJob?.cancel()
+        wakeLockRenewalJob = null
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+    }
+
+    private fun acquireWifiLock() {
         runCatching {
             if (wifiLock == null) {
                 val wm = applicationContext.getSystemService(WifiManager::class.java)
@@ -205,19 +418,21 @@ class HybridTransportService : Service() {
         }
     }
 
-    private fun releaseLocks() {
-        runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        }
+    private fun releaseWifiLock() {
         runCatching {
             if (wifiLock?.isHeld == true) wifiLock?.release()
         }
-        wakeLock = null
         wifiLock = null
+    }
+
+    private fun releaseAllLocks() {
+        stopCpuWakeLock()
+        releaseWifiLock()
     }
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 getString(R.string.service_notification_channel_name),
@@ -226,7 +441,16 @@ class HybridTransportService : Service() {
                 description = getString(R.string.service_notification_channel_desc)
                 setShowBadge(false)
             }
-            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+            nm.createNotificationChannel(channel)
+
+            val mediaAlertChannel = NotificationChannel(
+                MEDIA_ALERT_CHANNEL_ID,
+                "Studio Video & Stream Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alerts when a connected Host starts a video broadcast"
+            }
+            nm.createNotificationChannel(mediaAlertChannel)
         }
     }
 
@@ -263,10 +487,17 @@ class HybridTransportService : Service() {
 
     companion object {
         const val CHANNEL_ID = "syncbridge_hybrid_transport_channel"
+        const val MEDIA_ALERT_CHANNEL_ID = "syncbridge_studio_media_alert_channel"
         const val NOTIFICATION_ID = 1003
+        const val STUDIO_MEDIA_NOTIFICATION_ID = 1004
+        const val STUDIO_VIDEO_NOTIFICATION_ID = 1005
+        private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
+        private const val WAKE_LOCK_RENEWAL_INTERVAL_MS = 2 * 60 * 60 * 1000L
 
         const val ACTION_START = "com.omni.syncbridge.action.START_HYBRID_TRANSPORT"
         const val ACTION_STOP = "com.omni.syncbridge.action.STOP_HYBRID_TRANSPORT"
+        const val ACTION_LEAVE_STUDIO_GROUP = "com.omni.syncbridge.action.LEAVE_STUDIO_GROUP"
+        const val ACTION_MUTE_STUDIO_GROUP = "com.omni.syncbridge.action.MUTE_STUDIO_GROUP"
         const val ACTION_REQUEST_HIGH_BANDWIDTH = "com.omni.syncbridge.action.REQUEST_HIGH_BANDWIDTH"
 
         const val EXTRA_HUB_MODE = "extra_hub_mode"
@@ -285,10 +516,12 @@ class HybridTransportService : Service() {
                 putExtra(EXTRA_HUB_MODE, hubMode)
                 putExtra(EXTRA_BACKPACK_MODE, backpackMode)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 
@@ -296,7 +529,7 @@ class HybridTransportService : Service() {
             val intent = Intent(context, HybridTransportService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }

@@ -182,14 +182,16 @@ internal class MediaSyncExecutionHelper(
                 if (abs(player.currentPosition - command.mediaPositionMs) > MultiSpeakerAudioEngine.DRIFT_THRESHOLD_MS) {
                     player.seekTo(command.mediaPositionMs)
                 }
-                player.volume = if (groupCoordinator.isLocalMuted()) 0f else 1f
+                val cfg = groupCoordinator.getLocalSpeakerConfig(); player.volume = if (cfg.isMuted || groupCoordinator.isLocalMuted()) 0f else cfg.volume.coerceIn(0f, 1f)
                 player.play()
                 onAnchorUpdated(transport.getSyncedTimeMs(), command.mediaPositionMs)
             }
             MediaSyncAction.PAUSE -> {
                 runCatching { player.playbackParameters = PlaybackParameters.DEFAULT }
                 player.pause()
-                if (command.mediaPositionMs >= 0L) player.seekTo(command.mediaPositionMs)
+                if (command.mediaPositionMs > 0L && abs(player.currentPosition - command.mediaPositionMs) > MultiSpeakerAudioEngine.DRIFT_THRESHOLD_MS) {
+                    player.seekTo(command.mediaPositionMs)
+                }
             }
             MediaSyncAction.SEEK_TO, MediaSyncAction.SEEK,
             MediaSyncAction.SKIP_FORWARD_10S, MediaSyncAction.SKIP_BACKWARD_10S -> {

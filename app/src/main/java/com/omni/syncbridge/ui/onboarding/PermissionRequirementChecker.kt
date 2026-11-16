@@ -1,6 +1,7 @@
 package com.omni.syncbridge.ui.onboarding
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
@@ -12,8 +13,11 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.provider.Telephony
 import android.telecom.TelecomManager
+import android.telephony.SubscriptionManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.omni.syncbridge.TopologyMode
+import com.omni.syncbridge.data.SyncBridgeSettingsStore
 
 enum class PreConnectScope(val title: String) {
     CONNECT("Device Link"),
@@ -249,6 +253,35 @@ object PermissionRequirementChecker {
     fun getMissingPermissions(context: Context, scope: PreConnectScope = PreConnectScope.CONNECT): List<String> =
         evaluateMissingRequirements(context, scope).flatMap { it.runtimePermissions }.distinct()
 
+    fun getAllMissingRuntimePermissions(context: Context): List<String> = buildList {
+        PreConnectScope.entries.forEach { scope ->
+            addAll(getMissingPermissions(context, scope))
+        }
+        add(Manifest.permission.RECORD_AUDIO)
+        add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }.distinct().filter { !hasPerm(context, it) }
+
+    fun getMissingRuntimePermissionsForCapability(context: Context, capId: String): List<String> = when (capId) {
+        "bt_wifi_runtime" -> getMissingPermissions(context, PreConnectScope.CONNECT)
+        "calls_sms_runtime" -> (
+            getMissingPermissions(context, PreConnectScope.CALLS) +
+                getMissingPermissions(context, PreConnectScope.SMS)
+            ).distinct()
+        "mic_camera_runtime" -> listOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CAMERA
+        ).filter { !hasPerm(context, it) }
+        "post_notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPerm(context, Manifest.permission.POST_NOTIFICATIONS)
+        ) listOf(Manifest.permission.POST_NOTIFICATIONS) else emptyList()
+        "all_files" -> if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            getMissingPermissions(context, PreConnectScope.FILES)
+        } else emptyList()
+        else -> emptyList()
+    }
 
     fun isOnboardingStepSatisfied(context: Context, step: OnboardingStepSpec): Boolean = when {
         step.isStorageStep -> isStorageSatisfied(context)
@@ -297,6 +330,21 @@ object PermissionRequirementChecker {
         return null
     }
 
+    @SuppressLint("MissingPermission")
+    fun detectActiveSimSlotLabels(context: Context): List<String> {
+        if (!hasPerm(context, Manifest.permission.READ_PHONE_STATE)) return emptyList()
+        return runCatching {
+            val sm = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+            val subs = sm?.activeSubscriptionInfoList.orEmpty()
+            subs.sortedBy { it.simSlotIndex }.mapIndexed { idx, info ->
+                val carrier = info.displayName?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: info.carrierName?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: "Slot ${idx + 1}"
+                "SIM ${idx + 1} ($carrier)"
+            }
+        }.getOrDefault(emptyList())
+    }
+
     fun readLocalCapabilities(
         context: Context,
         hasSimCard: Boolean,
@@ -316,6 +364,11 @@ object PermissionRequirementChecker {
         val isDefaultSms = runCatching {
             Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
         }.getOrDefault(false)
+        val store = runCatching { SyncBridgeSettingsStore(context.applicationContext) }.getOrNull()
+        val allowReceiverBroadcast = store?.let {
+            it.allowReceiverStudioBroadcast.value || it.topologyMode.value == TopologyMode.SIMULTANEOUS
+        } ?: false
+        val simLabels = if (hasSimCard) detectActiveSimSlotLabels(context) else emptyList()
 
         return com.omni.syncbridge.PeerCapabilityMatrix(
             hasSimCard = hasSimCard,
@@ -328,7 +381,156 @@ object PermissionRequirementChecker {
             sessionAuthToken = sessionAuthToken,
             supports5Ghz = supports5Ghz,
             androidSdkVersion = Build.VERSION.SDK_INT,
-            canCaptureSystemAudio = canCaptureAudio
+            androidReleaseName = Build.VERSION.RELEASE ?: "8.0",
+            canCaptureSystemAudio = canCaptureAudio,
+            allowReceiverStudioBroadcast = allowReceiverBroadcast,
+            supportsDualSim = simLabels.size >= 2,
+            simSlotLabels = simLabels
         )
+    }
+
+    fun isDndPolicyGranted(context: Context): Boolean = runCatching {
+        context.getSystemService(android.app.NotificationManager::class.java)?.isNotificationPolicyAccessGranted == true
+    }.getOrDefault(false)
+
+    fun isAccessibilityServiceEnabled(context: Context): Boolean = runCatching {
+        val expected = "${context.packageName}/${com.omni.syncbridge.AutoBypassAccessibilityService::class.java.name}"
+        val shortName = "${context.packageName}/.AutoBypassAccessibilityService"
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ).orEmpty()
+        com.omni.syncbridge.AutoBypassAccessibilityService.isConnected.value ||
+            enabled.contains(expected) ||
+            enabled.contains(shortName)
+    }.getOrDefault(false)
+
+    fun buildCapabilityStatusList(context: Context): List<com.omni.syncbridge.ui.CapabilityStatus> {
+        val btOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            hasPerm(context, Manifest.permission.BLUETOOTH_SCAN) &&
+                hasPerm(context, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            hasPerm(context, Manifest.permission.BLUETOOTH)
+        }
+        val wifiOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            hasPerm(context, Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            hasPerm(context, Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val callsOk = hasPerm(context, Manifest.permission.READ_PHONE_STATE) &&
+            hasPerm(context, Manifest.permission.CALL_PHONE)
+        val smsOk = hasPerm(context, Manifest.permission.SEND_SMS) &&
+            hasPerm(context, Manifest.permission.READ_SMS)
+        val storageOk = isStorageSatisfied(context)
+        val micCamOk = hasPerm(context, Manifest.permission.RECORD_AUDIO) &&
+            hasPerm(context, Manifest.permission.CAMERA)
+        val postNotifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            hasPerm(context, Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            true
+        }
+        val notifOk = isNotificationListenerEnabled(context)
+        val batteryOk = isIgnoringBatteryOptimizations(context)
+        val dndOk = isDndPolicyGranted(context)
+        val accessibilityOk = isAccessibilityServiceEnabled(context)
+        val isDefaultDialer = runCatching {
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            telecom?.defaultDialerPackage == context.packageName
+        }.getOrDefault(false)
+
+        return buildList {
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "battery_opt",
+                    title = "Unrestricted Battery",
+                    detail = "Prevents sleep disconnects in 6hr+ Backpack",
+                    isGranted = batteryOk,
+                    isSystemSetting = true
+                )
+            )
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "bt_wifi_runtime",
+                    title = "Bluetooth & Nearby Wi-Fi",
+                    detail = "Discovers and links nearby devices",
+                    isGranted = btOk && wifiOk,
+                    isSystemSetting = false
+                )
+            )
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "calls_sms_runtime",
+                    title = "Calls, Contacts & SMS",
+                    detail = "Remote dialing, call alerts, and OTP copy",
+                    isGranted = callsOk && smsOk,
+                    isSystemSetting = false
+                )
+            )
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "all_files",
+                    title = "Wireless File Access",
+                    detail = "Browses folders and streams media",
+                    isGranted = storageOk,
+                    isSystemSetting = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                )
+            )
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "mic_camera_runtime",
+                    title = "Microphone & Camera",
+                    detail = "Live mic broadcast and QR pairing scan",
+                    isGranted = micCamOk,
+                    isSystemSetting = false
+                )
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(
+                    com.omni.syncbridge.ui.CapabilityStatus(
+                        id = "post_notifications",
+                        title = "Background Notifications",
+                        detail = "Shows transport & incoming stream alerts",
+                        isGranted = postNotifOk,
+                        isSystemSetting = false
+                    )
+                )
+            }
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "notif_listener",
+                    title = "Notification Mirroring",
+                    detail = "Forwards app alerts and caller ID",
+                    isGranted = notifOk,
+                    isSystemSetting = true
+                )
+            )
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "dnd_policy",
+                    title = "Speaker Guard DND Access",
+                    detail = "Silences ringtone & alerts in Backpack",
+                    isGranted = dndOk,
+                    isSystemSetting = true
+                )
+            )
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "accessibility",
+                    title = "Bank Guard & Accessibility",
+                    detail = "Auto-pauses capture in UPI/banking apps",
+                    isGranted = accessibilityOk,
+                    isSystemSetting = true
+                )
+            )
+            add(
+                com.omni.syncbridge.ui.CapabilityStatus(
+                    id = "default_dialer",
+                    title = "Optional Call Audio Role",
+                    detail = "Optional hardware call routing role",
+                    isGranted = isDefaultDialer,
+                    isSystemSetting = true
+                )
+            )
+        }
     }
 }

@@ -96,31 +96,54 @@ class PerPeerWorkspaceController(
         if (cleanId.isEmpty()) return
         _selectedWorkspacePeerId.value = cleanId
 
+        val peerIp = peerDevice?.ipAddress ?: savedPeer?.lastIp
+        val peerPort = if (peerDevice != null && peerDevice.httpStreamPort > 0) {
+            peerDevice.httpStreamPort
+        } else {
+            RemoteFileAndStreamServer.HTTP_PORT
+        }
+
         updateWorkspace(cleanId) { current ->
             val initialCap = peerDevice?.capabilities
                 ?: current.capabilityMatrix.copy(
-                    hasSimCard = savedPeer?.hasSimCard ?: current.capabilityMatrix.hasSimCard
+                    hasSimCard = savedPeer?.hasSimCard ?: current.capabilityMatrix.hasSimCard,
+                    androidSdkVersion = savedPeer?.androidSdkVersion ?: current.capabilityMatrix.androidSdkVersion,
+                    simSlotLabels = savedPeer?.simSlotLabels?.ifEmpty { current.capabilityMatrix.simSlotLabels }
+                        ?: current.capabilityMatrix.simSlotLabels,
+                    supportsDualSim = (savedPeer?.simSlotLabels?.size ?: 0) >= 2 || current.capabilityMatrix.supportsDualSim
                 )
             current.copy(
                 capabilityMatrix = initialCap,
+                fileState = current.fileState.copy(
+                    selectedPeerHost = peerIp ?: current.fileState.selectedPeerHost,
+                    listeningPort = peerPort,
+                    sessionAuthToken = initialCap.sessionAuthToken.ifBlank { current.fileState.sessionAuthToken }
+                ),
                 statusNote = "Workspace loaded for $cleanId"
             )
         }
 
         // Initialize personal data sync manager for this peer
-        personalDataManagerProvider()?.setActivePeerId(cleanId)
+        personalDataManagerProvider()?.let { mgr ->
+            mgr.setActivePeerId(cleanId)
+            onPersonalDataUpdated(cleanId, mgr.state.value)
+        }
 
-        // Request initial directory if peer host IP is available
-        val peerIp = peerDevice?.ipAddress
+        // Request initial directory via HTTP if peer host IP is available, or via Bluetooth fallback!
         if (!peerIp.isNullOrBlank()) {
             fileServerProvider()?.let { server ->
                 scope.launch {
-                    val port = if (peerDevice.httpStreamPort > 0) peerDevice.httpStreamPort else RemoteFileAndStreamServer.HTTP_PORT
-                    server.fetchRemoteDirectory(peerIp, port, "").onSuccess { listing ->
-                        onDirectoryListingUpdated(cleanId, listing)
+                    server.fetchRemoteDirectory(peerIp, peerPort, "").onSuccess { listing ->
+                        onDirectoryListingUpdated(cleanId, listing, peerIp, peerPort)
                     }
                 }
             }
+        } else if (peerDevice != null) {
+            routerProvider()?.sendPacket(
+                ControlPacket.BtFileListPacket(requestPath = ""),
+                targetDeviceId = cleanId,
+                preferLowPowerBt = true
+            )
         }
     }
 
@@ -128,12 +151,22 @@ class PerPeerWorkspaceController(
         _selectedWorkspacePeerId.value = null
     }
 
+    /**
+     * Fixes Bug N1: When `notif.isRemoved == true` (notification dismissed on the Host phone),
+     * removes `notifKey` from `ws.mirroredNotifications` instead of prepending a blank ghost card!
+     */
     fun onNotificationReceived(notif: ControlPacket.MirroredNotificationPacket) {
-        val peerId = notif.sourceDeviceId.trim()
-        if (peerId.isBlank()) return // strictly filter out blank IDs to avoid leaks
+        val peerId = notif.sourceDeviceId.trim().ifBlank { _selectedWorkspacePeerId.value.orEmpty() }
+        if (peerId.isBlank()) return
         updateWorkspace(peerId) { ws ->
-            val updated = listOf(notif) + ws.mirroredNotifications.filterNot { it.notifKey == notif.notifKey }
-            ws.copy(mirroredNotifications = updated)
+            if (notif.isRemoved || (notif.title.isBlank() && notif.text.isBlank())) {
+                ws.copy(
+                    mirroredNotifications = ws.mirroredNotifications.filterNot { it.notifKey == notif.notifKey }
+                )
+            } else {
+                val updated = listOf(notif) + ws.mirroredNotifications.filterNot { it.notifKey == notif.notifKey }
+                ws.copy(mirroredNotifications = updated)
+            }
         }
     }
 
@@ -150,8 +183,18 @@ class PerPeerWorkspaceController(
 
     fun onClearAllNotifications(peerId: String) {
         val cleanId = peerId.trim()
+        val currentKeys = _workspacesByPeerId.value[cleanId]?.mirroredNotifications?.map { it.notifKey }.orEmpty()
         updateWorkspace(cleanId) { ws ->
             ws.copy(mirroredNotifications = emptyList())
+        }
+        val router = routerProvider()
+        if (router != null && router.settingsStore.twoWayNotificationDismissSync.value) {
+            currentKeys.forEach { key ->
+                router.sendPacket(
+                    ControlPacket.NotificationActionCommand(notifKey = key, dismiss = true),
+                    targetDeviceId = cleanId
+                )
+            }
         }
     }
 
@@ -162,7 +205,48 @@ class PerPeerWorkspaceController(
             val resolvedCaps = peer.capabilities.let {
                 if (!it.hasSimCard && savedPeer?.hasSimCard == true) it.copy(hasSimCard = true) else it
             }
-            ws.copy(capabilityMatrix = resolvedCaps)
+            val resolvedHost = peer.ipAddress?.takeIf { it.isNotBlank() } ?: ws.fileState.selectedPeerHost
+            val resolvedPort = if (peer.httpStreamPort > 0) peer.httpStreamPort else ws.fileState.listeningPort
+            ws.copy(
+                capabilityMatrix = resolvedCaps,
+                fileState = ws.fileState.copy(
+                    selectedPeerHost = resolvedHost,
+                    listeningPort = resolvedPort,
+                    sessionAuthToken = resolvedCaps.sessionAuthToken.ifBlank { ws.fileState.sessionAuthToken }
+                )
+            )
+        }
+    }
+
+    /**
+     * Fixes FILE-2: Synchronizes live streaming URLs, download/upload progress bars, and transfer
+     * records from [RemoteFileAndStreamServer] into the active workspace's [FileExplorerUiState]
+     * so playing media or downloading files inside [DeviceWorkspaceScreen] updates the UI immediately!
+     */
+    fun onFileServerStateUpdated(serverState: FileExplorerUiState) {
+        val activeId = _selectedWorkspacePeerId.value ?: return
+        updateWorkspace(activeId) { ws ->
+            ws.copy(
+                fileState = ws.fileState.copy(
+                    isServerRunning = serverState.isServerRunning,
+                    isLoading = serverState.isLoading,
+                    isUploading = serverState.isUploading,
+                    isDownloading = serverState.isDownloading,
+                    isTransportElevating = serverState.isTransportElevating,
+                    transferProgress = serverState.transferProgress,
+                    transferLabel = serverState.transferLabel,
+                    activeStreamUrl = serverState.activeStreamUrl,
+                    activeStreamTitle = serverState.activeStreamTitle,
+                    activeStreamMimeType = serverState.activeStreamMimeType,
+                    activeVideoStreamUrl = serverState.activeVideoStreamUrl,
+                    activeVideoTitle = serverState.activeVideoTitle,
+                    lastDownloadedFilePath = serverState.lastDownloadedFilePath,
+                    lastError = serverState.lastError,
+                    transferRecords = serverState.transferRecords,
+                    requireFileAcceptConfirmation = serverState.requireFileAcceptConfirmation,
+                    statusNote = serverState.statusNote
+                )
+            )
         }
     }
 
@@ -181,17 +265,26 @@ class PerPeerWorkspaceController(
         }
     }
 
-    fun onDirectoryListingUpdated(peerId: String, listing: RemoteDirectoryListing) {
+    fun onDirectoryListingUpdated(
+        peerId: String,
+        listing: RemoteDirectoryListing,
+        peerHost: String? = null,
+        peerPort: Int? = null
+    ) {
         val cleanId = peerId.trim()
         if (cleanId.isEmpty()) return
         updateWorkspace(cleanId) { ws ->
             ws.copy(
+                isLoading = false,
                 currentDirectoryPath = listing.currentPath,
                 parentDirectoryPath = listing.parentPath,
                 directoryEntries = listing.entries,
                 storageFreeBytes = listing.freeSpaceBytes,
                 storageTotalBytes = listing.totalSpaceBytes,
                 fileState = ws.fileState.copy(
+                    isLoading = false,
+                    selectedPeerHost = peerHost ?: ws.fileState.selectedPeerHost,
+                    listeningPort = peerPort ?: ws.fileState.listeningPort,
                     currentPath = listing.currentPath,
                     parentPath = listing.parentPath,
                     entries = listing.entries,
@@ -203,21 +296,26 @@ class PerPeerWorkspaceController(
         }
     }
 
-    fun dialNumber(peerId: String, number: String) {
+    fun dialNumber(peerId: String, number: String, simSlotIndex: Int = -1) {
         val cleanId = peerId.trim()
         routerProvider()?.sendPacket(
-            ControlPacket.CallActionCommand(cmd = CallActionType.DIAL, dialNumber = number.trim()),
+            ControlPacket.CallActionCommand(
+                cmd = CallActionType.DIAL,
+                dialNumber = number.trim(),
+                simSlotIndex = simSlotIndex
+            ),
             targetDeviceId = cleanId
         )
     }
 
-    fun sendSms(peerId: String, address: String, body: String, threadId: Long? = null) {
+    fun sendSms(peerId: String, address: String, body: String, threadId: Long? = null, simSlotIndex: Int = -1) {
         val cleanId = peerId.trim()
         routerProvider()?.sendPacket(
             ControlPacket.SendSmsCommand(
                 recipient = address.trim(),
                 body = body,
-                threadId = threadId
+                threadId = threadId,
+                simSlotIndex = simSlotIndex
             ),
             targetDeviceId = cleanId
         )
@@ -226,22 +324,36 @@ class PerPeerWorkspaceController(
     fun selectSmsThread(peerId: String, threadId: Long, recipientAddress: String? = null) {
         val cleanId = peerId.trim()
         updateWorkspace(cleanId) { ws -> ws.copy(activeThreadId = threadId) }
-        val isHub = routerProvider()?.health?.value?.isHubRole ?: false
         personalDataManagerProvider()?.let { mgr ->
             mgr.setActivePeerId(cleanId)
-            mgr.loadOrRequestThreadMessages(threadId, recipientAddress, isHubRole = isHub)
+            // When inspecting a remote peer's workspace, always request thread messages from that remote peer!
+            mgr.loadOrRequestThreadMessages(threadId, recipientAddress, isHubRole = false)
         }
     }
 
     fun openDirectory(peerId: String, peerHost: String?, peerPort: Int, path: String) {
         val cleanId = peerId.trim()
-        if (peerHost.isNullOrBlank()) return
-        updateWorkspace(cleanId) { it.copy(isLoading = true) }
+        updateWorkspace(cleanId) { it.copy(isLoading = true, fileState = it.fileState.copy(isLoading = true)) }
+        if (peerHost.isNullOrBlank()) {
+            // Bluetooth fallback directory browse!
+            routerProvider()?.sendPacket(
+                ControlPacket.BtFileListPacket(requestPath = path),
+                targetDeviceId = cleanId,
+                preferLowPowerBt = true
+            )
+            return
+        }
         scope.launch {
             fileServerProvider()?.fetchRemoteDirectory(peerHost, peerPort, path)?.onSuccess { listing ->
-                onDirectoryListingUpdated(cleanId, listing)
+                onDirectoryListingUpdated(cleanId, listing, peerHost, peerPort)
             }?.onFailure { err ->
-                updateWorkspace(cleanId) { it.copy(isLoading = false, statusNote = err.message ?: "Browse failed") }
+                updateWorkspace(cleanId) {
+                    it.copy(
+                        isLoading = false,
+                        statusNote = err.message ?: "Browse failed",
+                        fileState = it.fileState.copy(isLoading = false, lastError = err.message)
+                    )
+                }
             }
         }
     }
@@ -253,15 +365,19 @@ class PerPeerWorkspaceController(
         }
     }
 
+    /**
+     * Fixes Mismatch R3: When requesting contacts, call logs, or SMS inside a remote peer's
+     * workspace (`peerId`), always request the remote peer's data (`isHubRole = false`) even
+     * when the local device is in `SIMULTANEOUS` mode!
+     */
     fun requestSync(peerId: String, scope: DataSyncScope) {
         val cleanId = peerId.trim()
-        val isHub = routerProvider()?.health?.value?.isHubRole ?: false
         personalDataManagerProvider()?.let { mgr ->
             mgr.setActivePeerId(cleanId)
             when (scope) {
-                DataSyncScope.CONTACTS -> mgr.syncOrRequestContacts(isHub)
-                DataSyncScope.CALL_HISTORY -> mgr.syncOrRequestCallHistory(isHub)
-                DataSyncScope.SMS_THREADS, DataSyncScope.GET_THREAD_MESSAGES -> mgr.syncOrRequestSmsThreads(isHub)
+                DataSyncScope.CONTACTS -> mgr.syncOrRequestContacts(isHubRole = false)
+                DataSyncScope.CALL_HISTORY -> mgr.syncOrRequestCallHistory(isHubRole = false)
+                DataSyncScope.SMS_THREADS, DataSyncScope.GET_THREAD_MESSAGES -> mgr.syncOrRequestSmsThreads(isHubRole = false)
                 DataSyncScope.ALL -> mgr.requestAllDataFromHost(DataSyncScope.ALL)
             }
         }

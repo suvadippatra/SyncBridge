@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -46,7 +47,7 @@ import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.BluetoothSearching
+import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FolderShared
@@ -67,6 +68,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -161,12 +163,10 @@ fun PermissionOnboardingScreen(
         ) {
             val isWideTablet = maxWidth >= 680.dp
 
-            // Animated Material UI Geometric Shapes Canvas Backdrop
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
 
-                // Top-left rotating Material triangle
                 rotate(degrees = triangleRotation, pivot = Offset(w * 0.16f, h * 0.18f)) {
                     val r = size.minDimension * 0.16f * pulseScale
                     val cx = w * 0.16f
@@ -187,7 +187,6 @@ fun PermissionOnboardingScreen(
                     )
                 }
 
-                // Bottom-right counter-rotating Material triangle
                 rotate(degrees = -triangleRotation * 0.8f, pivot = Offset(w * 0.85f, h * 0.78f)) {
                     val r = size.minDimension * 0.18f
                     val cx = w * 0.85f
@@ -208,7 +207,6 @@ fun PermissionOnboardingScreen(
                     )
                 }
 
-                // Top-right morphing squircle
                 rotate(degrees = triangleRotation * 0.5f, pivot = Offset(w * 0.82f, h * 0.22f)) {
                     val sqSize = size.minDimension * 0.19f * pulseScale
                     drawRoundRect(
@@ -221,7 +219,6 @@ fun PermissionOnboardingScreen(
                 }
             }
 
-            // Constrained Centered Container (optimized for both phone & landscape tablet)
             Surface(
                 shape = if (isWideTablet) RoundedCornerShape(32.dp) else RoundedCornerShape(0.dp),
                 color = if (isWideTablet) {
@@ -279,8 +276,7 @@ fun PermissionOnboardingScreen(
                         OnboardingStepCard(
                             step = step,
                             alreadyGranted = alreadyGranted,
-                            rotationDegrees = triangleRotation,
-                            pulseScale = pulseScale
+                            isActivePage = pagerState.currentPage == pageIndex
                         )
                     }
 
@@ -311,7 +307,6 @@ fun PermissionOnboardingScreen(
                             !PermissionRequirementChecker.hasPerm(context, it)
                         }
 
-                        // Pill-shaped Material 3 Primary Action Button (constrained width so never stretched)
                         Button(
                             onClick = {
                                 val settingsIntent = PermissionRequirementChecker.resolveStepSettingsIntent(context, activeStep)
@@ -367,11 +362,9 @@ fun PermissionOnboardingScreen(
 private fun OnboardingStepCard(
     step: OnboardingStepSpec,
     alreadyGranted: Boolean,
-    rotationDegrees: Float,
-    pulseScale: Float
+    isActivePage: Boolean
 ) {
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val tertiaryColor = MaterialTheme.colorScheme.tertiary
+    var showPermissionDetails by remember { mutableStateOf(false) }
 
     ElevatedCard(
         shape = RoundedCornerShape(28.dp),
@@ -391,57 +384,20 @@ private fun OnboardingStepCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Animated Material Shape Hero Emblem (Rotating Polygon + Squircle Halo)
-            Box(
-                modifier = Modifier.size(104.dp),
-                contentAlignment = Alignment.Center
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = if (alreadyGranted) MaterialTheme.colorScheme.tertiaryContainer
+                else MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(64.dp)
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val cx = size.width / 2f
-                    val cy = size.height / 2f
-                    val r = size.minDimension * 0.44f * pulseScale
-                    rotate(degrees = rotationDegrees, pivot = Offset(cx, cy)) {
-                        val tri = Path().apply {
-                            for (i in 0..2) {
-                                val a = Math.toRadians((i * 120.0) - 90.0)
-                                val x = cx + (r * cos(a)).toFloat()
-                                val y = cy + (r * sin(a)).toFloat()
-                                if (i == 0) moveTo(x, y) else lineTo(x, y)
-                            }
-                            close()
-                        }
-                        drawPath(
-                            path = tri,
-                            color = (if (alreadyGranted) tertiaryColor else primaryColor).copy(alpha = 0.25f),
-                            style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                        )
-                    }
-                    rotate(degrees = -rotationDegrees * 0.7f, pivot = Offset(cx, cy)) {
-                        drawRoundRect(
-                            color = primaryColor.copy(alpha = 0.16f),
-                            topLeft = Offset(cx - r * 0.78f, cy - r * 0.78f),
-                            size = Size(r * 1.56f, r * 1.56f),
-                            cornerRadius = CornerRadius(20.dp.toPx(), 20.dp.toPx()),
-                            style = Stroke(width = 2.5.dp.toPx())
-                        )
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = if (alreadyGranted) MaterialTheme.colorScheme.tertiaryContainer
-                    else MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.size(64.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (alreadyGranted) Icons.Default.CheckCircle else iconForStep(step.id),
-                            contentDescription = step.title,
-                            tint = if (alreadyGranted) MaterialTheme.colorScheme.onTertiaryContainer
-                            else MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(32.dp)
-                        )
-                    }
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (alreadyGranted) Icons.Default.CheckCircle else iconForStep(step.id),
+                        contentDescription = step.title,
+                        tint = if (alreadyGranted) MaterialTheme.colorScheme.onTertiaryContainer
+                        else MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(32.dp)
+                    )
                 }
             }
 
@@ -459,34 +415,45 @@ private fun OnboardingStepCard(
                 textAlign = TextAlign.Center
             )
 
-            // Interactive Animated Visual Flow Sketch for Calls / SMS / Discovery
-            OnboardingVisualFlowSketch(
+            // Unique Step-Specific Animated Story Scene (WP2)
+            OnboardingScene(
                 stepId = step.id,
-                pulseScale = pulseScale
+                isActive = isActivePage
             )
 
-            // Material Shape Permission Badges (Cut/Pill geometric shapes instead of flat rectangles)
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            TextButton(
+                onClick = { showPermissionDetails = !showPermissionDetails },
+                shape = RoundedCornerShape(999.dp)
             ) {
-                step.badgeLabels.forEachIndexed { index, badge ->
-                    val badgeShape = if (index % 2 == 0) {
-                        RoundedCornerShape(999.dp)
-                    } else {
-                        CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp, topEnd = 4.dp, bottomStart = 4.dp)
-                    }
-                    Surface(
-                        shape = badgeShape,
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                    ) {
-                        Text(
-                            text = badge,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
+                Text(
+                    text = if (showPermissionDetails) "Hide Details ▴" else "Details ▸",
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+
+            AnimatedVisibility(visible = showPermissionDetails) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    step.badgeLabels.forEachIndexed { index, badge ->
+                        val badgeShape = if (index % 2 == 0) {
+                            RoundedCornerShape(999.dp)
+                        } else {
+                            CutCornerShape(topStart = 10.dp, bottomEnd = 10.dp, topEnd = 4.dp, bottomStart = 4.dp)
+                        }
+                        Surface(
+                            shape = badgeShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                        ) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -505,84 +472,6 @@ private fun OnboardingStepCard(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun OnboardingVisualFlowSketch(
-    stepId: String,
-    pulseScale: Float
-) {
-    val primary = MaterialTheme.colorScheme.primary
-    val tertiary = MaterialTheme.colorScheme.tertiary
-    val outline = MaterialTheme.colorScheme.outline
-
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(68.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = when (stepId) {
-                    "calls_contacts" -> "SIM Phone"
-                    "sms_otp" -> "SIM SMS / OTP"
-                    "storage_files" -> "Host Storage"
-                    else -> "Host Device"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = primary
-            )
-
-            Canvas(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(36.dp)
-                    .padding(horizontal = 10.dp)
-            ) {
-                val midY = size.height / 2f
-                drawLine(
-                    color = outline.copy(alpha = 0.35f),
-                    start = Offset(0f, midY),
-                    end = Offset(size.width, midY),
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                // Animated signal nodes traveling across the bridge
-                val dotPos = ((pulseScale - 0.88f) / 0.24f).coerceIn(0f, 1f)
-                drawCircle(
-                    color = primary,
-                    radius = 5.dp.toPx(),
-                    center = Offset(size.width * dotPos, midY)
-                )
-                drawCircle(
-                    color = tertiary,
-                    radius = 4.dp.toPx(),
-                    center = Offset(size.width * (1f - dotPos), midY)
-                )
-            }
-
-            Text(
-                text = when (stepId) {
-                    "calls_contacts" -> "Dial & Answer Here"
-                    "sms_otp" -> "Instant Reply & Copy"
-                    "storage_files" -> "HTTP 206 Stream"
-                    else -> "Tablet / Companion"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = tertiary
-            )
         }
     }
 }
@@ -674,7 +563,7 @@ fun PreConnectPermissionSheet(
 }
 
 private fun iconForStep(id: String): ImageVector = when (id) {
-    "bluetooth_wifi" -> Icons.Default.BluetoothSearching
+    "bluetooth_wifi" -> Icons.AutoMirrored.Filled.BluetoothSearching
     "calls_contacts" -> Icons.Default.Call
     "sms_otp" -> Icons.Default.Sms
     "storage_files" -> Icons.Default.FolderShared
