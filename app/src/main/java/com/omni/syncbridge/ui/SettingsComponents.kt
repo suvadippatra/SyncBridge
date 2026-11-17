@@ -225,12 +225,12 @@ fun ConnectionAndRoleCategoryCard(
                 )
             }
 
+            val effectiveRole = if (topologyMode == TopologyMode.SIMULTANEOUS) TopologyMode.HOST else topologyMode
             SettingsPopupMenuRow(
                 title = "Device Role",
-                selectedValue = topologyMode,
-                selectedLabel = topologyMode.label,
+                selectedValue = effectiveRole,
+                selectedLabel = effectiveRole.label,
                 options = listOf(
-                    TopologyMode.SIMULTANEOUS to "Simultaneous (Host + Receiver)",
                     TopologyMode.HOST to "Host (Shares SIM & Media)",
                     TopologyMode.RECEIVER to "Receiver (Companion)"
                 ),

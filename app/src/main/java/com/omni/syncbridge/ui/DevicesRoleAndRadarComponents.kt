@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,19 +27,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.TabletMac
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +61,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.omni.syncbridge.BtConnectionStatus
+import com.omni.syncbridge.DiscoveredBtDevice
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.TransportType
@@ -119,8 +126,9 @@ fun InteractiveRoleSelectorCard(
                         MaterialTheme.colorScheme.secondaryContainer
                     }
                 ) {
+                    val displayRoleLabel = if (selectedMode == TopologyMode.SIMULTANEOUS) TopologyMode.HOST.label else selectedMode.label
                     Text(
-                        text = if (roleConfirmedForSearch) "${selectedMode.label} Ready" else "Tap Role to Start",
+                        text = if (roleConfirmedForSearch) "$displayRoleLabel Ready" else "Tap Role to Start",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = if (roleConfirmedForSearch) {
@@ -133,12 +141,14 @@ fun InteractiveRoleSelectorCard(
                 }
             }
 
+            val visibleRoles = remember { listOf(TopologyMode.HOST, TopologyMode.RECEIVER) }
+            val effectiveSelectedMode = if (selectedMode == TopologyMode.SIMULTANEOUS) TopologyMode.HOST else selectedMode
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                TopologyMode.entries.forEach { mode ->
-                    val isSelected = selectedMode == mode
+                visibleRoles.forEach { mode ->
+                    val isSelected = effectiveSelectedMode == mode
                     val cardShape = when (mode) {
                         TopologyMode.HOST -> RoundedCornerShape(topStart = 26.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 26.dp)
                         TopologyMode.RECEIVER -> RoundedCornerShape(24.dp)
@@ -494,12 +504,16 @@ fun HeroDiscoveryAndLinkCard(
     activeTransport: TransportType,
     isScanning: Boolean,
     isConnecting: Boolean = false,
-    topologyMode: TopologyMode = TopologyMode.SIMULTANEOUS,
+    topologyMode: TopologyMode = TopologyMode.HOST,
     roleConfirmed: Boolean = true,
-    powerTier: PowerTierState = PowerTierState.ACTIVE
+    powerTier: PowerTierState = PowerTierState.ACTIVE,
+    discoveredBtDevices: List<DiscoveredBtDevice> = emptyList(),
+    discoveredLanPeers: List<com.omni.syncbridge.DiscoveredLanPeer> = emptyList(),
+    onConnectBt: (String) -> Unit = {},
+    onConnectLan: (com.omni.syncbridge.DiscoveredLanPeer) -> Unit = {}
 ) {
-    // Only render the radar animation while actively searching or connecting!
-    AnimatedVisibility(visible = isScanning || isConnecting) {
+    val totalDiscovered = discoveredBtDevices.size + discoveredLanPeers.size
+    AnimatedVisibility(visible = isScanning || isConnecting || totalDiscovered > 0) {
         val infiniteTransition = rememberInfiniteTransition(label = "hero_radar_transition")
         val radarPhase by infiniteTransition.animateFloat(
             initialValue = 0f,
@@ -542,15 +556,16 @@ fun HeroDiscoveryAndLinkCard(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(92.dp),
+                        .height(104.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     ConnectionStateCanvas(
                         activeTransport = activeTransport,
-                        isScanning = isScanning,
+                        isScanning = isScanning || totalDiscovered > 0,
                         primaryPeer = primaryPeer,
                         radarPhase = radarPhase,
                         linkPulse = linkPulse,
+                        discoveredCount = totalDiscovered,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -640,6 +655,7 @@ fun HeroDiscoveryAndLinkCard(
                     color = when {
                         isEcoMode && primaryPeer != null -> Color(0xFFE8F5E9)
                         primaryPeer != null -> MaterialTheme.colorScheme.primaryContainer
+                        totalDiscovered > 0 -> MaterialTheme.colorScheme.secondaryContainer
                         else -> MaterialTheme.colorScheme.surfaceVariant
                     }
                 ) {
@@ -660,11 +676,11 @@ fun HeroDiscoveryAndLinkCard(
                             text = when {
                                 isEcoMode && primaryPeer != null -> "Connected (Eco Keep-Alive) · ${primaryPeer.deviceName}"
                                 primaryPeer != null -> "${badgeForTransport(activeTransport)} · Linked to ${primaryPeer.customAliasName ?: primaryPeer.deviceName}"
-                                                                isConnecting -> "Connecting to Selected Device..."
+                                isConnecting -> "Connecting to Selected Device..."
+                                totalDiscovered > 0 -> "Radar Found $totalDiscovered Nearby Device(s) — Tap Below to Connect"
                                 else -> when (topologyMode) {
                                     TopologyMode.RECEIVER -> "Radar Scanning for Host Devices..."
-                                    TopologyMode.HOST -> "Radar Scanning for Receiver Devices..."
-                                    TopologyMode.SIMULTANEOUS -> "Radar Scanning for Nearby Devices..."
+                                    TopologyMode.HOST, TopologyMode.SIMULTANEOUS -> "Radar Scanning for Nearby Devices..."
                                 }
                             },
                             style = MaterialTheme.typography.labelMedium,
@@ -672,9 +688,131 @@ fun HeroDiscoveryAndLinkCard(
                             color = when {
                                 isEcoMode && primaryPeer != null -> Color(0xFF1B5E20)
                                 primaryPeer != null -> MaterialTheme.colorScheme.onPrimaryContainer
+                                totalDiscovered > 0 -> MaterialTheme.colorScheme.onSecondaryContainer
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         )
+                    }
+                }
+
+                if (totalDiscovered > 0) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        discoveredLanPeers.take(4).forEach { lanPeer ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { onConnectLan(lanPeer) }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Wifi,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = lanPeer.deviceName,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${lanPeer.topologyMode.label} · ${lanPeer.host}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { onConnectLan(lanPeer) },
+                                        shape = RoundedCornerShape(999.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(34.dp)
+                                    ) {
+                                        Text("Connect", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                        }
+                        discoveredBtDevices.take(5).forEach { bt ->
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { onConnectBt(bt.macAddress) }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Bluetooth,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = bt.name,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (bt.isPaired) "Paired Bluetooth · ${bt.macAddress}" else "Nearby Bluetooth · ${bt.macAddress}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { onConnectBt(bt.macAddress) },
+                                        shape = RoundedCornerShape(999.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(34.dp)
+                                    ) {
+                                        Text(
+                                            text = when (bt.connectionStatus) {
+                                                BtConnectionStatus.CONNECTING -> "Linking..."
+                                                BtConnectionStatus.CONNECTED -> "Linked"
+                                                else -> "Connect"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -689,6 +827,7 @@ fun ConnectionStateCanvas(
     primaryPeer: PeerDeviceState?,
     radarPhase: Float,
     linkPulse: Float,
+    discoveredCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val sonarBlue = Color(0xFF2979FF)
@@ -718,6 +857,23 @@ fun ConnectionStateCanvas(
                         end = Offset(center.x, center.y - maxRadius),
                         strokeWidth = 2.5.dp.toPx(),
                         cap = StrokeCap.Round
+                    )
+                }
+                val blipCount = discoveredCount.coerceIn(0, 6)
+                for (idx in 0 until blipCount) {
+                    val angleRad = ((idx * 60f + 35f) * Math.PI / 180.0)
+                    val dist = maxRadius * (0.58f + (idx % 2) * 0.24f)
+                    val bx = center.x + (kotlin.math.cos(angleRad) * dist).toFloat()
+                    val by = center.y + (kotlin.math.sin(angleRad) * dist).toFloat()
+                    drawCircle(
+                        color = emeraldWave.copy(alpha = 0.35f),
+                        radius = 8.dp.toPx(),
+                        center = Offset(bx, by)
+                    )
+                    drawCircle(
+                        color = emeraldWave,
+                        radius = 4.dp.toPx(),
+                        center = Offset(bx, by)
                     )
                 }
             }

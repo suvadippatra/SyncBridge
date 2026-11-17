@@ -324,7 +324,7 @@ fun CommsHubScreen(
             ModalBottomSheet(onDismissRequest = { showNewMessageDialog = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("New SMS Conversation", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    OutlinedTextField(value = newMessageRecipient, onValueChange = { newMessageRecipient = it }, label = { Text("Recipient Phone Number") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("new_sms_recipient_input"))
+                    OutlinedTextField(value = newMessageRecipient, onValueChange = { newMessageRecipient = it }, label = { Text("Recipient Phone Number") }, singleLine = true, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth().testTag("new_sms_recipient_input"))
                     Button(onClick = {
                         if (newMessageRecipient.isNotBlank()) {
                             val target = newMessageRecipient.trim()

@@ -114,8 +114,8 @@ fun OverviewScreen(
 ) {
     var isScanningTriggered by remember { mutableStateOf(false) }
     var rolePromptWarning by remember { mutableStateOf(false) }
-    var roleConfirmedForSearch by remember(connectedPeers.isNotEmpty()) {
-        mutableStateOf(connectedPeers.isNotEmpty())
+    var roleConfirmedForSearch by remember {
+        mutableStateOf(true)
     }
     var sheetTargetDevice by remember { mutableStateOf<MergedPeerDevice?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -241,8 +241,12 @@ fun OverviewScreen(
             )
         }
 
-        // Step 3: Radar Scanning Animation ONLY when actively scanning or connecting
-        if (isScanningTriggered || isAnyConnecting) {
+        val availableBtDevices = uiState.discoveredBtDevices.filter {
+            it.deviceClass != BtDeviceClassIcon.AUDIO || it.connectionStatus != BtConnectionStatus.DISCONNECTED
+        }
+
+        // Step 3: Radar Scanning Animation & Live Discovered Peers Card
+        if (isScanningTriggered || isAnyConnecting || availableBtDevices.isNotEmpty() || uiState.discoveredLanPeers.isNotEmpty()) {
             item {
                 HeroDiscoveryAndLinkCard(
                     localNode = uiState.localNode,
@@ -253,7 +257,11 @@ fun OverviewScreen(
                     isConnecting = isAnyConnecting,
                     topologyMode = uiState.topologyMode,
                     roleConfirmed = roleConfirmedForSearch,
-                    powerTier = uiState.transportHealth.powerTier
+                    powerTier = uiState.transportHealth.powerTier,
+                    discoveredBtDevices = availableBtDevices,
+                    discoveredLanPeers = uiState.discoveredLanPeers,
+                    onConnectBt = onConnectBluetoothDevice,
+                    onConnectLan = onConnectLanPeer
                 )
             }
         }
@@ -345,16 +353,11 @@ fun OverviewScreen(
             }
         }
 
-        // Nearby Available Devices (Role-Filtered Wi-Fi/LAN + Phone/Tablet Bluetooth)
-        val availableBtDevices = uiState.discoveredBtDevices.filter {
-            it.deviceClass != BtDeviceClassIcon.AUDIO || it.connectionStatus != BtConnectionStatus.DISCONNECTED
-        }
-        if (roleConfirmedForSearch && (uiState.discoveredLanPeers.isNotEmpty() || availableBtDevices.isNotEmpty())) {
+        if (uiState.discoveredLanPeers.isNotEmpty() || availableBtDevices.isNotEmpty()) {
             item {
                 val targetRoleTitle = when (uiState.topologyMode) {
                     TopologyMode.RECEIVER -> "Available Hosts"
-                    TopologyMode.HOST -> "Available Receivers"
-                    TopologyMode.SIMULTANEOUS -> "Nearby Available Devices"
+                    TopologyMode.HOST, TopologyMode.SIMULTANEOUS -> "Available Nearby Devices"
                 }
                 Text(
                     text = targetRoleTitle,

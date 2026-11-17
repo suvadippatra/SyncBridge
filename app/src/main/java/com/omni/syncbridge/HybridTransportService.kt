@@ -213,7 +213,8 @@ class HybridTransportService : Service() {
                 router.health
             ) { audio, files, health ->
                 val needsLowLatencyWifi = audio.hasActiveMediaOrStream || files.activeTransfers.isNotEmpty()
-                val needsCpuWakeLock = needsLowLatencyWifi || health.isBackpackMode
+                val hasActivePeers = health.bluetoothConnectedCount > 0 || health.tcpConnectedCount > 0
+                val needsCpuWakeLock = needsLowLatencyWifi || health.isBackpackMode || hasActivePeers
                 needsCpuWakeLock to needsLowLatencyWifi
             }
                 .distinctUntilChanged()

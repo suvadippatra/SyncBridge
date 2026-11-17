@@ -84,6 +84,23 @@ class TelecomAndTruecallerBridge(
     private var dtmfToneGenerator: ToneGenerator? = null
     private val dtmfLock = Any()
 
+    private var phoneStateReceiverRegistered = false
+    private val phoneStateReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            val stateStr = intent.getStringExtra(android.telephony.TelephonyManager.EXTRA_STATE)
+            if (stateStr == android.telephony.TelephonyManager.EXTRA_STATE_IDLE) {
+                _state.value.activeCall?.let { cur ->
+                    handleLocalTelecomCallUpdate(
+                        callId = cur.callId,
+                        callState = CallSyncState.DISCONNECTED,
+                        phoneNumber = cur.phoneNumber
+                    )
+                }
+            }
+        }
+    }
+
     fun start() {
         BridgeInCallService.onCallSnapshotCallback = { packet ->
             handleLocalTelecomCallUpdate(
@@ -108,6 +125,18 @@ class TelecomAndTruecallerBridge(
             }
         }
 
+        if (!phoneStateReceiverRegistered) {
+            runCatching {
+                val filter = android.content.IntentFilter(android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(phoneStateReceiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    context.registerReceiver(phoneStateReceiver, filter)
+                }
+                phoneStateReceiverRegistered = true
+            }
+        }
+
         if (harvestCollectorJob?.isActive != true) {
             harvestCollectorJob = scope.launch {
                 CallNotificationListener.harvestEvents.collect { event ->
@@ -121,6 +150,10 @@ class TelecomAndTruecallerBridge(
         BridgeInCallService.onCallSnapshotCallback = null
         CallNotificationListener.onEventCallback = null
         CallNotificationListener.onCallEndedCallback = null
+        if (phoneStateReceiverRegistered) {
+            runCatching { context.unregisterReceiver(phoneStateReceiver) }
+            phoneStateReceiverRegistered = false
+        }
         harvestCollectorJob?.cancel()
         harvestCollectorJob = null
         stopDurationTicker()
@@ -369,20 +402,25 @@ class TelecomAndTruecallerBridge(
             CallActionType.REJECT, CallActionType.HANGUP -> {
                 val activeInCall = BridgeInCallService.currentPrimaryCall
                 val ended = runCatching {
-                    when {
-                        activeInCall != null -> {
-                            if (activeInCall.state == Call.STATE_RINGING) {
-                                activeInCall.reject(false, null)
-                            } else {
-                                activeInCall.disconnect()
-                            }
-                            true
+                    if (activeInCall != null) {
+                        if (activeInCall.state == Call.STATE_RINGING) {
+                            activeInCall.reject(false, null)
+                        } else {
+                            activeInCall.disconnect()
                         }
-                        CallNotificationListener.triggerCachedDialerHangup() -> true
-                        hasPermission(Manifest.permission.ANSWER_PHONE_CALLS) || Build.VERSION.SDK_INT < Build.VERSION_CODES.P -> {
+                        true
+                    } else {
+                        val telecomEnded = if (hasPermission(Manifest.permission.ANSWER_PHONE_CALLS) || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
                             endCallCompat(telecomManager)
+                        } else {
+                            false
                         }
-                        else -> false
+                        val notifEnded = if (!telecomEnded) {
+                            CallNotificationListener.triggerCachedDialerHangup()
+                        } else {
+                            false
+                        }
+                        telecomEnded || notifEnded
                     }
                 }.getOrDefault(false)
 
@@ -405,7 +443,12 @@ class TelecomAndTruecallerBridge(
             }
 
             CallActionType.HOLD -> {
-                runCatching { BridgeInCallService.currentPrimaryCall?.hold() }
+                val primaryCall = BridgeInCallService.currentPrimaryCall
+                if (primaryCall != null) {
+                    runCatching { primaryCall.hold() }
+                } else {
+                    CallNotificationListener.triggerCachedDialerHold()
+                }
                 durationTickerJob?.cancel()
                 durationTickerJob = null
                 _state.value = _state.value.copy(
@@ -424,7 +467,12 @@ class TelecomAndTruecallerBridge(
             }
 
             CallActionType.UNHOLD -> {
-                runCatching { BridgeInCallService.currentPrimaryCall?.unhold() }
+                val primaryCall = BridgeInCallService.currentPrimaryCall
+                if (primaryCall != null) {
+                    runCatching { primaryCall.unhold() }
+                } else {
+                    CallNotificationListener.triggerCachedDialerHold()
+                }
                 _state.value = _state.value.copy(
                     isOnHold = false,
                     lastControlStatus = "Call resumed"
@@ -928,8 +976,18 @@ class TelecomAndTruecallerBridge(
 
     fun setMicrophoneMuted(muted: Boolean) {
         runCatching {
-            BridgeInCallService.activeInstance?.setMuted(muted)
-            audioManager?.isMicrophoneMute = muted
+            val activeInCall = BridgeInCallService.activeInstance
+            if (activeInCall != null) {
+                activeInCall.setMuted(muted)
+            } else {
+                CallNotificationListener.triggerCachedDialerMute()
+            }
+            audioManager?.let { am ->
+                if (am.mode != AudioManager.MODE_IN_CALL && am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+                am.isMicrophoneMute = muted
+            }
         }
         _state.value = _state.value.copy(
             isMuted = muted,

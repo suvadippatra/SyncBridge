@@ -122,10 +122,15 @@ class TransportRouter(
     private val localHandshakeFactory: () -> ControlPacket.HandshakeHelloPacket = {
         val (hasSim, _) = signalMonitor.readLocalCellularTelemetry()
         val caps = getOrRefreshLocalCapabilities(hasSim = hasSim, forceRefresh = true)
+        val effectiveRole = when (val mode = settingsStore.topologyMode.value) {
+            TopologyMode.SIMULTANEOUS -> if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
+            else -> mode
+        }
         ControlPacket.HandshakeHelloPacket(
             deviceId = localDeviceId,
             deviceName = localDeviceName,
             isTablet = settingsStore.deviceFormFactor.value == DeviceFormFactor.TABLET,
+            topologyMode = effectiveRole,
             capabilities = caps
         )
     }
@@ -166,6 +171,7 @@ class TransportRouter(
         context = context,
         onGroupReady = { isGroupOwner, groupOwnerIp ->
             if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+            ensureFileServerStarted()
             internetProxyServer.start()
             if (!isGroupOwner && groupOwnerIp.isNotBlank()) {
                 lanTransport.connectToHost(groupOwnerIp, LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT)
@@ -177,7 +183,6 @@ class TransportRouter(
             }
             refreshHealthInternal(if (isGroupOwner) "Wi-Fi Direct Group Owner ($groupOwnerIp)" else "Wi-Fi Direct Client -> $groupOwnerIp")
             if (fileAndStreamServer.state.value.isTransportElevating) {
-                ensureFileServerStarted()
                 fileAndStreamServer.onFileExplorerOpened(_peers.value, _health.value)
             }
         },
@@ -312,11 +317,18 @@ class TransportRouter(
             authorizedPeerIpsProvider = {
                 val liveIps = peerMap.values.mapNotNull { it.ipAddress }
                 val savedIps = settingsStore.savedPeers.value.mapNotNull { it.lastIp }
-                (liveIps + savedIps).toSet()
+                val activeTcpIps = lanTransport.connectedRemoteIps()
+                (liveIps + savedIps + activeTcpIps).toSet()
             },
             requireUserApprovalProvider = { settingsStore.requireFileAcceptConfirmation.value }
         ).apply {
             quickShareResolver = { token -> clipboardAndQuickShareManager.resolveQuickShareToken(token) }
+            peerTokenResolver = { targetIp ->
+                peerMap.values.firstOrNull { it.ipAddress == targetIp }?.capabilities?.sessionAuthToken?.takeIf { it.isNotBlank() }
+                    ?: settingsStore.savedPeers.value.firstOrNull { it.lastIp == targetIp }?.sessionAuthToken?.takeIf { it.isNotBlank() }
+                    ?: peerMap.values.firstOrNull { it.capabilities.sessionAuthToken.isNotBlank() }?.capabilities?.sessionAuthToken
+                    ?: settingsStore.savedPeers.value.firstOrNull { it.sessionAuthToken.isNotBlank() }?.sessionAuthToken
+            }
         }
     }
 
@@ -474,6 +486,7 @@ class TransportRouter(
         if (!lanTransport.isRunning) {
             lanTransport.start(_health.value.isHubRole, settingsStore.topologyMode.value)
         }
+        ensureFileServerStarted()
         lanTransport.connectToHost(peer.host, peer.tcpPort, expectedPeerId = peer.deviceId)
         refreshHealthInternal("Connecting to ${peer.deviceName} (${peer.host})...")
     }
@@ -511,10 +524,17 @@ class TransportRouter(
             packet is ControlPacket.HotspotWakeCommand ||
             packet is ControlPacket.HotspotPasswordRequestPacket ||
             packet is ControlPacket.HotspotPasswordResponsePacket
-        val sent = if (forceBt) {
+        var sent = if (forceBt) {
             bluetoothTransport.sendPacket(targetDeviceId, packet) || lanTransport.sendPacket(targetDeviceId, packet)
         } else {
             lanTransport.sendPacket(targetDeviceId, packet) || bluetoothTransport.sendPacket(targetDeviceId, packet)
+        }
+        if (!sent && !targetDeviceId.isNullOrBlank()) {
+            sent = if (forceBt) {
+                bluetoothTransport.sendPacket(null, packet) || lanTransport.sendPacket(null, packet)
+            } else {
+                lanTransport.sendPacket(null, packet) || bluetoothTransport.sendPacket(null, packet)
+            }
         }
         if (sent) txPacketCounter.incrementAndGet()
         return sent
@@ -617,6 +637,7 @@ class TransportRouter(
 
     fun prepareWifiDirectQrGroup(onUpdated: (ControlPacket.QrPairingPayload) -> Unit = {}) {
         if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+        ensureFileServerStarted()
         lanTransport.broadcastDiscoveryBeaconOnce()
         internetProxyServer.start()
         wifiDirectTransport.start()
@@ -641,10 +662,12 @@ class TransportRouter(
                 savedHotspotSsid = payload.wifiDirectSsid.ifBlank { existingSaved?.savedHotspotSsid },
                 savedHotspotPassword = payload.wifiDirectPassphrase.ifBlank { existingSaved?.savedHotspotPassword },
                 hasSimCard = payload.hasSimCard || (existingSaved?.hasSimCard == true),
+                topologyMode = payload.topologyMode,
                 sessionAuthToken = payload.sessionAuthToken.ifBlank { existingSaved?.sessionAuthToken.orEmpty() }
             )
         )
         if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+        ensureFileServerStarted()
         internetProxyServer.start()
 
         scope.launch {
@@ -676,6 +699,7 @@ class TransportRouter(
 
     fun connectSavedPeerByIp(peerId: String, ipAddress: String) {
         if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
+        ensureFileServerStarted()
         lanTransport.broadcastDiscoveryBeaconOnce()
         lanTransport.connectToHost(
             host = ipAddress,
@@ -785,6 +809,10 @@ class TransportRouter(
         val firstBtPeer = bluetoothTransport.connectedControlPeers().firstOrNull()
         val sig = signalMonitor.readLocalSignalSnapshot(firstBtPeer)
         val caps = getOrRefreshLocalCapabilities(hasSim = sig.hasSimCard)
+        val effectiveRole = when (val mode = settingsStore.topologyMode.value) {
+            TopologyMode.SIMULTANEOUS -> if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
+            else -> mode
+        }
         return PeerDeviceState(
             deviceId = localDeviceId,
             deviceName = localDeviceName,
@@ -804,6 +832,7 @@ class TransportRouter(
             cellularSignalBars = sig.cellularSignalBars,
             wifiSignalPercent = sig.wifiSignalPercent,
             btSignalPercent = sig.btSignalPercent,
+            topologyMode = effectiveRole,
             capabilities = caps
         )
     }

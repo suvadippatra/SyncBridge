@@ -113,7 +113,7 @@ class LanDiscoveryAndTcpTransport(
         val isInbound: Boolean,
         val socket: Socket,
         val writer: BufferedWriter,
-        val readerJob: Job,
+        @Volatile var readerJob: Job? = null,
         @Volatile var isAuthenticated: Boolean = false
     ) {
         private val writeLock = Any()
@@ -130,7 +130,7 @@ class LanDiscoveryAndTcpTransport(
         }
 
         fun close() {
-            readerJob.cancel()
+            readerJob?.cancel()
             runCatching { writer.close() }
             runCatching { socket.close() }
         }
@@ -262,9 +262,14 @@ class LanDiscoveryAndTcpTransport(
     fun sendPacket(targetPeerId: String?, packet: ControlPacket): Boolean {
         val raw = PacketCodec.encodePacket(packet)
         if (targetPeerId != null) {
-            val conn = activeConnections[targetPeerId] ?: return false
+            val conn = activeConnections[targetPeerId]
+                ?: activeConnections.values.firstOrNull {
+                    it.peerId == targetPeerId || it.remoteIp == targetPeerId.removePrefix("lan-")
+                }
+                ?: (if (activeConnections.size == 1) activeConnections.values.firstOrNull() else null)
+                ?: return false
             val sent = conn.sendLine(raw)
-            if (!sent) removeConnection(targetPeerId, expectedConn = conn)
+            if (!sent) removeConnection(conn.peerId, expectedConn = conn)
             return sent
         }
         if (activeConnections.isEmpty()) return false
@@ -281,9 +286,15 @@ class LanDiscoveryAndTcpTransport(
 
     fun connectedPeerIds(): Set<String> = activeConnections.keys.toSet()
 
+    fun connectedRemoteIps(): Set<String> =
+        activeConnections.values.mapNotNull { conn ->
+            conn.remoteIp.takeIf { it.isNotBlank() && !it.startsWith("lan-") }
+        }.toSet()
+
     fun activeConnectionCount(): Int = activeConnections.size
 
-    fun hasPeer(peerId: String): Boolean = activeConnections.containsKey(peerId)
+    fun hasPeer(peerId: String): Boolean = activeConnections.containsKey(peerId) ||
+        activeConnections.values.any { it.peerId == peerId || it.remoteIp == peerId.removePrefix("lan-") }
 
     fun disconnectPeer(peerIdOrIp: String) {
         activeConnections.remove(peerIdOrIp)?.close()
@@ -330,15 +341,16 @@ class LanDiscoveryAndTcpTransport(
         val writer = BufferedWriter(OutputStreamWriter(socket.outputStream, StandardCharsets.UTF_8))
         val reader = BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8))
 
-        localHandshakeProvider?.invoke()?.let { hello ->
-            runCatching {
-                writer.write(PacketCodec.encodePacket(hello))
-                writer.newLine()
-                writer.flush()
-            }
-        }
+        val conn = PeerTcpConnection(
+            peerId = initialKey,
+            remoteIp = remoteIp,
+            isInbound = isInbound,
+            socket = socket,
+            writer = writer,
+            readerJob = null
+        )
+        activeConnections.put(initialKey, conn)?.close()
 
-        lateinit var connRef: PeerTcpConnection
         val readerJob = scope.launch {
             var currentKey = initialKey
             try {
@@ -350,32 +362,26 @@ class LanDiscoveryAndTcpTransport(
                     runCatching { socket.close() }
                     return@launch
                 }
-                currentKey = processIncomingLine(firstLine, currentKey, remoteIp, socket, connRef)
+                currentKey = processIncomingLine(firstLine, currentKey, remoteIp, socket, conn)
                 if (socket.isClosed) return@launch
 
                 while (isActive && !socket.isClosed) {
                     val line = reader.readLine() ?: break
                     if (line.isBlank()) continue
-                    currentKey = processIncomingLine(line, currentKey, remoteIp, socket, connRef)
+                    currentKey = processIncomingLine(line, currentKey, remoteIp, socket, conn)
                     if (socket.isClosed) break
                 }
             } catch (e: Exception) {
                 Log.d(TAG, "TCP reader closed for $currentKey: ${e.message}")
             } finally {
-                removeConnection(currentKey, expectedConn = connRef)
+                removeConnection(currentKey, expectedConn = conn)
             }
         }
+        conn.readerJob = readerJob
 
-        val conn = PeerTcpConnection(
-            peerId = initialKey,
-            remoteIp = remoteIp,
-            isInbound = isInbound,
-            socket = socket,
-            writer = writer,
-            readerJob = readerJob
-        )
-        connRef = conn
-        activeConnections.put(initialKey, conn)?.close()
+        localHandshakeProvider?.invoke()?.let { hello ->
+            conn.sendLine(PacketCodec.encodePacket(hello))
+        }
     }
 
     private fun processIncomingLine(

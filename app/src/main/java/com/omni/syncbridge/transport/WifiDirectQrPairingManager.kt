@@ -424,6 +424,7 @@ class WifiDirectQrPairingManager(context: Context) {
     }
 
     fun bindPreviewTextureView(textureView: TextureView) {
+        if (activePreviewTextureView === textureView && cameraDevice != null) return
         activePreviewTextureView = textureView
         val cb = activeScanCallback
         if (_isScanningCamera.value && cb != null) startCameraQrScanner(textureView, cb)
@@ -490,10 +491,43 @@ class WifiDirectQrPairingManager(context: Context) {
         }
 
         fun decodeQrPayloadFromLuminance(yBytes: ByteArray, width: Int, height: Int, rowStride: Int = width): ControlPacket.QrPairingPayload? {
-            if (width <= 0 || height <= 0 || yBytes.size < rowStride * height) return null
-            val bin = BinaryBitmap(HybridBinarizer(PlanarYUVLuminanceSource(yBytes, rowStride, height, 0, 0, width, height, false)))
-            val hints = mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE), DecodeHintType.CHARACTER_SET to "UTF-8")
-            return runCatching { parseDecodedQrString(MultiFormatReader().decode(bin, hints).text) }.getOrNull()
+            val effectiveStride = rowStride.coerceAtLeast(width)
+            val minRequiredSize = (height - 1) * effectiveStride + width
+            if (width <= 0 || height <= 0 || yBytes.size < minRequiredSize) return null
+            val packed = if (effectiveStride == width && yBytes.size >= width * height) {
+                yBytes
+            } else {
+                ByteArray(width * height).also { out ->
+                    for (row in 0 until height) {
+                        System.arraycopy(yBytes, row * effectiveStride, out, row * width, width)
+                    }
+                }
+            }
+            val hints = mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                DecodeHintType.CHARACTER_SET to "UTF-8",
+                DecodeHintType.TRY_HARDER to true,
+                DecodeHintType.ALSO_INVERTED to true
+            )
+            val reader = MultiFormatReader()
+            val direct = runCatching {
+                val bin = BinaryBitmap(HybridBinarizer(PlanarYUVLuminanceSource(packed, width, height, 0, 0, width, height, false)))
+                parseDecodedQrString(reader.decode(bin, hints).text)
+            }.getOrNull()
+            if (direct != null) return direct
+
+            // Fallback: 90-degree clockwise rotation for portrait camera orientation
+            return runCatching {
+                val rotated = ByteArray(width * height)
+                for (y in 0 until height) {
+                    val rowOffset = y * width
+                    for (x in 0 until width) {
+                        rotated[x * height + (height - 1 - y)] = packed[rowOffset + x]
+                    }
+                }
+                val rotatedBin = BinaryBitmap(HybridBinarizer(PlanarYUVLuminanceSource(rotated, height, width, 0, 0, height, width, false)))
+                parseDecodedQrString(reader.decode(rotatedBin, hints).text)
+            }.getOrNull()
         }
 
         fun parseDecodedQrString(rawText: String): ControlPacket.QrPairingPayload? {

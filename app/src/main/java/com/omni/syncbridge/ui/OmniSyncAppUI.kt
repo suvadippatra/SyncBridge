@@ -426,10 +426,17 @@ fun OmniSyncAppUI(
                                                 currentTab = tab
                                                 viewModel.ensureDefaultWorkspacePeerSelected()
                                             }
-                                            PrimaryTab.FILES -> viewModel.checkPermissionsOrRun(PreConnectScope.FILES) {
-                                                currentTab = tab
-                                                viewModel.ensureDefaultWorkspacePeerSelected()
-                                                viewModel.openFileExplorer()
+                                            PrimaryTab.FILES -> {
+                                                val openFilesAction = {
+                                                    currentTab = tab
+                                                    viewModel.ensureDefaultWorkspacePeerSelected()
+                                                    viewModel.openFileExplorer()
+                                                }
+                                                if (uiState.isHubRole) {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.FILES, openFilesAction)
+                                                } else {
+                                                    openFilesAction()
+                                                }
                                             }
                                             else -> currentTab = tab
                                         }
@@ -476,10 +483,17 @@ fun OmniSyncAppUI(
                                             currentTab = tab
                                             viewModel.ensureDefaultWorkspacePeerSelected()
                                         }
-                                        PrimaryTab.FILES -> viewModel.checkPermissionsOrRun(PreConnectScope.FILES) {
-                                            currentTab = tab
-                                            viewModel.ensureDefaultWorkspacePeerSelected()
-                                            viewModel.openFileExplorer()
+                                        PrimaryTab.FILES -> {
+                                            val openFilesAction = {
+                                                currentTab = tab
+                                                viewModel.ensureDefaultWorkspacePeerSelected()
+                                                viewModel.openFileExplorer()
+                                            }
+                                            if (uiState.isHubRole) {
+                                                viewModel.checkPermissionsOrRun(PreConnectScope.FILES, openFilesAction)
+                                            } else {
+                                                openFilesAction()
+                                            }
                                         }
                                         else -> currentTab = tab
                                     }
@@ -512,7 +526,6 @@ fun OmniSyncAppUI(
                             PrimaryTab.DEVICES -> {
                                 val openQr: () -> Unit = { showQrPairingModal = true }
                                 val openScan: () -> Unit = {
-                                    viewModel.requestHighBandwidthP2p()
                                     viewModel.startBluetoothDiscoveryScan()
                                 }
                                 val openBattery: () -> Unit = {
@@ -1668,9 +1681,14 @@ private fun WorkspacePaneForPeer(
         onRenamePeer = { alias -> viewModel.renameSavedPeer(peerId, alias) },
         onDisconnectKeepSaved = { viewModel.disconnectPeerKeepSaved(peerId) },
         onRemovePeerPermanently = { viewModel.removeSavedPeer(peerId) },
+        onSetTopologyMode = { mode -> viewModel.setTopologyMode(mode) },
         onOpenSettingsForNotifApps = onOpenSettingsForNotifApps,
         onCheckScopePermissions = { scope, action ->
-            viewModel.checkPermissionsOrRun(scope, action)
+            if (scope == PreConnectScope.FILES && !uiState.isHubRole) {
+                action()
+            } else {
+                viewModel.checkPermissionsOrRun(scope, action)
+            }
         }
     )
 }

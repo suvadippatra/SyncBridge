@@ -131,6 +131,7 @@ class TransportPacketCoordinator(
                     activeTransport = transport,
                     isTablet = rawPacket.isTablet,
                     hasSimCard = rawPacket.capabilities.hasSimCard,
+                    topologyMode = rawPacket.topologyMode,
                     capabilities = rawPacket.capabilities
                 )).copy(
                     deviceId = canonicalId,
@@ -139,6 +140,7 @@ class TransportPacketCoordinator(
                     },
                     isTablet = rawPacket.isTablet,
                     hasSimCard = rawPacket.capabilities.hasSimCard || (mergedExisting?.hasSimCard == true),
+                    topologyMode = rawPacket.topologyMode,
                     capabilities = rawPacket.capabilities,
                     activeTransport = pickHigherTransport(mergedExisting?.activeTransport, transport),
                     lastSeenEpochMs = now
@@ -493,6 +495,7 @@ class TransportPacketCoordinator(
             isDefaultPeer = (!defaultId.isNullOrBlank() && defaultId == state.deviceId) || (saved?.isDefault == true),
             customAliasName = saved?.customName?.takeIf { it.isNotBlank() },
             hasSimCard = state.hasSimCard || (saved?.hasSimCard == true),
+            topologyMode = if (state.topologyMode != TopologyMode.SIMULTANEOUS) state.topologyMode else (saved?.topologyMode ?: TopologyMode.HOST),
             btSignalPercent = btPct.coerceIn(0, 100)
         )
     }
@@ -521,6 +524,7 @@ class TransportPacketCoordinator(
                 savedHotspotSsid = existing?.savedHotspotSsid,
                 savedHotspotPassword = existing?.savedHotspotPassword,
                 hasSimCard = peerState.hasSimCard || (existing?.hasSimCard == true),
+                topologyMode = peerState.topologyMode,
                 androidSdkVersion = peerState.capabilities.androidSdkVersion.takeIf { it > 0 } ?: (existing?.androidSdkVersion ?: 26),
                 simSlotLabels = peerState.capabilities.simSlotLabels.ifEmpty { existing?.simSlotLabels.orEmpty() },
                 sessionAuthToken = sessionAuthToken.ifBlank { existing?.sessionAuthToken.orEmpty() }

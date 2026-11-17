@@ -514,8 +514,15 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val cleanAddr = recipientAddress.trim()
         val cleanBody = messageBody.trim()
         if (cleanAddr.isEmpty() || cleanBody.isEmpty()) return
-        activePersonalDataManager().sendReplyFromSecondary(cleanAddr, cleanBody, threadId, simSlotIndex)
         val peerId = _uiState.value.selectedWorkspacePeerId
+        val useLocalSimHost = _uiState.value.isHubRole && peerId.isNullOrBlank()
+        activePersonalDataManager().sendOrDispatchSms(
+            recipient = cleanAddr,
+            body = cleanBody,
+            threadId = threadId,
+            simSlotIndex = simSlotIndex,
+            isHubRole = useLocalSimHost
+        )
         if (!peerId.isNullOrBlank()) {
             workspaceController.onPersonalDataUpdated(peerId, activePersonalDataManager().state.value)
         }

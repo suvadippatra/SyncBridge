@@ -337,7 +337,8 @@ fun QuickShareAndClipboardSheet(
                                     .weight(1f)
                                     .testTag("clipboard_manual_input"),
                                 placeholder = { Text("Paste or leave empty to send device clipboard") },
-                                singleLine = true
+                                singleLine = true,
+                                shape = RoundedCornerShape(20.dp)
                             )
                             Button(
                                 onClick = {

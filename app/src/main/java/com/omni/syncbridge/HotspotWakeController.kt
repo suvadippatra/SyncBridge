@@ -185,8 +185,9 @@ class HotspotWakeController(
         }
 
         val systemApCreds = readSystemSoftApCredentialsReflection(wm)
-        if ((startedTetheringReflection || triggeredQuickSettingsTile) && systemApCreds != null) {
-            val (sysSsid, sysPass) = systemApCreds
+        if (startedTetheringReflection || triggeredQuickSettingsTile) {
+            val sysSsid = systemApCreds?.first ?: _state.value.ssid ?: "SyncBridge-Hotspot"
+            val sysPass = systemApCreds?.second ?: _state.value.passphrase.orEmpty()
             _state.value = _state.value.copy(
                 isActive = true,
                 isSystemTetheredHotspot = true,
@@ -402,6 +403,20 @@ class HotspotWakeController(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
+                // 1. Register WifiNetworkSuggestion so background hotspot join works even when app UI is closed
+                runCatching {
+                    val suggestionBuilder = android.net.wifi.WifiNetworkSuggestion.Builder()
+                        .setSsid(cleanSsid)
+                        .setIsAppInteractionRequired(false)
+                    if (cleanPass.length >= 8) {
+                        suggestionBuilder.setWpa2Passphrase(cleanPass)
+                    }
+                    val suggestions = listOf(suggestionBuilder.build())
+                    wifiManager?.removeNetworkSuggestions(suggestions)
+                    wifiManager?.addNetworkSuggestions(suggestions)
+                }
+
+                // 2. Also request immediate peer-to-peer network bind via WifiNetworkSpecifier
                 val specifierBuilder = WifiNetworkSpecifier.Builder()
                     .setSsid(cleanSsid)
                 if (cleanPass.length >= 8) {

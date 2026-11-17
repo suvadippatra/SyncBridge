@@ -186,6 +186,7 @@ data class PeerDeviceState(
     val isDefaultPeer: Boolean = false,
     val isSavedPeer: Boolean = false,
     val customAliasName: String? = null,
+    val topologyMode: TopologyMode = TopologyMode.HOST,
     val capabilities: PeerCapabilityMatrix = PeerCapabilityMatrix()
 )
 
@@ -205,7 +206,8 @@ data class SavedPeerRecord(
     val hasSimCard: Boolean = false,
     val androidSdkVersion: Int = 26,
     val simSlotLabels: List<String> = emptyList(),
-    val sessionAuthToken: String = ""
+    val sessionAuthToken: String = "",
+    val topologyMode: TopologyMode = TopologyMode.HOST
 ) {
     val capabilities: PeerCapabilityMatrix
         get() = PeerCapabilityMatrix(
@@ -574,6 +576,7 @@ sealed interface ControlPacket {
         val deviceId: String,
         val deviceName: String,
         val isTablet: Boolean = false,
+        val topologyMode: TopologyMode = TopologyMode.HOST,
         val capabilities: PeerCapabilityMatrix = PeerCapabilityMatrix(),
         val protocolVersion: Int = 2
     ) : ControlPacket

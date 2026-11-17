@@ -310,15 +310,25 @@ class PerPeerWorkspaceController(
 
     fun sendSms(peerId: String, address: String, body: String, threadId: Long? = null, simSlotIndex: Int = -1) {
         val cleanId = peerId.trim()
-        routerProvider()?.sendPacket(
-            ControlPacket.SendSmsCommand(
-                recipient = address.trim(),
-                body = body,
-                threadId = threadId,
-                simSlotIndex = simSlotIndex
-            ),
-            targetDeviceId = cleanId
-        )
+        val cleanAddr = address.trim()
+        val cleanBody = body.trim()
+        if (cleanAddr.isEmpty() || cleanBody.isEmpty()) return
+        val mgr = personalDataManagerProvider()
+        if (mgr != null) {
+            mgr.setActivePeerId(cleanId)
+            mgr.sendReplyFromSecondary(cleanAddr, cleanBody, threadId, simSlotIndex)
+            onPersonalDataUpdated(cleanId, mgr.state.value)
+        } else {
+            routerProvider()?.sendPacket(
+                ControlPacket.SendSmsCommand(
+                    recipient = cleanAddr,
+                    body = cleanBody,
+                    threadId = threadId,
+                    simSlotIndex = simSlotIndex
+                ),
+                targetDeviceId = cleanId
+            )
+        }
     }
 
     fun selectSmsThread(peerId: String, threadId: Long, recipientAddress: String? = null) {

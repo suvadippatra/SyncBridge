@@ -173,7 +173,8 @@ fun UniversalCastStudioCard(
                     .fillMaxWidth()
                     .testTag("cast_target_ip_input"),
                 label = { Text("Receiver IP (Cast / Miracast / SyncBridge)") },
-                singleLine = true
+                singleLine = true,
+                shape = RoundedCornerShape(20.dp)
             )
 
             val isSenderActive = castState.mode == CastOperatingMode.SENDER_CAST ||

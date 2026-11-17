@@ -1106,6 +1106,55 @@ class PersonalDataSyncManager(
         return sent
     }
 
+    fun sendOrDispatchSms(
+        recipient: String,
+        body: String,
+        threadId: Long? = null,
+        simSlotIndex: Int = _state.value.selectedSimSlotIndex,
+        isHubRole: Boolean = false
+    ): Boolean {
+        val cleanRecipient = recipient.trim()
+        val cleanBody = body.trim()
+        if (cleanRecipient.isEmpty() || cleanBody.isEmpty()) return false
+        return if (isHubRole && hasPermission(Manifest.permission.SEND_SMS)) {
+            val now = System.currentTimeMillis()
+            val resolvedThreadId = threadId?.takeIf { it > 0L }
+                ?: _state.value.smsThreads.firstOrNull {
+                    normalizePhone(it.address).takeLast(10) == normalizePhone(cleanRecipient).takeLast(10)
+                }?.threadId
+                ?: now
+            val dispatched = handleIncomingSendSmsCommand(
+                ControlPacket.SendSmsCommand(
+                    recipient = cleanRecipient,
+                    body = cleanBody,
+                    threadId = resolvedThreadId,
+                    requestId = "sms-$now",
+                    simSlotIndex = simSlotIndex
+                )
+            )
+            val optimisticMsg = SmsMessageEntry(
+                messageId = now,
+                sender = cleanRecipient,
+                body = cleanBody,
+                timestampMs = now,
+                isOutgoing = true,
+                isRead = true,
+                simSlotIndex = simSlotIndex
+            )
+            val updatedActiveMessages = _state.value.activeThreadMessages + optimisticMsg
+            val updatedMap = _state.value.threadMessagesByThreadId +
+                (resolvedThreadId to ((_state.value.threadMessagesByThreadId[resolvedThreadId].orEmpty()) + optimisticMsg))
+            _state.value = _state.value.copy(
+                activeThreadId = resolvedThreadId,
+                activeThreadMessages = updatedActiveMessages,
+                threadMessagesByThreadId = updatedMap
+            )
+            dispatched
+        } else {
+            sendReplyFromSecondary(cleanRecipient, cleanBody, threadId, simSlotIndex)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun handleIncomingSendSmsCommand(command: ControlPacket.SendSmsCommand): Boolean {
         val recipient = command.recipient.trim()

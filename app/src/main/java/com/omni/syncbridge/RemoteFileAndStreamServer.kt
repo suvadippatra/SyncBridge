@@ -80,6 +80,7 @@ class RemoteFileAndStreamServer(
     private val storageRootProvider: () -> File = { defaultStorageRoot(context) },
     private val onRequestHighBandwidthElevation: () -> Unit = {},
     var sessionTokenProvider: () -> String? = { null },
+    var peerTokenResolver: (String) -> String? = { sessionTokenProvider() },
     var authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
     var requireUserApprovalProvider: () -> Boolean = { false },
     var quickShareResolver: (String) -> com.omni.syncbridge.clipboard.QuickShareHostedItem? = { null }
@@ -568,7 +569,7 @@ class RemoteFileAndStreamServer(
         _state.value = _state.value.copy(isLoading = true, selectedPeerHost = cleanHost, lastError = null)
         runCatching {
             val enc = URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name())
-            val token = sessionTokenProvider()
+            val token = peerTokenResolver(cleanHost) ?: sessionTokenProvider()
             val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
             val conn = (URL("http://$cleanHost:$peerPort/api/list?path=$enc$tokenParam").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6_000; readTimeout = 10_000
@@ -591,7 +592,7 @@ class RemoteFileAndStreamServer(
         _state.value = _state.value.copy(isDownloading = true, lastError = null)
         runCatching {
             val enc = URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name())
-            val token = sessionTokenProvider()
+            val token = peerTokenResolver(cleanHost) ?: sessionTokenProvider()
             val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
             val conn = (URL("http://$cleanHost:$peerPort/api/download?path=$enc$tokenParam").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8_000; readTimeout = 30_000
@@ -644,7 +645,7 @@ class RemoteFileAndStreamServer(
         runCatching {
             val encDir = URLEncoder.encode(remoteTargetDir, StandardCharsets.UTF_8.name())
             val encName = URLEncoder.encode(realFileName, StandardCharsets.UTF_8.name())
-            val token = sessionTokenProvider()
+            val token = peerTokenResolver(cleanHost) ?: sessionTokenProvider()
             val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
             val conn = (URL("http://$cleanHost:$peerPort/api/upload?path=$encDir&filename=$encName$tokenParam").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"; doOutput = true; connectTimeout = 8_000; readTimeout = 60_000
@@ -916,8 +917,12 @@ class RemoteFileAndStreamServer(
         private const val SOCKET_READ_TIMEOUT_MS = 15_000
 
         fun defaultStorageRoot(context: Context): File = runCatching {
-            Environment.getExternalStorageDirectory().takeIf { it.exists() && it.canRead() }
-                ?: (context.getExternalFilesDir(null) ?: context.filesDir)
+            val ext = Environment.getExternalStorageDirectory()
+            if (ext != null && ext.exists() && ext.canRead() && ext.listFiles() != null) {
+                ext
+            } else {
+                defaultDownloadsDirectory(context)
+            }
         }.getOrElse { context.filesDir }
 
         /**

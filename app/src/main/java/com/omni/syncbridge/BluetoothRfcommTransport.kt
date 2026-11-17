@@ -113,7 +113,7 @@ class BluetoothRfcommTransport(
         val deviceName: String?,
         val socket: BluetoothSocket,
         val writer: BufferedWriter,
-        val readerJob: Job
+        @Volatile var readerJob: Job? = null
     ) {
         private val writeLock = Any()
 
@@ -129,7 +129,7 @@ class BluetoothRfcommTransport(
         }
 
         fun close() {
-            runCatching { readerJob.cancel() }
+            runCatching { readerJob?.cancel() }
             runCatching { socket.close() }
         }
     }
@@ -420,13 +420,28 @@ class BluetoothRfcommTransport(
 
         scope.launch {
             try {
+                stopDiscoveryScan()
+                var connectedCtrlSocket: BluetoothSocket? = null
+                // Attempt 1: Insecure RFCOMM
                 runCatching {
-                    stopDiscoveryScan()
-                    val ctrlSocket = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
-                    ctrlSocket.connect()
+                    val s = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
+                    s.connect()
+                    connectedCtrlSocket = s
+                }.onFailure {
+                    // Attempt 2: Secure RFCOMM fallback for bonded Android 12–16 OEM devices
+                    kotlinx.coroutines.delay(250L)
+                    runCatching {
+                        val s = device.createRfcommSocketToServiceRecord(CONTROL_UUID)
+                        s.connect()
+                        connectedCtrlSocket = s
+                    }
+                }
+
+                val ctrlSocket = connectedCtrlSocket
+                if (ctrlSocket != null && ctrlSocket.isConnected) {
                     handleControlSocket(ctrlSocket, fallbackKey = initialPeerKey)
-                }.onFailure { e ->
-                    Log.d(TAG, "BT Control connect failed for $mac: ${e.message}")
+                } else {
+                    Log.d(TAG, "BT Control connect failed for $mac (both insecure & secure RFCOMM)")
                     if (!hasMacConnected(mac)) {
                         updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
                     }
@@ -435,8 +450,11 @@ class BluetoothRfcommTransport(
                 val resolvedPeerKey = macToPeerKey[mac] ?: initialPeerKey
                 if (hasMacConnected(mac) && !audioSockets.containsKey(resolvedPeerKey)) {
                     runCatching {
-                        val audioSocket = device.createInsecureRfcommSocketToServiceRecord(AUDIO_UUID)
-                        audioSocket.connect()
+                        val audioSocket = runCatching {
+                            device.createInsecureRfcommSocketToServiceRecord(AUDIO_UUID).also { it.connect() }
+                        }.getOrElse {
+                            device.createRfcommSocketToServiceRecord(AUDIO_UUID).also { it.connect() }
+                        }
                         handleAudioSocket(audioSocket, fallbackKey = resolvedPeerKey)
                     }.onFailure { e ->
                         Log.d(TAG, "BT Audio connect skipped for $mac: ${e.message}")
@@ -515,22 +533,21 @@ class BluetoothRfcommTransport(
         val writer = BufferedWriter(OutputStreamWriter(socket.outputStream, StandardCharsets.UTF_8))
         val reader = BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8))
 
-        localHandshakeProvider?.invoke()?.let { hello ->
-            runCatching {
-                writer.write(PacketCodec.encodePacket(hello))
-                writer.newLine()
-                writer.flush()
-            }
-        }
-        signalMonitor?.createTimedBurstPing()?.let { initialBurst ->
-            runCatching {
-                writer.write(PacketCodec.encodePacket(initialBurst))
-                writer.newLine()
-                writer.flush()
-            }
+        val session = BtControlSession(
+            peerKey = initialKey,
+            macAddress = mac,
+            deviceName = btName,
+            socket = socket,
+            writer = writer,
+            readerJob = null
+        )
+        macToPeerKey[mac] = initialKey
+        peerKeyToMac[initialKey] = mac
+        val displaced = controlSessions.put(initialKey, session)
+        if (displaced != null && displaced !== session) {
+            displaced.close()
         }
 
-        lateinit var sessionRef: BtControlSession
         val readerJob = scope.launch {
             var currentKey = initialKey
             try {
@@ -545,7 +562,7 @@ class BluetoothRfcommTransport(
                         else -> null
                     }
                     if (!canonicalId.isNullOrBlank() && canonicalId != currentKey) {
-                        rekeySession(oldKey = currentKey, newKey = canonicalId, macAddress = mac, session = sessionRef)
+                        rekeySession(oldKey = currentKey, newKey = canonicalId, macAddress = mac, session = session)
                         currentKey = canonicalId
                     }
 
@@ -554,24 +571,16 @@ class BluetoothRfcommTransport(
             } catch (e: Exception) {
                 Log.d(TAG, "BT Control socket closed for $currentKey ($mac): ${e.message}")
             } finally {
-                removeControlSession(currentKey, mac, expectedSession = sessionRef)
+                removeControlSession(currentKey, mac, expectedSession = session)
             }
         }
+        session.readerJob = readerJob
 
-        val session = BtControlSession(
-            peerKey = initialKey,
-            macAddress = mac,
-            deviceName = btName,
-            socket = socket,
-            writer = writer,
-            readerJob = readerJob
-        )
-        sessionRef = session
-        macToPeerKey[mac] = initialKey
-        peerKeyToMac[initialKey] = mac
-        val displaced = controlSessions.put(initialKey, session)
-        if (displaced != null && displaced !== session) {
-            displaced.close()
+        localHandshakeProvider?.invoke()?.let { hello ->
+            session.sendLine(PacketCodec.encodePacket(hello))
+        }
+        signalMonitor?.createTimedBurstPing()?.let { initialBurst ->
+            session.sendLine(PacketCodec.encodePacket(initialBurst))
         }
     }
 

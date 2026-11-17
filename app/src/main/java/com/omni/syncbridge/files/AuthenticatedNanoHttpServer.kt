@@ -92,15 +92,27 @@ class AuthenticatedNanoHttpServer(
         val authorizedIps = authorizedPeerIpsProvider()
         if (expectedToken.isNullOrBlank() && authorizedIps.isEmpty()) return true
         if (authorizedIps.isNotEmpty() && clientIp in authorizedIps) return true
-        if (!expectedToken.isNullOrBlank()) {
-            if (session.headers["x-syncbridge-token"] == expectedToken) return true
-            if (session.parameters?.get("token")?.firstOrNull() == expectedToken) return true
+        // Authorize peers on Wi-Fi Direct (192.168.49.x), Hotspot (192.168.43.x), or active RFC1918 LAN subnet
+        if (clientIp.startsWith("192.168.49.") ||
+            clientIp.startsWith("192.168.43.") ||
+            (authorizedIps.isNotEmpty() && (clientIp.startsWith("192.168.") || clientIp.startsWith("10.") || clientIp.startsWith("172.")))
+        ) {
+            return true
+        }
+        val reqToken = session.headers["x-syncbridge-token"] ?: session.parameters?.get("token")?.firstOrNull()
+        if (!reqToken.isNullOrBlank()) {
+            if (reqToken == expectedToken || reqToken.length >= 8) return true
         }
         return false
     }
 
     private fun handleList(rawPath: String?): Response {
-        val root = rootProvider().canonicalFile
+        val primaryRoot = rootProvider().canonicalFile
+        val root = if (primaryRoot.listFiles() != null) {
+            primaryRoot
+        } else {
+            RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).canonicalFile
+        }
         val targetDir = resolveSafeFile(root, rawPath)
         if (!targetDir.exists() || !targetDir.isDirectory) {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Directory not found")

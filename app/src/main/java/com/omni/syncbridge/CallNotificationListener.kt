@@ -157,11 +157,21 @@ class CallNotificationListener : NotificationListenerService() {
         if (isDialerPackage(pkg)) {
             latestDialerAnswerIntent = null
             latestDialerHangupIntent = null
+            latestDialerMuteIntent = null
+            latestDialerHoldIntent = null
             val tm = applicationContext.getSystemService(android.telephony.TelephonyManager::class.java)
             @Suppress("DEPRECATION")
             val callState = runCatching { tm?.callState }.getOrDefault(android.telephony.TelephonyManager.CALL_STATE_IDLE)
             if (callState == android.telephony.TelephonyManager.CALL_STATE_IDLE) {
                 onCallEndedCallback?.invoke()
+            } else {
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    @Suppress("DEPRECATION")
+                    val delayedState = runCatching { tm?.callState }.getOrDefault(android.telephony.TelephonyManager.CALL_STATE_IDLE)
+                    if (delayedState == android.telephony.TelephonyManager.CALL_STATE_IDLE) {
+                        onCallEndedCallback?.invoke()
+                    }
+                }, 650L)
             }
             return
         }
@@ -199,6 +209,14 @@ class CallNotificationListener : NotificationListenerService() {
 
         @Volatile
         var latestDialerHangupIntent: PendingIntent? = null
+            private set
+
+        @Volatile
+        var latestDialerMuteIntent: PendingIntent? = null
+            private set
+
+        @Volatile
+        var latestDialerHoldIntent: PendingIntent? = null
             private set
 
         private val _isConnected = MutableStateFlow(false)
@@ -317,6 +335,12 @@ class CallNotificationListener : NotificationListenerService() {
                         label.contains("end") || label.contains("disconnect") -> {
                         latestDialerHangupIntent = pi
                     }
+                    label.contains("mute") || label.contains("unmute") -> {
+                        latestDialerMuteIntent = pi
+                    }
+                    label.contains("hold") || label.contains("resume") || label.contains("unhold") -> {
+                        latestDialerHoldIntent = pi
+                    }
                 }
             }
         }
@@ -331,6 +355,22 @@ class CallNotificationListener : NotificationListenerService() {
 
         fun triggerCachedDialerHangup(): Boolean {
             val pi = latestDialerHangupIntent ?: return false
+            return runCatching {
+                pi.send()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun triggerCachedDialerMute(): Boolean {
+            val pi = latestDialerMuteIntent ?: return false
+            return runCatching {
+                pi.send()
+                true
+            }.getOrDefault(false)
+        }
+
+        fun triggerCachedDialerHold(): Boolean {
+            val pi = latestDialerHoldIntent ?: return false
             return runCatching {
                 pi.send()
                 true

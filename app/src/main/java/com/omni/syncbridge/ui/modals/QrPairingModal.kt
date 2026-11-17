@@ -371,9 +371,6 @@ private fun ScanWifiDirectQrTabContent(
                             onBindPreviewTextureView(tv)
                         }
                     },
-                    update = { tv ->
-                        onBindPreviewTextureView(tv)
-                    },
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("qr_live_texture_view")
@@ -437,6 +434,7 @@ private fun ScanWifiDirectQrTabContent(
                 .testTag("qr_manual_token_input"),
             label = { Text("Or Paste Wi-Fi Direct QR Token") },
             singleLine = true,
+            shape = RoundedCornerShape(20.dp),
             trailingIcon = {
                 IconButton(
                     onClick = {

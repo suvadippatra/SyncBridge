@@ -91,6 +91,7 @@ fun DeviceWorkspaceScreen(
     onRenamePeer: (String) -> Unit = {},
     onDisconnectKeepSaved: () -> Unit = {},
     onRemovePeerPermanently: () -> Unit = {},
+    onSetTopologyMode: (TopologyMode) -> Unit = {},
     onOpenSettingsForNotifApps: () -> Unit,
     onCheckScopePermissions: (PreConnectScope, () -> Unit) -> Unit = { _, action -> action() }
 ) {
@@ -129,10 +130,12 @@ fun DeviceWorkspaceScreen(
         modifier = Modifier
             .fillMaxSize()
             .testTag("device_workspace_screen"),
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             PersistentDeviceTopHeader(
                 displayName = displayName,
                 peer = peer,
+                savedPeer = savedPeer,
                 hasSimCard = hasSimCard,
                 peerSdkVersion = peerSdkVersion,
                 isHotspotActive = hotspotState.isActive || hotspotState.isClientBoundToRemoteHotspot || peer?.isHotspotOrProxySharingActive == true || peer?.activeTransport == TransportType.HOTSPOT_AP,
@@ -247,7 +250,8 @@ fun DeviceWorkspaceScreen(
                     onMakeDefaultPeer = onMakeDefaultPeer,
                     onRenamePeer = onRenamePeer,
                     onDisconnectKeepSaved = onDisconnectKeepSaved,
-                    onRemovePeerPermanently = onRemovePeerPermanently
+                    onRemovePeerPermanently = onRemovePeerPermanently,
+                    onSetTopologyMode = onSetTopologyMode
                 )
             } else {
                 when (selectedSubTab) {
@@ -329,10 +333,12 @@ fun DeviceWorkspaceScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PersistentDeviceTopHeader(
     displayName: String,
     peer: PeerDeviceState?,
+    savedPeer: SavedPeerRecord? = null,
     hasSimCard: Boolean,
     peerSdkVersion: Int,
     isHotspotActive: Boolean = false,
@@ -348,6 +354,8 @@ private fun PersistentDeviceTopHeader(
     val btPct = peer?.btSignalPercent ?: 0
     val batteryPct = peer?.batteryPct ?: 100
     val isLegacyAndroid8Or9 = peerSdkVersion in 24..28
+    val peerRole = peer?.topologyMode ?: savedPeer?.topologyMode ?: if (hasSimCard) TopologyMode.HOST else TopologyMode.RECEIVER
+    val peerRoleLabel = if (peerRole == TopologyMode.RECEIVER) "Receiver" else "Host"
 
     Surface(
         tonalElevation = 3.dp,
@@ -359,7 +367,7 @@ private fun PersistentDeviceTopHeader(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -391,7 +399,8 @@ private fun PersistentDeviceTopHeader(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (peer?.isDefaultPeer == true) {
                         Surface(
@@ -408,14 +417,16 @@ private fun PersistentDeviceTopHeader(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(3.dp))
+                Spacer(modifier = Modifier.height(4.dp))
 
-                // Clean Aesthetic 3-Pill Status Row (Never clips on compact phones!)
-                Row(
+                // Responsive FlowRow so tablet split-pane and phone headers never clip!
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    TelemetryBadge(peerRoleLabel)
+
                     val linkLabel = when (activeTransport) {
                         TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
                         TransportType.HOTSPOT_AP -> "Hotspot AP"
@@ -647,6 +658,7 @@ private fun GatheredDeviceNotificationsView(
                                         onValueChange = { replyDraft = it },
                                         placeholder = { Text("Write inline reply...") },
                                         singleLine = true,
+                                        shape = RoundedCornerShape(20.dp),
                                         modifier = Modifier
                                             .weight(1f)
                                             .testTag("notif_reply_input_${notif.notifKey}")
@@ -733,7 +745,8 @@ private fun PerDeviceSettingsPage(
     onMakeDefaultPeer: () -> Unit,
     onRenamePeer: (String) -> Unit,
     onDisconnectKeepSaved: () -> Unit,
-    onRemovePeerPermanently: () -> Unit
+    onRemovePeerPermanently: () -> Unit,
+    onSetTopologyMode: (TopologyMode) -> Unit = {}
 ) {
     var btEnabledWhileWifi by remember(health.isBluetoothPausedOnHotspot) {
         mutableStateOf(!health.isBluetoothPausedOnHotspot)
@@ -745,6 +758,13 @@ private fun PerDeviceSettingsPage(
     val activeTransport = peer?.activeTransport ?: TransportType.BLUETOOTH_RFCOMM
     val supports5Ghz = peer?.capabilities?.supports5Ghz ?: true
     val isAndroid8Or9 = peerSdkVersion in 24..28
+    val peerRole = peer?.topologyMode ?: savedPeer?.topologyMode ?: if (peer?.hasSimCard != false) TopologyMode.HOST else TopologyMode.RECEIVER
+    val peerRoleText = if (peerRole == TopologyMode.RECEIVER) "Receiver (Companion)" else "Host (Shares SIM & Files)"
+    val localEffectiveRole = if (topologyMode == TopologyMode.SIMULTANEOUS) {
+        if (isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
+    } else {
+        topologyMode
+    }
 
     val missingSavedPassword = savedPeer?.savedHotspotPassword.isNullOrBlank() ||
         hotspotState.needsHotspotPasswordFromHost
@@ -757,7 +777,7 @@ private fun PerDeviceSettingsPage(
             .testTag("per_device_settings_screen"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Card 1: Connection Speed & Link Mode (With Keep-BT-Standby Switch Integrated!)
+        // Card 1: Connection Speed, Role & Link Mode (With Keep-BT-Standby Switch Integrated!)
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp)
@@ -767,15 +787,44 @@ private fun PerDeviceSettingsPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "1. Connection Speed & Link Mode",
+                    text = "1. Connection Speed, Role & Link Mode",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Active Link: ${activeTransport.name}",
+                    text = "Active Link: ${activeTransport.name} · Connected Device Role: $peerRoleText",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+
+                Text(
+                    text = "This Device Role Configuration",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = localEffectiveRole == TopologyMode.HOST,
+                        onClick = { onSetTopologyMode(TopologyMode.HOST) },
+                        label = { Text("Host (SIM & Files)", maxLines = 1) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("workspace_role_host_chip")
+                    )
+                    FilterChip(
+                        selected = localEffectiveRole == TopologyMode.RECEIVER,
+                        onClick = { onSetTopologyMode(TopologyMode.RECEIVER) },
+                        label = { Text("Receiver (Companion)", maxLines = 1) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("workspace_role_receiver_chip")
+                    )
+                }
+
+                HorizontalDivider()
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1113,6 +1162,7 @@ private fun PerDeviceSettingsPage(
                             onValueChange = { renameText = it },
                             label = { Text("Device Alias") },
                             singleLine = true,
+                            shape = RoundedCornerShape(20.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("device_rename_input")
