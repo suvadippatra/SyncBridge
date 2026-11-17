@@ -36,15 +36,19 @@ class AuthenticatedNanoHttpServer(
     private val authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
     private val thumbnailEngine: WebpThumbnailEngine = WebpThumbnailEngine(),
     private val requireUserApprovalProvider: () -> Boolean = { false },
+    private val quickShareResolver: (String) -> com.omni.syncbridge.clipboard.QuickShareHostedItem? = { null },
     private val onIncomingFileSaved: (fileName: String, mimeType: String, totalBytes: Long, savedFile: File, pendingApproval: Boolean) -> Unit = { _, _, _, _, _ -> },
     private val onInsufficientStorageError: (fileName: String, requiredBytes: Long, availableBytes: Long) -> Unit = { _, _, _ -> }
 ) : NanoHTTPD(hostname, port) {
 
     override fun serve(session: IHTTPSession): Response = try {
-        if (!isAuthorized(session)) {
+        val uri = session.uri ?: "/"
+        if (session.method == Method.GET && uri.startsWith("/quick/")) {
+            val token = uri.removePrefix("/quick/").trim('/')
+            handleQuickShareDownload(token)
+        } else if (!isAuthorized(session)) {
             newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
         } else {
-            val uri = session.uri ?: "/"
             val qp: (String) -> String? = { key -> session.parameters?.get(key)?.firstOrNull() }
             when {
                 session.method == Method.GET && uri == "/api/list" -> handleList(qp("path"))
@@ -61,6 +65,24 @@ class AuthenticatedNanoHttpServer(
     } catch (e: Exception) {
         Log.w("AuthNanoHttpServer", "HTTP handler error: ${e.message}")
         newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Internal error")
+    }
+
+    private fun handleQuickShareDownload(token: String): Response {
+        val item = quickShareResolver(token)
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Quick Share token expired or not found")
+        val stream = appContext.contentResolver.openInputStream(item.uri)
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Shared file stream unavailable")
+        val resp = if (item.sizeBytes > 0L) {
+            newFixedLengthResponse(Response.Status.OK, item.mimeType, stream, item.sizeBytes)
+        } else {
+            newChunkedResponse(Response.Status.OK, item.mimeType, stream)
+        }
+        return resp.apply {
+            addHeader("Content-Disposition", "attachment; filename=\"${item.fileName}\"")
+            if (item.sha256Hex.isNotBlank()) {
+                addHeader("X-Content-Sha256", item.sha256Hex)
+            }
+        }
     }
 
     private fun isAuthorized(session: IHTTPSession): Boolean {
@@ -177,6 +199,7 @@ class AuthenticatedNanoHttpServer(
         val contentType = session.headers["content-type"].orEmpty()
         val outFile = File(defaultDestDir, safeName)
         var bytesWritten = 0L
+        val sha256Digest = if (resumeOffset == 0L) java.security.MessageDigest.getInstance("SHA-256") else null
 
         try {
             if (contentType.startsWith("multipart/form-data", ignoreCase = true)) {
@@ -191,7 +214,14 @@ class AuthenticatedNanoHttpServer(
                 }
                 partFile.inputStream().use { input ->
                     FileOutputStream(outFile).use { output ->
-                        bytesWritten = input.copyTo(output, RemoteFileAndStreamServer.IO_BUFFER_BYTES)
+                        val buffer = ByteArray(RemoteFileAndStreamServer.IO_BUFFER_BYTES)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n <= 0) break
+                            sha256Digest?.update(buffer, 0, n)
+                            output.write(buffer, 0, n)
+                            bytesWritten += n
+                        }
                     }
                 }
             } else {
@@ -208,6 +238,7 @@ class AuthenticatedNanoHttpServer(
                         val maxToRead = if (remaining > 0L) minOf(buffer.size.toLong(), remaining).toInt() else buffer.size
                         val n = session.inputStream.read(buffer, 0, maxToRead)
                         if (n <= 0) break
+                        sha256Digest?.update(buffer, 0, n)
                         raf.write(buffer, 0, n)
                         bytesWritten += n
                         if (remaining > 0L) remaining -= n
@@ -226,6 +257,7 @@ class AuthenticatedNanoHttpServer(
         }
 
         val totalFinalSize = outFile.length()
+        val computedSha256Hex = sha256Digest?.digest()?.joinToString("") { "%02x".format(it) }.orEmpty()
         onIncomingFileSaved(
             safeName,
             RemoteFileAndStreamServer.guessMimeType(safeName),
@@ -235,7 +267,11 @@ class AuthenticatedNanoHttpServer(
         )
 
         val result = UploadResultResponse("ok", outFile.canonicalPath, totalFinalSize)
-        return newFixedLengthResponse(Response.Status.OK, "application/json", PacketCodec.json.encodeToString(result))
+        return newFixedLengthResponse(Response.Status.OK, "application/json", PacketCodec.json.encodeToString(result)).apply {
+            if (computedSha256Hex.isNotBlank()) {
+                addHeader("X-Content-Sha256", computedSha256Hex)
+            }
+        }
     }
 
     private fun handleStream(session: IHTTPSession, rawPath: String?): Response {

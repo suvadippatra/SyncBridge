@@ -67,6 +67,7 @@ class LanDiscoveryAndTcpTransport(
     private val localDeviceName: String,
     private val localHandshakeProvider: (() -> ControlPacket.HandshakeHelloPacket)? = null,
     private val peerAuthVerifier: ((deviceId: String, sessionAuthToken: String) -> Boolean)? = null,
+    private val isLowBatteryGatedProvider: () -> Boolean = { false },
     private val onPeerEndpointDiscovered: (peerId: String, host: String, tcpPort: Int, transport: TransportType) -> Unit,
     private val onPacketReceived: (peerId: String, packet: ControlPacket, transport: TransportType) -> Unit,
     private val onPeerDisconnected: (peerId: String, transport: TransportType) -> Unit
@@ -504,6 +505,7 @@ class LanDiscoveryAndTcpTransport(
                 val now = System.currentTimeMillis()
                 val interval = when {
                     activeConnections.isNotEmpty() -> STEADY_BEACON_MS
+                    isLowBatteryGatedProvider() -> IDLE_BEACON_MS
                     now < fastBeaconWindowUntilMs -> FAST_HOTSPOT_BEACON_MS
                     else -> IDLE_BEACON_MS
                 }

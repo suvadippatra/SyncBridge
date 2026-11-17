@@ -11,6 +11,7 @@ import com.omni.syncbridge.files.AuthenticatedNanoHttpServer
 import com.omni.syncbridge.files.FileTransferRecord
 import com.omni.syncbridge.files.OfflineFileTransferQueue
 import com.omni.syncbridge.files.QueuedTransferStatus
+import com.omni.syncbridge.files.TransferDirection
 import com.omni.syncbridge.files.WebpThumbnailEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +81,8 @@ class RemoteFileAndStreamServer(
     private val onRequestHighBandwidthElevation: () -> Unit = {},
     var sessionTokenProvider: () -> String? = { null },
     var authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
-    var requireUserApprovalProvider: () -> Boolean = { false }
+    var requireUserApprovalProvider: () -> Boolean = { false },
+    var quickShareResolver: (String) -> com.omni.syncbridge.clipboard.QuickShareHostedItem? = { null }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var embeddedServer: AuthenticatedNanoHttpServer? = null
@@ -132,6 +134,7 @@ class RemoteFileAndStreamServer(
                     authorizedPeerIpsProvider = authorizedPeerIpsProvider,
                     thumbnailEngine = thumbnailEngine,
                     requireUserApprovalProvider = requireUserApprovalProvider,
+                    quickShareResolver = quickShareResolver,
                     onIncomingFileSaved = { fileName, mimeType, totalBytes, savedFile, pending ->
                         transferQueue.recordIncomingFile(
                             peerId = "",
@@ -220,9 +223,12 @@ class RemoteFileAndStreamServer(
     }
 
     /**
-     * Enqueues a file for [peerId] (so it survives offline/disconnected state and preserves its
-     * real filename!) and immediately starts sending if the peer is currently connected over
-     * Wi-Fi or Bluetooth.
+     * Enqueues or immediately streams a file for [peerId]:
+     * - When connected over high-speed Wi-Fi (`!peerIp.isNullOrBlank()`), streams directly from
+     *   `ContentResolver.openInputStream(sourceUri)` with on-the-fly SHA-256 verification so multi-GB
+     *   files never duplicate internal storage first.
+     * - Only copies/stages to `queued_uploads/` when the peer is offline, on Bluetooth only, or if
+     *   a live Wi-Fi transfer is interrupted so it can resume automatically on next connect.
      */
     fun enqueueOrSendUriToPeer(
         peerId: String,
@@ -235,6 +241,55 @@ class RemoteFileAndStreamServer(
         onSendBtPacket: (ControlPacket) -> Boolean = { false }
     ) {
         scope.launch {
+            val effectivePort = if (peerPort > 0) peerPort else HTTP_PORT
+            if (!peerIp.isNullOrBlank()) {
+                val (resolvedName, resolvedSize) = OfflineFileTransferQueue.resolveUriDisplayNameAndSize(context, sourceUri)
+                val safeName = OfflineFileTransferQueue.sanitizeFileName(resolvedName)
+                if (resolvedSize > 0L) {
+                    val mime = context.contentResolver.getType(sourceUri) ?: guessMimeType(safeName)
+                    val directRecord = FileTransferRecord(
+                        transferId = "tx-${System.currentTimeMillis()}-${safeName.hashCode() and 0xFFFF}",
+                        peerId = peerId,
+                        peerName = peerName,
+                        fileName = safeName,
+                        mimeType = mime,
+                        totalBytes = resolvedSize,
+                        bytesTransferred = 0L,
+                        direction = TransferDirection.OUTGOING_SEND,
+                        status = QueuedTransferStatus.TRANSFERRING,
+                        remoteTargetDir = destinationDir,
+                        localStagedOrSavedPath = sourceUri.toString(),
+                        timestampMs = System.currentTimeMillis()
+                    )
+                    transferQueue.upsertRecord(directRecord)
+                    val directRes = streamUriDirectlyToPeer(
+                        peerHost = peerIp,
+                        peerPort = effectivePort,
+                        remoteTargetDir = destinationDir,
+                        sourceUri = sourceUri,
+                        explicitFileName = safeName,
+                        totalLen = resolvedSize,
+                        onProgressBytes = { sentBytes ->
+                            transferQueue.updateTransferProgress(
+                                directRecord.transferId,
+                                sentBytes,
+                                QueuedTransferStatus.TRANSFERRING
+                            )
+                        }
+                    )
+                    if (directRes.isSuccess) {
+                        transferQueue.updateTransferProgress(
+                            directRecord.transferId,
+                            resolvedSize,
+                            QueuedTransferStatus.COMPLETED
+                        )
+                        return@launch
+                    } else {
+                        transferQueue.removeRecord(directRecord.transferId)
+                    }
+                }
+            }
+
             val record = transferQueue.stageOutgoingUriForPeer(
                 peerId = peerId,
                 peerName = peerName,
@@ -251,7 +306,7 @@ class RemoteFileAndStreamServer(
             val stagedFile = File(record.localStagedOrSavedPath)
             when {
                 !peerIp.isNullOrBlank() -> {
-                    executeQueuedHttpUpload(record, peerIp, if (peerPort > 0) peerPort else HTTP_PORT)
+                    executeQueuedHttpUpload(record, peerIp, effectivePort)
                 }
                 isBluetoothConnected -> {
                     if (stagedFile.length() <= MAX_BT_SMALL_FILE_BYTES) {
@@ -288,6 +343,91 @@ class RemoteFileAndStreamServer(
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun streamUriDirectlyToPeer(
+        peerHost: String,
+        peerPort: Int,
+        remoteTargetDir: String,
+        sourceUri: Uri,
+        explicitFileName: String,
+        totalLen: Long,
+        onProgressBytes: (Long) -> Unit = {}
+    ): Result<UploadResultResponse> = withContext(Dispatchers.IO) {
+        val cleanHost = peerHost.trim()
+        if (cleanHost.isBlank() || totalLen <= 0L) return@withContext Result.failure(PeerOfflineException())
+        _state.value = _state.value.copy(
+            isUploading = true,
+            transferLabel = "Sending $explicitFileName",
+            transferProgress = 0f,
+            lastError = null
+        )
+        runCatching {
+            val encDir = URLEncoder.encode(remoteTargetDir, StandardCharsets.UTF_8.name())
+            val encName = URLEncoder.encode(explicitFileName, StandardCharsets.UTF_8.name())
+            val token = sessionTokenProvider()
+            val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
+            val conn = (URL("http://$cleanHost:$peerPort/api/upload?path=$encDir&filename=$encName$tokenParam").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 8_000
+                readTimeout = 60_000
+                setFixedLengthStreamingMode(totalLen)
+                setRequestProperty("Content-Type", "application/octet-stream")
+                setRequestProperty("X-Filename", encName)
+                if (!token.isNullOrBlank()) setRequestProperty("X-SyncBridge-Token", token)
+            }
+            try {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                val inputStream = context.contentResolver.openInputStream(sourceUri)
+                    ?: throw IOException("Unable to open stream for $explicitFileName")
+                inputStream.use { input ->
+                    BufferedOutputStream(conn.outputStream).use { out ->
+                        val buf = ByteArray(IO_BUFFER_BYTES)
+                        var sent = 0L
+                        while (sent < totalLen) {
+                            val toRead = minOf(buf.size.toLong(), totalLen - sent).toInt()
+                            val n = input.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            digest.update(buf, 0, n)
+                            out.write(buf, 0, n)
+                            sent += n
+                            onProgressBytes(sent)
+                            _state.value = _state.value.copy(
+                                transferProgress = (sent.toFloat() / totalLen.toFloat()).coerceIn(0f, 1f)
+                            )
+                        }
+                        out.flush()
+                    }
+                }
+                val localSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (code !in 200..299) throw IOException("Upload failed (HTTP $code): $body")
+                val remoteSha256 = conn.getHeaderField("X-Content-Sha256").orEmpty()
+                if (remoteSha256.isNotBlank() && !remoteSha256.equals(localSha256, ignoreCase = true)) {
+                    throw IOException("SHA-256 checksum mismatch for $explicitFileName")
+                }
+                val response = PacketCodec.json.decodeFromString<UploadResultResponse>(body)
+                _state.value = _state.value.copy(
+                    isUploading = false,
+                    transferProgress = null,
+                    transferLabel = null,
+                    statusNote = "Sent $explicitFileName (${formatSizeMb(response.bytesWritten)} · SHA-256 verified)"
+                )
+                response
+            } finally {
+                conn.disconnect()
+            }
+        }.onFailure { err ->
+            _state.value = _state.value.copy(
+                isUploading = false,
+                transferProgress = null,
+                transferLabel = null,
+                lastError = err.message,
+                statusNote = err.message ?: "Upload failed"
+            )
         }
     }
 

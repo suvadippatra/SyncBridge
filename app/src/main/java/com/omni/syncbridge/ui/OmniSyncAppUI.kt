@@ -570,6 +570,7 @@ fun OmniSyncAppUI(
                                                 },
                                                 onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
                                                 onConnectLanPeer = { viewModel.connectLanPeer(it) },
+                                                onTriggerHotspotWake = { viewModel.openQuickShareSheet() },
                                                 onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
                                                 onOpenBatteryOptimizationSettings = openBattery,
                                                 onOpenHotspotSettings = openHotspot,
@@ -647,6 +648,7 @@ fun OmniSyncAppUI(
                                         },
                                         onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
                                         onConnectLanPeer = { viewModel.connectLanPeer(it) },
+                                        onTriggerHotspotWake = { viewModel.openQuickShareSheet() },
                                         onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
                                         onOpenBatteryOptimizationSettings = openBattery,
                                         onOpenHotspotSettings = openHotspot,
@@ -778,7 +780,20 @@ fun OmniSyncAppUI(
                                 onSetAudioEqPreset = { viewModel.setAudioEqPreset(it) },
                                 onSetMicGainBoostDb = { viewModel.setMicGainBoostDb(it) },
                                 onSetAllowReceiverBroadcast = { viewModel.setAllowReceiverStudioBroadcast(it) },
-                                onSetAutoPlayOpenGroupAudio = { viewModel.setAutoPlayOpenGroupAudio(it) }
+                                onSetAutoPlayOpenGroupAudio = { viewModel.setAutoPlayOpenGroupAudio(it) },
+                                castState = uiState.universalCast,
+                                onSelectCastProtocol = { viewModel.setCastProtocol(it) },
+                                onToggleCastReceiverMode = { viewModel.setCastReceiverEnabled(it) },
+                                onAttachCastReceiverSurface = { viewModel.attachCastReceiverSurface(it) },
+                                onStartCastDiscovery = { viewModel.startCastDiscovery() },
+                                onStartCastSender = { ip, desktop ->
+                                    viewModel.startCastSenderSession(
+                                        targetIp = ip,
+                                        protocol = uiState.universalCast.selectedProtocol,
+                                        enableDesktopMode = desktop
+                                    )
+                                },
+                                onStopCastSender = { viewModel.stopCastSenderSession() }
                             )
 
                             PrimaryTab.COMMS -> {
@@ -935,12 +950,28 @@ fun OmniSyncAppUI(
                                 },
                                 onAutoPlayOpenGroupAudioChange = { enabled ->
                                     viewModel.setAutoPlayOpenGroupAudio(enabled)
+                                },
+                                onLowBatteryGateChange = { enabled ->
+                                    viewModel.setLowBatteryAutoGateEnabled(enabled)
                                 }
                             )
                         }
                     }
                 }
             }
+        }
+
+        if (uiState.showQuickShareSheet) {
+            com.omni.syncbridge.ui.modals.QuickShareAndClipboardSheet(
+                state = uiState.clipboardQuickShare,
+                isLowBatteryGated = uiState.powerTaskGate.isLowBatteryGated,
+                onDismiss = { viewModel.closeQuickShareSheet() },
+                onPickQuickShareFiles = { uris -> viewModel.shareQuickFiles(uris) },
+                onClearHostedQuickShare = { viewModel.clearQuickShareHosting() },
+                onSendClipboardNow = { text -> viewModel.sendClipboardNow(text) },
+                onToggleAutoClipboardSync = { enabled -> viewModel.setAutoSyncClipboard(enabled) },
+                onCopyHistoryItem = { text -> viewModel.copyClipboardHistoryEntry(text) }
+            )
         }
 
         if (showQrPairingModal) {

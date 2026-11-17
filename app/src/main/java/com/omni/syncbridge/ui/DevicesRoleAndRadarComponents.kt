@@ -379,7 +379,7 @@ fun PillQuickConnectRow(
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             PillActionCard(
                 label = if (isScanningTriggered) "Searching..." else "Scan BT",
@@ -400,6 +400,16 @@ fun PillQuickConnectRow(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("open_qr_pairing_button")
+            )
+            PillActionCard(
+                label = "Quick Share",
+                icon = Icons.Default.QrCode2,
+                isPrimary = false,
+                pulseScale = 1f,
+                onClick = onHotspotLink,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("open_quick_share_button")
             )
         }
     }

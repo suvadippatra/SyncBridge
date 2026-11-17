@@ -2,8 +2,8 @@
 <resources>
     <string name="app_name">SyncBridge</string>
     <string name="accessibility_service_description">Monitors media transport controls and call UI triggers across devices for low-latency SyncBridge automation.</string>
-    <string name="service_notification_channel_name">SyncBridge Core</string>
-    <string name="service_notification_channel_desc">Keeps peer-to-peer transport, audio relay, and telemetry links active.</string>
+    <string name="service_notification_channel_name">Device Connection</string>
+    <string name="service_notification_channel_desc">Shows your active connection and sharing status.</string>
     <string name="nav_connect">Devices</string>
     <string name="nav_overview">Devices</string>
     <string name="nav_studio">Studio</string>

@@ -513,7 +513,10 @@ private fun moduleStateForKey(modules: PowerSavingModules, key: String): Boolean
 fun PowerModulesCategoryCard(
     modules: PowerSavingModules,
     onToggleModule: (String, Boolean) -> Unit,
-    onOpenDedicatedPage: (() -> Unit)? = null
+    onOpenDedicatedPage: (() -> Unit)? = null,
+    powerTaskGate: com.omni.syncbridge.power.PowerTaskGateState = com.omni.syncbridge.power.PowerTaskGateState(),
+    osCapabilities: com.omni.syncbridge.power.AndroidOsCapabilityReport = com.omni.syncbridge.power.AndroidVersionCapabilityGate.evaluateCurrentDevice(),
+    onToggleLowBatteryGate: (Boolean) -> Unit = {}
 ) {
     Surface(
         modifier = Modifier
@@ -546,6 +549,58 @@ fun PowerModulesCategoryCard(
                     )
                 }
             }
+
+            // Low-Battery Power Task Gate (<= 20% or System Battery Saver)
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (powerTaskGate.isLowBatteryGated) {
+                    MaterialTheme.colorScheme.tertiaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("low_battery_task_gate_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Low-Battery Sync Gate (≤20%)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = powerTaskGate.statusSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = powerTaskGate.autoGateEnabled,
+                            onCheckedChange = onToggleLowBatteryGate,
+                            modifier = Modifier.testTag("low_battery_gate_switch")
+                        )
+                    }
+                    Text(
+                        text = "${osCapabilities.androidReleaseLabel} (API ${osCapabilities.sdkInt}) · ${
+                            if (osCapabilities.restrictedFeatureNotes.isEmpty()) "All Android 8–16 features active"
+                            else osCapabilities.restrictedFeatureNotes.first()
+                        }",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
             PowerModuleItems.forEachIndexed { index, item ->
                 val enabled = moduleStateForKey(modules, item.key)
                 if (index > 0) {

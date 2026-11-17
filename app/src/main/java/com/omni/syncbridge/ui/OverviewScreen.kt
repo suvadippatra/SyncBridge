@@ -236,11 +236,7 @@ fun OverviewScreen(
                     }
                 },
                 onHotspotLink = {
-                    if (!roleConfirmedForSearch) {
-                        rolePromptWarning = true
-                    } else {
-                        onTriggerHotspotWake()
-                    }
+                    onTriggerHotspotWake()
                 }
             )
         }

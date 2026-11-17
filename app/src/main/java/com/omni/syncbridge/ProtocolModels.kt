@@ -714,6 +714,32 @@ sealed interface ControlPacket {
         val pageOffset: Int = 0,
         val pageSize: Int = 30
     ) : ControlPacket
+
+    @Serializable
+    @SerialName("clipboard_sync")
+    data class ClipboardSyncPacket(
+        val clipId: String = "clip-${System.nanoTime()}",
+        val text: String,
+        val label: String = "SyncBridge Clip",
+        val sha256Hash: String = "",
+        val sourceDeviceId: String = "",
+        val sourceDeviceName: String = "",
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("quick_share_offer")
+    data class QuickShareOfferPacket(
+        val shareToken: String,
+        val fileName: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val sha256Hex: String = "",
+        val downloadUrl: String,
+        val sourceDeviceId: String = "",
+        val sourceDeviceName: String = "",
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : ControlPacket
 }
 
 @Serializable

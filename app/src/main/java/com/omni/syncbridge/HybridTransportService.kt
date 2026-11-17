@@ -107,7 +107,12 @@ class HybridTransportService : Service() {
                     defaultHub
                 }
                 val backpackMode = intent?.getBooleanExtra(EXTRA_BACKPACK_MODE, false) ?: false
-                startForegroundWithType(buildNotification("Starting hybrid transports...", 0))
+                startForegroundWithType(
+                    buildNotification(
+                        title = "SyncBridge · Ready",
+                        statusText = "Waiting for nearby devices"
+                    )
+                )
                 if (!router.health.value.isStarted) {
                     router.start(hubMode = hubMode, backpackMode = backpackMode)
                 } else {
@@ -163,21 +168,31 @@ class HybridTransportService : Service() {
     private fun observeRouterForNotification() {
         notificationUpdateJob?.cancel()
         notificationUpdateJob = serviceScope.launch {
-            combine(router.peers, router.health) { peers, health ->
-                val roleLabel = when (router.settingsStore.topologyMode.value) {
-                    TopologyMode.HOST -> "Host"
-                    TopologyMode.RECEIVER -> "Receiver"
-                    TopologyMode.SIMULTANEOUS -> "Simultaneous"
-                }
-                val backpackLabel = if (health.isBackpackMode) " · Backpack" else ""
-                val summary = "$roleLabel$backpackLabel · ${peers.size} connected · " +
-                    "TCP:${health.tcpConnectedCount} BT:${health.bluetoothConnectedCount}"
-                summary to peers.size
+            combine(
+                router.peers,
+                router.health,
+                router.fileAndStreamServer.state,
+                router.audioEngine.state,
+                router.powerTaskGateMonitor.state
+            ) { peers, health, fileState, audioState, powerGate ->
+                val isTransferring = fileState.isUploading || fileState.isDownloading
+                val transferName = if (isTransferring) fileState.transferLabel else null
+                val transferPct = fileState.transferProgress?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                formatCleanNotificationStatus(
+                    peerNames = peers.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
+                    hasWifiLink = health.tcpConnectedCount > 0 || health.wifiDirectStatus.isGroupFormed,
+                    hasBluetoothLink = health.bluetoothConnectedCount > 0,
+                    isBackpackMode = health.isBackpackMode,
+                    isLowBatterySaver = powerGate.isLowBatteryGated,
+                    activeTransferFileName = transferName,
+                    activeTransferPercent = transferPct,
+                    isSharingAudio = audioState.hasActiveMediaOrStream
+                )
             }
                 .distinctUntilChanged()
-                .collect { (summary, peerCount) ->
+                .collect { (title, body) ->
                     val mgr = getSystemService(NotificationManager::class.java)
-                    mgr?.notify(NOTIFICATION_ID, buildNotification(summary, peerCount))
+                    mgr?.notify(NOTIFICATION_ID, buildNotification(title, body))
                 }
         }
     }
@@ -454,7 +469,7 @@ class HybridTransportService : Service() {
         }
     }
 
-    private fun buildNotification(statusText: String, peerCount: Int): Notification {
+    private fun buildNotification(title: String, statusText: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -476,12 +491,12 @@ class HybridTransportService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("SyncBridge Hybrid Transport ($peerCount)")
+            .setContentTitle(title)
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
             .setContentIntent(contentPendingIntent)
             .setOngoing(true)
-            .addAction(0, "Stop", stopPendingIntent)
+            .addAction(0, "Disconnect", stopPendingIntent)
             .build()
     }
 
@@ -509,6 +524,59 @@ class HybridTransportService : Service() {
 
         private val _isServiceRunning = MutableStateFlow(false)
         val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
+
+        fun formatCleanNotificationStatus(
+            peerNames: List<String>,
+            hasWifiLink: Boolean,
+            hasBluetoothLink: Boolean,
+            isBackpackMode: Boolean,
+            isLowBatterySaver: Boolean = false,
+            activeTransferFileName: String? = null,
+            activeTransferPercent: Int? = null,
+            isSharingAudio: Boolean = false
+        ): Pair<String, String> {
+            if (peerNames.isEmpty()) {
+                val standbyBody = when {
+                    isBackpackMode && isLowBatterySaver -> "Backpack Mode · Battery Saver"
+                    isBackpackMode -> "Backpack Mode · Waiting for nearby devices"
+                    isLowBatterySaver -> "Battery Saver · Waiting for nearby devices"
+                    else -> "Waiting for nearby devices"
+                }
+                return "SyncBridge · Ready" to standbyBody
+            }
+
+            val title = if (peerNames.size == 1) {
+                "Connected to ${peerNames.first()}"
+            } else {
+                "Connected to ${peerNames.size} devices"
+            }
+
+            if (!activeTransferFileName.isNullOrBlank()) {
+                val pct = (activeTransferPercent ?: 0).coerceIn(0, 100)
+                return title to "Sharing $activeTransferFileName ($pct%)"
+            }
+
+            val linkLabel = when {
+                hasWifiLink && hasBluetoothLink -> "Wi-Fi & Bluetooth"
+                hasWifiLink -> "Wi-Fi"
+                hasBluetoothLink -> "Bluetooth"
+                else -> "Direct Link"
+            }
+
+            val activityLabel = when {
+                isSharingAudio -> "Sharing Audio"
+                isBackpackMode -> "Backpack Mode · Battery Saver"
+                isLowBatterySaver -> "Battery Saver · Active"
+                else -> "Active"
+            }
+
+            val body = if (peerNames.size == 1) {
+                "$linkLabel · $activityLabel"
+            } else {
+                "${peerNames.take(2).joinToString(", ")} · $activityLabel"
+            }
+            return title to body
+        }
 
         fun start(context: Context, hubMode: Boolean = true, backpackMode: Boolean = false) {
             val intent = Intent(context, HybridTransportService::class.java).apply {

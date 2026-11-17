@@ -95,7 +95,12 @@ data class SyncBridgeUiState(
     val localSpeakerMonitorEnabled: Boolean = true,
     val localQrPairingPayload: ControlPacket.QrPairingPayload? = null,
     val missingPreConnectItems: List<MissingRequirementItem> = emptyList(),
-    val preConnectScope: PreConnectScope? = null
+    val preConnectScope: PreConnectScope? = null,
+    val powerTaskGate: com.omni.syncbridge.power.PowerTaskGateState = com.omni.syncbridge.power.PowerTaskGateState(),
+    val osCapabilities: com.omni.syncbridge.power.AndroidOsCapabilityReport = com.omni.syncbridge.power.AndroidVersionCapabilityGate.evaluateCurrentDevice(),
+    val clipboardQuickShare: com.omni.syncbridge.clipboard.ClipboardAndQuickShareUiState = com.omni.syncbridge.clipboard.ClipboardAndQuickShareUiState(),
+    val universalCast: com.omni.syncbridge.cast.UniversalCastUiState = com.omni.syncbridge.cast.UniversalCastUiState(),
+    val showQuickShareSheet: Boolean = false
 )
 
 /**
@@ -112,6 +117,29 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
 
     private val fallbackPowerManager by lazy {
         BackpackAndPowerManager(application, "node-local", onSendPacket = { (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(it, preferLowPowerBt = true) })
+    }
+    private val fallbackPowerGateMonitor by lazy {
+        com.omni.syncbridge.power.PowerTaskGateMonitor(application)
+    }
+    private val fallbackClipboardQuickShareManager by lazy {
+        com.omni.syncbridge.clipboard.ClipboardAndQuickShareManager(
+            context = application,
+            scope = viewModelScope,
+            localDeviceIdProvider = { _uiState.value.localNode.deviceId },
+            localDeviceNameProvider = { _uiState.value.localNode.deviceName },
+            localIpv4Provider = { _uiState.value.transportHealth.localIpv4 },
+            httpPortProvider = { activeFileServer().getListeningPort() },
+            isLowBatteryGatedProvider = { activePowerTaskGateMonitor().shouldPauseNonCriticalSync() },
+            onSendPacket = { (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(it) == true },
+            onEnsureHttpServerStarted = { (boundRouter ?: HybridTransportService.activeRouter)?.ensureFileServerStarted() }
+        )
+    }
+    private val fallbackUniversalCastEngine by lazy {
+        com.omni.syncbridge.cast.UniversalCastEngine(
+            context = application,
+            scope = viewModelScope,
+            isLowBatteryGatedProvider = { activePowerTaskGateMonitor().shouldPauseNonCriticalSync() }
+        )
     }
     private val fallbackFileServer by lazy {
         RemoteFileAndStreamServer(
@@ -257,6 +285,21 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     _uiState.update { it.copy(headphoneHandoff = hp, backpackFirewall = pwr) }
                 }.collect()
             }
+            launch {
+                fallbackPowerGateMonitor.state.collect { gate ->
+                    _uiState.update { it.copy(powerTaskGate = gate) }
+                }
+            }
+            launch {
+                fallbackClipboardQuickShareManager.uiState.collect { clipState ->
+                    _uiState.update { it.copy(clipboardQuickShare = clipState) }
+                }
+            }
+            launch {
+                fallbackUniversalCastEngine.uiState.collect { castState ->
+                    _uiState.update { it.copy(universalCast = castState) }
+                }
+            }
         }
     }
 
@@ -274,6 +317,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             launch {
                 router.peers.collect { p ->
                     _connectedPeers.value = p
+                    val peerIpMap = p.mapNotNull { peer ->
+                        val ip = peer.ipAddress
+                        if (!ip.isNullOrBlank()) (peer.customAliasName ?: peer.deviceName) to ip else null
+                    }.toMap()
+                    router.universalCastEngine.syncKnownBridgePeers(peerIpMap)
                     p.forEach { peer ->
                         workspaceController.onPeerTelemetryUpdated(
                             peer,
@@ -302,6 +350,21 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     if (qrPayload != null) {
                         _uiState.update { it.copy(localQrPairingPayload = qrPayload) }
                     }
+                }
+            }
+            launch {
+                router.powerTaskGateMonitor.state.collect { gate ->
+                    _uiState.update { it.copy(powerTaskGate = gate) }
+                }
+            }
+            launch {
+                router.clipboardAndQuickShareManager.uiState.collect { clipState ->
+                    _uiState.update { it.copy(clipboardQuickShare = clipState) }
+                }
+            }
+            launch {
+                router.universalCastEngine.uiState.collect { castState ->
+                    _uiState.update { it.copy(universalCast = castState) }
                 }
             }
         }
@@ -353,6 +416,42 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     private fun activeTelecomBridge(): TelecomAndTruecallerBridge = boundRouter?.telecomBridge ?: HybridTransportService.activeRouter?.telecomBridge ?: fallbackTelecomBridge
     private fun activePowerManager(): BackpackAndPowerManager = boundRouter?.backpackManager ?: HybridTransportService.activeRouter?.backpackManager ?: fallbackPowerManager
     private fun activeHeadphoneController(): HeadphoneMultipointController = boundRouter?.headphoneController ?: HybridTransportService.activeRouter?.headphoneController ?: fallbackHeadphoneController
+    private fun activePowerTaskGateMonitor(): com.omni.syncbridge.power.PowerTaskGateMonitor = boundRouter?.powerTaskGateMonitor ?: HybridTransportService.activeRouter?.powerTaskGateMonitor ?: fallbackPowerGateMonitor
+    private fun activeClipboardQuickShareManager(): com.omni.syncbridge.clipboard.ClipboardAndQuickShareManager = boundRouter?.clipboardAndQuickShareManager ?: HybridTransportService.activeRouter?.clipboardAndQuickShareManager ?: fallbackClipboardQuickShareManager
+    private fun activeUniversalCastEngine(): com.omni.syncbridge.cast.UniversalCastEngine = boundRouter?.universalCastEngine ?: HybridTransportService.activeRouter?.universalCastEngine ?: fallbackUniversalCastEngine
+
+    // Quick Share & Two-Way Clipboard Sync Actions
+    fun openQuickShareSheet() { _uiState.update { it.copy(showQuickShareSheet = true) } }
+    fun closeQuickShareSheet() { _uiState.update { it.copy(showQuickShareSheet = false) } }
+    fun shareQuickFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        activeClipboardQuickShareManager().hostQuickShareUris(uris)
+        _uiState.update { it.copy(showQuickShareSheet = true) }
+    }
+    fun onExternalShareUrisReceived(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        shareQuickFiles(uris)
+    }
+    fun clearQuickShareHosting() = activeClipboardQuickShareManager().clearHostedQuickShareItems()
+    fun sendClipboardNow(customText: String? = null): Boolean = activeClipboardQuickShareManager().sendLocalClipboardToPeers(customText)
+    fun setAutoSyncClipboard(enabled: Boolean) = activeClipboardQuickShareManager().setAutoSyncClipboard(enabled)
+    fun copyClipboardHistoryEntry(text: String) = activeClipboardQuickShareManager().copyHistoryItemToClipboard(text)
+
+    // Universal Cast, Miracast WFD & Wireless Desktop Actions
+    fun setCastProtocol(protocol: com.omni.syncbridge.cast.CastProtocolType) = activeUniversalCastEngine().setSelectedProtocol(protocol)
+    fun setCastReceiverEnabled(enabled: Boolean) = activeUniversalCastEngine().setReceiverModeEnabled(enabled)
+    fun attachCastReceiverSurface(surface: android.view.Surface?) = activeUniversalCastEngine().attachReceiverSurface(surface)
+    fun startCastDiscovery() = activeUniversalCastEngine().startDiscovery()
+    fun startCastSenderSession(
+        targetIp: String,
+        protocol: com.omni.syncbridge.cast.CastProtocolType = _uiState.value.universalCast.selectedProtocol,
+        enableDesktopMode: Boolean = false,
+        mediaProjection: MediaProjection? = null
+    ) = activeUniversalCastEngine().startSenderSession(targetIp, protocol, enableDesktopMode, mediaProjection)
+    fun stopCastSenderSession() = activeUniversalCastEngine().stopSenderSession()
+
+    // Low-Battery Power Task Gate Action
+    fun setLowBatteryAutoGateEnabled(enabled: Boolean) = activePowerTaskGateMonitor().setAutoGateEnabled(enabled)
 
     fun openDeviceWorkspace(peerId: String) {
         val clean = peerId.trim().ifEmpty { return }

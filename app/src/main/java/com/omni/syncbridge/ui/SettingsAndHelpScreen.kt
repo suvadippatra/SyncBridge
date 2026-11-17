@@ -90,7 +90,8 @@ fun SettingsAndHelpScreen(
     onAutoCopyIncomingOtpChange: (Boolean) -> Unit = {},
     onTwoWayNotificationDismissSyncChange: (Boolean) -> Unit = {},
     onRequireFileAcceptConfirmationChange: (Boolean) -> Unit = {},
-    onAutoPlayOpenGroupAudioChange: (Boolean) -> Unit = {}
+    onAutoPlayOpenGroupAudioChange: (Boolean) -> Unit = {},
+    onLowBatteryGateChange: (Boolean) -> Unit = {}
 ) {
     var readinessExpanded by rememberSaveable { mutableStateOf(false) }
     var showVisualHelpModal by rememberSaveable { mutableStateOf(false) }
@@ -162,7 +163,10 @@ fun SettingsAndHelpScreen(
                 }
                 PowerModulesCategoryCard(
                     modules = uiState.backpackFirewall.modules,
-                    onToggleModule = onToggleModule
+                    onToggleModule = onToggleModule,
+                    powerTaskGate = uiState.powerTaskGate,
+                    osCapabilities = uiState.osCapabilities,
+                    onToggleLowBatteryGate = onLowBatteryGateChange
                 )
             }
         }
@@ -340,7 +344,10 @@ fun SettingsAndHelpScreen(
                             PowerModulesCategoryCard(
                                 modules = uiState.backpackFirewall.modules,
                                 onToggleModule = onToggleModule,
-                                onOpenDedicatedPage = { showDedicatedPowerPage = true }
+                                onOpenDedicatedPage = { showDedicatedPowerPage = true },
+                                powerTaskGate = uiState.powerTaskGate,
+                                osCapabilities = uiState.osCapabilities,
+                                onToggleLowBatteryGate = onLowBatteryGateChange
                             )
                         }
 
@@ -424,7 +431,10 @@ fun SettingsAndHelpScreen(
                     PowerModulesCategoryCard(
                         modules = uiState.backpackFirewall.modules,
                         onToggleModule = onToggleModule,
-                        onOpenDedicatedPage = { showDedicatedPowerPage = true }
+                        onOpenDedicatedPage = { showDedicatedPowerPage = true },
+                        powerTaskGate = uiState.powerTaskGate,
+                        osCapabilities = uiState.osCapabilities,
+                        onToggleLowBatteryGate = onLowBatteryGateChange
                     )
                 }
 

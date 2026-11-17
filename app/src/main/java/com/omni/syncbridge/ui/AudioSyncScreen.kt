@@ -169,7 +169,14 @@ fun AudioSyncScreen(
     onSetAudioEqPreset: (AudioEqPreset) -> Unit = {},
     onSetMicGainBoostDb: (Float) -> Unit = {},
     onSetAllowReceiverBroadcast: (Boolean) -> Unit = {},
-    onSetAutoPlayOpenGroupAudio: (Boolean) -> Unit = {}
+    onSetAutoPlayOpenGroupAudio: (Boolean) -> Unit = {},
+    castState: com.omni.syncbridge.cast.UniversalCastUiState = com.omni.syncbridge.cast.UniversalCastUiState(),
+    onSelectCastProtocol: (com.omni.syncbridge.cast.CastProtocolType) -> Unit = {},
+    onToggleCastReceiverMode: (Boolean) -> Unit = {},
+    onAttachCastReceiverSurface: (android.view.Surface?) -> Unit = {},
+    onStartCastDiscovery: () -> Unit = {},
+    onStartCastSender: (String, Boolean) -> Unit = { _, _ -> },
+    onStopCastSender: () -> Unit = {}
 ) {
     var dismissedStatusMessage by remember(audioState.statusMessage) { mutableStateOf(false) }
 
@@ -433,7 +440,21 @@ fun AudioSyncScreen(
             }
         }
 
-        // 5. Studio Audio Parameters & Host Broadcast Permission Card (WP11)
+        // 5. Universal Bi-Directional Cast, Miracast WFD & Wireless Desktop Card (Q4)
+        item {
+            com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
+                castState = castState,
+                connectedPeers = peers,
+                onSelectProtocol = onSelectCastProtocol,
+                onToggleReceiverMode = onToggleCastReceiverMode,
+                onAttachReceiverSurface = onAttachCastReceiverSurface,
+                onStartDiscovery = onStartCastDiscovery,
+                onStartCastSender = onStartCastSender,
+                onStopCastSender = onStopCastSender
+            )
+        }
+
+        // 6. Studio Audio Parameters & Host Broadcast Permission Card (WP11)
         item {
             StudioParametersControlCard(
                 audioState = audioState,

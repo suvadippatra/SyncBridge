@@ -319,6 +319,16 @@ class TransportPacketCoordinator(
                 router.refreshHealthInternal(rawPacket.statusMessage.ifBlank { "Remote Hotspot & Internet Proxy updated" })
             }
             is ControlPacket.SystemAlertPacket -> router.handleIncomingSystemAlert(peerKey, rawPacket)
+            is ControlPacket.ClipboardSyncPacket -> {
+                router.clipboardAndQuickShareManager.onRemoteClipboardPacketReceived(rawPacket)
+            }
+            is ControlPacket.QuickShareOfferPacket -> {
+                val peerIp = peerMap[peerKey]?.ipAddress
+                router.clipboardAndQuickShareManager.onQuickShareOfferReceived(
+                    packet = rawPacket,
+                    fallbackIp = peerIp
+                )
+            }
             else -> Unit
         }
 

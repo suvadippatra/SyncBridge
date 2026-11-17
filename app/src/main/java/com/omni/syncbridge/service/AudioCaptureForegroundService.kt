@@ -59,10 +59,10 @@ class AudioCaptureForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Audio Relay Capture",
+                "Audio Sharing",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Low-latency system audio capture for SyncBridge peers"
+                description = "Shows when device audio is being shared to connected speakers"
                 setShowBadge(false)
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
@@ -71,8 +71,8 @@ class AudioCaptureForegroundService : Service() {
 
     private fun buildNotification(): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("SyncBridge Audio Capture")
-            .setContentText("48kHz stereo AudioPlaybackCapture active")
+            .setContentTitle("Sharing Audio")
+            .setContentText("Streaming device audio to connected speakers")
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
             .setOngoing(true)
             .build()

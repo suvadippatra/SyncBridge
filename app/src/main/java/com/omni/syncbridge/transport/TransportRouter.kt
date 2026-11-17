@@ -49,6 +49,28 @@ class TransportRouter(
         com.omni.syncbridge.network.InternetShareProxyServer(context.applicationContext)
     val notificationFilterManager: AppNotificationFilterManager =
         AppNotificationFilterManager(context.applicationContext, settingsStore)
+    val powerTaskGateMonitor: com.omni.syncbridge.power.PowerTaskGateMonitor =
+        com.omni.syncbridge.power.PowerTaskGateMonitor(context.applicationContext)
+    val clipboardAndQuickShareManager: com.omni.syncbridge.clipboard.ClipboardAndQuickShareManager by lazy {
+        com.omni.syncbridge.clipboard.ClipboardAndQuickShareManager(
+            context = context.applicationContext,
+            scope = scope,
+            localDeviceIdProvider = { localDeviceId },
+            localDeviceNameProvider = { localDeviceName },
+            localIpv4Provider = { lanTransport.getPrimaryLocalIpv4() },
+            httpPortProvider = { fileAndStreamServer.getListeningPort() },
+            isLowBatteryGatedProvider = { powerTaskGateMonitor.shouldPauseNonCriticalSync() },
+            onSendPacket = { pkt -> sendPacket(pkt) },
+            onEnsureHttpServerStarted = { ensureFileServerStarted() }
+        )
+    }
+    val universalCastEngine: com.omni.syncbridge.cast.UniversalCastEngine by lazy {
+        com.omni.syncbridge.cast.UniversalCastEngine(
+            context = context.applicationContext,
+            scope = scope,
+            isLowBatteryGatedProvider = { powerTaskGateMonitor.shouldPauseNonCriticalSync() }
+        )
+    }
 
     private val txPacketCounter = AtomicLong(0L)
     private val rxPacketCounter = AtomicLong(0L)
@@ -128,6 +150,7 @@ class TransportRouter(
         localDeviceName = localDeviceName,
         localHandshakeProvider = localHandshakeFactory,
         peerAuthVerifier = { peerId, token -> packetCoordinator.verifyPeerAuth(peerId, token) },
+        isLowBatteryGatedProvider = { powerTaskGateMonitor.shouldPauseNonCriticalSync() },
         onPeerEndpointDiscovered = { peerId, host, tcpPort, transport ->
             packetCoordinator.upsertDiscoveredPeer(peerId, host, tcpPort, transport)
         },
@@ -292,7 +315,9 @@ class TransportRouter(
                 (liveIps + savedIps).toSet()
             },
             requireUserApprovalProvider = { settingsStore.requireFileAcceptConfirmation.value }
-        )
+        ).apply {
+            quickShareResolver = { token -> clipboardAndQuickShareManager.resolveQuickShareToken(token) }
+        }
     }
 
     val backpackManager: BackpackAndPowerManager = BackpackAndPowerManager(
@@ -341,6 +366,8 @@ class TransportRouter(
         val savedRoutingMode = settingsStore.headphoneRoutingMode.value
         val savedMac = settingsStore.savedHeadphoneMac.value
 
+        powerTaskGateMonitor.start()
+        clipboardAndQuickShareManager.start()
         bluetoothTransport.start()
 
         if (!btLowPowerOnlyOnStartup) {
@@ -404,6 +431,9 @@ class TransportRouter(
         stateCollectorsJob = null
         CallNotificationListener.onNotificationCallback = null
         qrPairingManager.stopCameraQrScanner()
+        universalCastEngine.stopAll()
+        clipboardAndQuickShareManager.stop()
+        powerTaskGateMonitor.stop()
         internetProxyServer.stop()
         fileAndStreamServer.stopServer()
         personalDataSyncManager.stop()
