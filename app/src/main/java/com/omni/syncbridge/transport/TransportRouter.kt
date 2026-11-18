@@ -336,7 +336,10 @@ class TransportRouter(
                     it.ipAddress.isNullOrBlank() && it.activeTransport == TransportType.BLUETOOTH_RFCOMM
                 }
             },
-            onSendPacket = { sendPacket(it) }
+            onSendPacket = { pkt ->
+                val targetPeerId = personalDataSyncManager.state.value.activePeerId.takeIf { it.isNotBlank() }
+                sendPacket(pkt, targetDeviceId = targetPeerId)
+            }
         )
     }
     val telecomBridge: TelecomAndTruecallerBridge by lazy {
@@ -624,6 +627,25 @@ class TransportRouter(
             refreshHealthInternal("Waking ${targetRecord.customName ?: targetRecord.deviceId}...")
         }
         return wokeAny
+    }
+
+    fun sendHeartbeatPulseNow(preferredPeerId: String? = null): Boolean {
+        val pulseSent = sendPacket(
+            ControlPacket.HeartbeatPacket(
+                state = getLocalPeerSnapshot(),
+                sentAtEpochMs = System.currentTimeMillis()
+            ),
+            targetDeviceId = preferredPeerId?.takeIf { it.isNotBlank() }
+        )
+        val woke = if (!pulseSent) {
+            wakeAndReconnectDefaultPeer(preferredPeerId)
+        } else {
+            false
+        }
+        if (pulseSent) {
+            refreshHealthInternal("Heartbeat keep-alive pulse sent")
+        }
+        return pulseSent || woke
     }
 
     fun flushPendingWakeCommands(connectedPeerId: String? = null) {

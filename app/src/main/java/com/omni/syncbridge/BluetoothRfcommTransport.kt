@@ -733,7 +733,14 @@ class BluetoothRfcommTransport(
         if (!hasConnectPermission()) return
         val bonded = runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }.getOrDefault(emptySet())
         bonded.forEach { device ->
-            upsertDiscoveredBtDevice(device, rssi = discoveredMap[device.address.uppercase()]?.rssi ?: -55)
+            val mac = device.address?.uppercase() ?: return@forEach
+            val hasUuid = runCatching {
+                device.uuids?.any { it.uuid == CONTROL_UUID || it.uuid == AUDIO_UUID } == true
+            }.getOrDefault(false)
+            val existing = discoveredMap[mac]
+            if (hasUuid || hasMacConnected(mac) || existing?.isBleVerifiedSyncBridge == true || existing?.supportsSyncBridgeUuid == true) {
+                upsertDiscoveredBtDevice(device, rssi = existing?.rssi ?: -55, forceSupportsUuid = hasUuid)
+            }
         }
     }
 

@@ -582,8 +582,16 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun syncCallHistoryNow() { _uiState.value.selectedWorkspacePeerId?.let { syncCallHistoryForPeer(it) } ?: activePersonalDataManager().syncOrRequestCallHistory(_uiState.value.isHubRole) }
     fun syncSmsThreadsNow() { _uiState.value.selectedWorkspacePeerId?.let { syncSmsThreadsForPeer(it) } ?: activePersonalDataManager().syncOrRequestSmsThreads(_uiState.value.isHubRole) }
     fun loadOlderCommsPage(scope: DataSyncScope) {
-        val useLocalHub = _uiState.value.isHubRole && _uiState.value.selectedWorkspacePeerId.isNullOrBlank()
-        activePersonalDataManager().loadNextPage(scope, useLocalHub)
+        val peerId = _uiState.value.selectedWorkspacePeerId
+        val useLocalHub = _uiState.value.isHubRole && peerId.isNullOrBlank()
+        val mgr = activePersonalDataManager()
+        if (!peerId.isNullOrBlank()) {
+            mgr.setActivePeerId(peerId)
+        }
+        mgr.loadNextPage(scope, useLocalHub)
+        if (!peerId.isNullOrBlank()) {
+            workspaceController.onPersonalDataUpdated(peerId, mgr.state.value)
+        }
     }
     fun copyOtpToClipboard(otpCode: String) {
         val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -740,16 +748,22 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch { activeFileServer().fetchRemoteDirectory(host, port, path) }
     }
     fun downloadRemoteFile(entry: RemoteFileEntry, dest: File? = null) {
-        val peer = _connectedPeers.value.firstOrNull { !it.ipAddress.isNullOrBlank() }
+        val selectedPeerId = _uiState.value.selectedWorkspacePeerId
+        val peer = _connectedPeers.value.firstOrNull { !selectedPeerId.isNullOrBlank() && it.deviceId == selectedPeerId }
+            ?: _connectedPeers.value.firstOrNull { !it.ipAddress.isNullOrBlank() }
             ?: _connectedPeers.value.firstOrNull()
-        val host = _uiState.value.fileExplorer.selectedPeerHost ?: peer?.ipAddress
+        val host = peer?.ipAddress?.takeIf { it.isNotBlank() } ?: _uiState.value.fileExplorer.selectedPeerHost
         val port = if (peer != null && peer.httpStreamPort > 0) peer.httpStreamPort else activeFileServer().getListeningPort()
         val out = dest ?: File(RemoteFileAndStreamServer.defaultDownloadsDirectory(getApplication()), entry.name)
         if (!host.isNullOrBlank()) {
             viewModelScope.launch { activeFileServer().downloadFile(host, port, entry.path, out) }
         } else {
             activeFileServer().requestBtFileDownload(entry) { pkt ->
-                (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt, targetDeviceId = peer?.deviceId, preferLowPowerBt = true) ?: false
+                (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(
+                    pkt,
+                    targetDeviceId = selectedPeerId ?: peer?.deviceId,
+                    preferLowPowerBt = true
+                ) ?: false
             }
         }
     }
@@ -859,6 +873,12 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 isNotificationListenerConnected = PermissionRequirementChecker.isNotificationListenerEnabled(getApplication())
             )
         }
+    }
+    fun sendHeartbeatPulseAndRefreshStatus() {
+        refreshSystemStatus()
+        (boundRouter ?: HybridTransportService.activeRouter)?.sendHeartbeatPulseNow(
+            preferredPeerId = _uiState.value.selectedWorkspacePeerId
+        )
     }
     fun prepareWifiDirectQrGroup() {
         val router = boundRouter ?: HybridTransportService.activeRouter

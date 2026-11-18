@@ -559,7 +559,7 @@ class RemoteFileAndStreamServer(
                 _state.value = _state.value.copy(
                     selectedPeerHost = null,
                     entries = emptyList(),
-                    isLoading = false,
+                    isLoading = true,
                     isTransportElevating = true,
                     lastError = null,
                     statusNote = "Bluetooth link — loading files & waking Wi-Fi..."

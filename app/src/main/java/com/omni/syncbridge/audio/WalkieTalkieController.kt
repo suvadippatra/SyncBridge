@@ -39,9 +39,9 @@ data class WalkieTalkieUiState(
 
 /**
  * Tap-once continuous two-way Walkie-Talkie controller supporting both Wi-Fi UDP (16 kHz PCM
- * on dedicated port 45457) and Bluetooth RFCOMM packet streaming (`WalkieTalkieAudioFramePacket`)
+ * on dedicated port 45459) and Bluetooth RFCOMM packet streaming (`WalkieTalkieAudioFramePacket`)
  * with Acoustic Echo Canceler and Noise Suppressor so two devices communicate cleanly without
- * conflicting with Studio multi-speaker playback.
+ * conflicting with Studio multi-speaker playback or the HTTP File Server on 45457.
  */
 class WalkieTalkieController(
     private val scope: CoroutineScope,
@@ -194,7 +194,12 @@ class WalkieTalkieController(
     }
 
     fun handleIncomingBtAudioFrame(frame: ControlPacket.WalkieTalkieAudioFramePacket) {
-        if (!_uiState.value.isActive && !_uiState.value.isPeerTransmitting) return
+        val current = _uiState.value
+        if (!current.isActive && !current.isPeerTransmitting) return
+        val activePeer = current.activePeerId
+        if (!activePeer.isNullOrBlank() && frame.senderDeviceId.isNotBlank() && frame.senderDeviceId != activePeer) {
+            return
+        }
         val pcmBytes = runCatching {
             Base64.decode(frame.pcm16Base64, Base64.NO_WRAP)
         }.getOrNull() ?: return
@@ -351,7 +356,12 @@ class WalkieTalkieController(
         udpRxJob = scope.launch(Dispatchers.IO) {
             val socket = runCatching {
                 DatagramSocket(WALKIE_UDP_PORT).apply { reuseAddress = true }
-            }.getOrNull() ?: return@launch
+            }.getOrElse {
+                _uiState.value = _uiState.value.copy(
+                    lastError = "UDP port $WALKIE_UDP_PORT busy — using Bluetooth voice stream"
+                )
+                return@launch
+            }
             udpRxSocket = socket
             val rxBuf = ByteArray(UDP_HEADER_BYTES + FRAME_BYTES_20MS * 4)
             try {
@@ -410,7 +420,7 @@ class WalkieTalkieController(
     }
 
     companion object {
-        const val WALKIE_UDP_PORT = 45457
+        const val WALKIE_UDP_PORT = 45459
         const val SAMPLE_RATE_HZ = 16_000
         const val FRAME_BYTES_20MS = 640
         const val BT_CHUNK_BYTES_40MS = 1_280

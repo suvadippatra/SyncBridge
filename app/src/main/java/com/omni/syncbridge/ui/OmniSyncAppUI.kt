@@ -274,7 +274,7 @@ fun OmniSyncAppUI(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            AudioCaptureForegroundService.start(context)
+            AudioCaptureForegroundService.startMicrophone(context)
             viewModel.startLiveMicCapture()
         }
     }
@@ -755,17 +755,25 @@ fun OmniSyncAppUI(
                                         mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
                                     }
                                 },
-                                onStopCapture = { viewModel.stopSystemAudioCapture() },
+                                onStopCapture = {
+                                    viewModel.stopSystemAudioCapture()
+                                    if (!uiState.walkieTalkie.isActive && !uiState.audioEngine.isLiveMicCapturing) {
+                                        runCatching { AudioCaptureForegroundService.stop(context) }
+                                    }
+                                },
                                 onToggleLiveMic = {
                                     if (uiState.audioEngine.isLiveMicCapturing) {
                                         viewModel.stopLiveMicCapture()
+                                        if (!uiState.walkieTalkie.isActive && !uiState.audioEngine.isCapturing) {
+                                            runCatching { AudioCaptureForegroundService.stop(context) }
+                                        }
                                     } else {
                                         val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
                                             context,
                                             Manifest.permission.RECORD_AUDIO
                                         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                                         if (hasMicPerm) {
-                                            AudioCaptureForegroundService.start(context)
+                                            AudioCaptureForegroundService.startMicrophone(context)
                                             viewModel.startLiveMicCapture()
                                         } else {
                                             liveMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -1000,7 +1008,7 @@ fun OmniSyncAppUI(
                                         viewModel.refreshSystemStatus()
                                     }
                                 },
-                                onRefreshReadiness = { viewModel.refreshSystemStatus() },
+                                onRefreshReadiness = { viewModel.sendHeartbeatPulseAndRefreshStatus() },
                                 onLoadNotificationApps = { viewModel.loadInstalledAppsForNotifications() },
                                 onSelectNotifFilterMode = { viewModel.setNotificationFilterMode(it) },
                                 onSetNotifAppAllowed = { pkg, allowed ->
@@ -1863,7 +1871,7 @@ private fun WorkspacePaneForPeer(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            runCatching { AudioCaptureForegroundService.start(workspaceContext) }
+            runCatching { AudioCaptureForegroundService.startMicrophone(workspaceContext) }
             viewModel.toggleWalkieTalkieForPeer(peerId, hasMicPermission = true)
         }
     }
@@ -1965,13 +1973,16 @@ private fun WorkspacePaneForPeer(
             val isStopping = uiState.walkieTalkie.isActive && uiState.walkieTalkie.activePeerId == peerId
             if (isStopping) {
                 viewModel.toggleWalkieTalkieForPeer(peerId, hasMicPermission = true)
+                if (!uiState.audioEngine.isCapturing && !uiState.audioEngine.isLiveMicCapturing) {
+                    runCatching { AudioCaptureForegroundService.stop(workspaceContext) }
+                }
             } else {
                 val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
                     workspaceContext,
                     Manifest.permission.RECORD_AUDIO
                 ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                 if (hasMicPerm) {
-                    runCatching { AudioCaptureForegroundService.start(workspaceContext) }
+                    runCatching { AudioCaptureForegroundService.startMicrophone(workspaceContext) }
                     viewModel.toggleWalkieTalkieForPeer(peerId, hasMicPermission = true)
                 } else {
                     walkieMicLauncher.launch(Manifest.permission.RECORD_AUDIO)

@@ -56,6 +56,10 @@ data class PeerPersonalDataSnapshot(
     val contacts: List<SyncedContactEntry> = emptyList(),
     val callHistory: List<CallLogRecord> = emptyList(),
     val smsThreads: List<SmsThreadSummary> = emptyList(),
+    val hasMoreContacts: Boolean = false,
+    val hasMoreCallHistory: Boolean = false,
+    val hasMoreSmsThreads: Boolean = false,
+    val activeThreadId: Long? = null,
     val lastContactsSyncMs: Long = 0L,
     val lastCallHistorySyncMs: Long = 0L,
     val lastSmsSyncMs: Long = 0L
@@ -229,20 +233,21 @@ class PersonalDataSyncManager(
         val restored = perPeerSnapshots[cleanId]
         if (restored != null) {
             val map = restored.smsThreads.associate { it.threadId to it.recentMessages }
+            val activeTid = restored.activeThreadId ?: restored.smsThreads.firstOrNull()?.threadId
             _state.value = _state.value.copy(
                 activePeerId = cleanId,
                 contacts = restored.contacts,
                 callHistory = restored.callHistory,
                 smsThreads = restored.smsThreads,
                 threadMessagesByThreadId = map,
-                activeThreadId = restored.smsThreads.firstOrNull()?.threadId,
-                activeThreadMessages = restored.smsThreads.firstOrNull()?.recentMessages ?: emptyList(),
+                activeThreadId = activeTid,
+                activeThreadMessages = activeTid?.let { map[it] } ?: restored.smsThreads.firstOrNull()?.recentMessages ?: emptyList(),
                 lastContactsSyncMs = restored.lastContactsSyncMs,
                 lastCallHistorySyncMs = restored.lastCallHistorySyncMs,
                 lastSmsSyncMs = restored.lastSmsSyncMs,
-                hasMoreContacts = false,
-                hasMoreCallHistory = false,
-                hasMoreSmsThreads = false,
+                hasMoreContacts = restored.hasMoreContacts,
+                hasMoreCallHistory = restored.hasMoreCallHistory,
+                hasMoreSmsThreads = restored.hasMoreSmsThreads,
                 lastStatusNote = "Restored cached data for peer $cleanId"
             )
         } else {
@@ -254,13 +259,15 @@ class PersonalDataSyncManager(
         scope: DataSyncScope,
         sinceTimestampMs: Long = resolveSinceTimestamp(scope),
         pageOffset: Int = 0,
-        pageSize: Int = DEFAULT_PAGE_SIZE
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+        threadId: Long? = null
     ): Boolean {
         val pkt = ControlPacket.DeltaSyncRequestPacket(
             scope = scope,
             sinceTimestampMs = sinceTimestampMs,
             pageOffset = pageOffset.coerceAtLeast(0),
-            pageSize = pageSize.coerceIn(1, 100)
+            pageSize = pageSize.coerceIn(1, 100),
+            threadId = threadId
         )
         val sent = onSendPacket(pkt)
         _state.value = _state.value.copy(
@@ -1297,7 +1304,8 @@ class PersonalDataSyncManager(
                         pageSize = pageSize
                     )
                 DataSyncScope.GET_THREAD_MESSAGES -> {
-                    val targetTid = _state.value.activeThreadId
+                    val targetTid = request.threadId
+                        ?: _state.value.activeThreadId
                         ?: querySmsConversations().firstOrNull()?.threadId
                     if (targetTid != null) {
                         loadOrRequestThreadMessages(threadId = targetTid, isHubRole = true)
@@ -1466,6 +1474,10 @@ class PersonalDataSyncManager(
             contacts = cur.contacts.take(150),
             callHistory = cur.callHistory.take(100),
             smsThreads = cur.smsThreads.take(60),
+            hasMoreContacts = cur.hasMoreContacts,
+            hasMoreCallHistory = cur.hasMoreCallHistory,
+            hasMoreSmsThreads = cur.hasMoreSmsThreads,
+            activeThreadId = cur.activeThreadId,
             lastContactsSyncMs = cur.lastContactsSyncMs,
             lastCallHistorySyncMs = cur.lastCallHistorySyncMs,
             lastSmsSyncMs = cur.lastSmsSyncMs

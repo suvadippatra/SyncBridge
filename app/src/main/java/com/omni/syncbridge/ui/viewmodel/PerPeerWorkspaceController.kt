@@ -139,6 +139,7 @@ class PerPeerWorkspaceController(
                 }
             }
         } else if (peerDevice != null) {
+            updateWorkspace(cleanId) { it.copy(isLoading = true, fileState = it.fileState.copy(isLoading = true)) }
             routerProvider()?.sendPacket(
                 ControlPacket.BtFileListPacket(requestPath = ""),
                 targetDeviceId = cleanId,
@@ -175,10 +176,13 @@ class PerPeerWorkspaceController(
         updateWorkspace(cleanId) { ws ->
             ws.copy(mirroredNotifications = ws.mirroredNotifications.filterNot { it.notifKey == notificationKey })
         }
-        routerProvider()?.sendPacket(
-            ControlPacket.NotificationActionCommand(notifKey = notificationKey, dismiss = true),
-            targetDeviceId = cleanId
-        )
+        val router = routerProvider()
+        if (router != null && router.settingsStore.twoWayNotificationDismissSync.value) {
+            router.sendPacket(
+                ControlPacket.NotificationActionCommand(notifKey = notificationKey, dismiss = true),
+                targetDeviceId = cleanId
+            )
+        }
     }
 
     fun onClearAllNotifications(peerId: String) {
@@ -219,20 +223,44 @@ class PerPeerWorkspaceController(
     }
 
     /**
-     * Fixes FILE-2: Synchronizes live streaming URLs, download/upload progress bars, and transfer
-     * records from [RemoteFileAndStreamServer] into the active workspace's [FileExplorerUiState]
-     * so playing media or downloading files inside [DeviceWorkspaceScreen] updates the UI immediately!
+     * Synchronizes live streaming URLs, download/upload progress bars, Bluetooth fallback directory
+     * listings, and transfer records from [RemoteFileAndStreamServer] into the active workspace's
+     * [FileExplorerUiState] so playing media, browsing via BT, or downloading files inside
+     * [DeviceWorkspaceScreen] updates the UI immediately!
      */
     fun onFileServerStateUpdated(serverState: FileExplorerUiState) {
         val activeId = _selectedWorkspacePeerId.value ?: return
         updateWorkspace(activeId) { ws ->
+            val syncBtEntries = serverState.isBluetoothFallbackActive || ws.fileState.selectedPeerHost.isNullOrBlank()
+            val nextCurrentPath = if (syncBtEntries) serverState.currentPath else ws.currentDirectoryPath
+            val nextParentPath = if (syncBtEntries) serverState.parentPath else ws.parentDirectoryPath
+            val nextEntries = if (syncBtEntries && (serverState.entries.isNotEmpty() || !serverState.isLoading)) {
+                serverState.entries
+            } else {
+                ws.directoryEntries
+            }
+            val nextFreeBytes = if (syncBtEntries && serverState.totalSpaceBytes > 0L) serverState.freeSpaceBytes else ws.storageFreeBytes
+            val nextTotalBytes = if (syncBtEntries && serverState.totalSpaceBytes > 0L) serverState.totalSpaceBytes else ws.storageTotalBytes
+
             ws.copy(
+                isLoading = serverState.isLoading,
+                currentDirectoryPath = nextCurrentPath,
+                parentDirectoryPath = nextParentPath,
+                directoryEntries = nextEntries,
+                storageFreeBytes = nextFreeBytes,
+                storageTotalBytes = nextTotalBytes,
                 fileState = ws.fileState.copy(
                     isServerRunning = serverState.isServerRunning,
                     isLoading = serverState.isLoading,
                     isUploading = serverState.isUploading,
                     isDownloading = serverState.isDownloading,
                     isTransportElevating = serverState.isTransportElevating,
+                    isBluetoothFallbackActive = serverState.isBluetoothFallbackActive,
+                    currentPath = nextCurrentPath,
+                    parentPath = nextParentPath,
+                    entries = nextEntries,
+                    freeSpaceBytes = nextFreeBytes,
+                    totalSpaceBytes = nextTotalBytes,
                     transferProgress = serverState.transferProgress,
                     transferLabel = serverState.transferLabel,
                     activeStreamUrl = serverState.activeStreamUrl,
@@ -338,6 +366,7 @@ class PerPeerWorkspaceController(
             mgr.setActivePeerId(cleanId)
             // When inspecting a remote peer's workspace, always request thread messages from that remote peer!
             mgr.loadOrRequestThreadMessages(threadId, recipientAddress, isHubRole = false)
+            onPersonalDataUpdated(cleanId, mgr.state.value)
         }
     }
 
@@ -390,6 +419,7 @@ class PerPeerWorkspaceController(
                 DataSyncScope.SMS_THREADS, DataSyncScope.GET_THREAD_MESSAGES -> mgr.syncOrRequestSmsThreads(isHubRole = false)
                 DataSyncScope.ALL -> mgr.requestAllDataFromHost(DataSyncScope.ALL)
             }
+            onPersonalDataUpdated(cleanId, mgr.state.value)
         }
     }
 }

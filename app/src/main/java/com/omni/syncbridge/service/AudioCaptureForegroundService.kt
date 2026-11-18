@@ -16,8 +16,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Dedicated MediaProjection foreground service required on Android 10+ (API 29+)
- * to capture system playback audio via AudioPlaybackCaptureConfiguration.
+ * Dedicated audio capture foreground service supporting both:
+ * - [MODE_MEDIA_PROJECTION] (`FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`) for system audio capture
+ * - [MODE_MICROPHONE] (`FOREGROUND_SERVICE_TYPE_MICROPHONE`) for Live Mic and Walkie-Talkie capture
  */
 class AudioCaptureForegroundService : Service() {
 
@@ -34,8 +35,20 @@ class AudioCaptureForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val captureMode = intent?.getStringExtra(EXTRA_CAPTURE_MODE) ?: MODE_MEDIA_PROJECTION
+        val isMicMode = captureMode == MODE_MICROPHONE
+        val notification = buildNotification(isMicMode)
+        if (isMicMode) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -62,17 +75,20 @@ class AudioCaptureForegroundService : Service() {
                 "Audio Sharing",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows when device audio is being shared to connected speakers"
+                description = "Shows when device audio or microphone is being shared to connected devices"
                 setShowBadge(false)
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(): Notification =
+    private fun buildNotification(isMicMode: Boolean = false): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Sharing Audio")
-            .setContentText("Streaming device audio to connected speakers")
+            .setContentTitle(if (isMicMode) "Live Microphone Active" else "Sharing Audio")
+            .setContentText(
+                if (isMicMode) "Streaming live voice to connected device"
+                else "Streaming device audio to connected speakers"
+            )
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
             .setOngoing(true)
             .build()
@@ -82,19 +98,27 @@ class AudioCaptureForegroundService : Service() {
         private const val NOTIFICATION_ID = 1002
         const val ACTION_START = "com.omni.syncbridge.action.START_AUDIO_CAPTURE"
         const val ACTION_STOP = "com.omni.syncbridge.action.STOP_AUDIO_CAPTURE"
+        const val EXTRA_CAPTURE_MODE = "extra_capture_mode"
+        const val MODE_MEDIA_PROJECTION = "media_projection"
+        const val MODE_MICROPHONE = "microphone"
 
         private val _isCapturing = MutableStateFlow(false)
         val isCapturing: StateFlow<Boolean> = _isCapturing.asStateFlow()
 
-        fun start(context: Context) {
+        fun start(context: Context, mode: String = MODE_MEDIA_PROJECTION) {
             val intent = Intent(context, AudioCaptureForegroundService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_CAPTURE_MODE, mode)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
+        }
+
+        fun startMicrophone(context: Context) {
+            start(context, MODE_MICROPHONE)
         }
 
         fun stop(context: Context) {

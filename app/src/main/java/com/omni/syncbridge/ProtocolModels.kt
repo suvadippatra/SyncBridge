@@ -800,7 +800,8 @@ sealed interface ControlPacket {
         val scope: DataSyncScope,
         val sinceTimestampMs: Long = 0L,
         val pageOffset: Int = 0,
-        val pageSize: Int = 30
+        val pageSize: Int = 30,
+        val threadId: Long? = null
     ) : ControlPacket
 
     @Serializable
@@ -835,7 +836,7 @@ sealed interface ControlPacket {
         val isActive: Boolean,
         val transportLabel: String = "",
         val senderDeviceId: String = "",
-        val udpPort: Int = 45457
+        val udpPort: Int = 45459
     ) : ControlPacket
 
     @Serializable

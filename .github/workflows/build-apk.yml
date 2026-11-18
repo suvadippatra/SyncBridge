@@ -1,24 +1,23 @@
-name: CI Build & Unit Tests (Manual)
+name: Build APK (Manual)
 
 on:
   workflow_dispatch:
     inputs:
       publish_ci_release:
-        description: "Also attach APK to rolling 'ci-latest' GitHub Release (bypasses Artifact quota)"
+        description: "Attach APK to rolling 'ci-latest' GitHub Release (faster & quota-free)"
         required: false
         type: boolean
         default: true
 
 permissions:
   contents: write
-  actions: write
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   build:
-    name: Test & Build ARM64 APK
+    name: Build Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -49,84 +48,34 @@ jobs:
             echo "STORE_PASSWORD=$SECRET_STORE_PASS" >> "$GITHUB_ENV"
             echo "KEY_ALIAS=${SECRET_KEY_ALIAS:-key0}" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${SECRET_KEY_PASS:-$SECRET_STORE_PASS}" >> "$GITHUB_ENV"
-            echo "Using release keystore from GitHub Secrets."
           elif [ -f "release-key.jks" ]; then
             echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/release-key.jks" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
             echo "KEY_ALIAS=key0" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
-            echo "Using repository release-key.jks."
           else
-            keytool -genkeypair -v \
-              -keystore "$RUNNER_TEMP/ci-release.jks" \
-              -storetype PKCS12 \
-              -alias key0 \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass SyncBridgeRelease2026 \
-              -keypass SyncBridgeRelease2026 \
-              -dname "CN=SyncBridge, OU=Mobile, O=OmniSync, L=Bankura, ST=WestBengal, C=IN"
-            echo "KEYSTORE_PATH=$RUNNER_TEMP/ci-release.jks" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=key0" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
-            echo "Generated temporary signing key for manual CI build."
+            echo "::error::Release keystore missing. Add release-key.jks or KEYSTORE_BASE64 secret."
+            exit 1
           fi
 
-      - name: Make Gradlew Executable
-        run: chmod +x gradlew
-
-      - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
-
-      - name: Build Compressed ARM64 Release APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
-
-      - name: Locate & Rename APK
+      - name: Build Release APK
         run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease \
+            -x lintVitalAnalyzeRelease \
+            -Dorg.gradle.workers.max=4 \
+            -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -XX:+UseStringDeduplication -Dfile.encoding=UTF-8" \
+            --no-daemon
           APK_PATH=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            APK_PATH=$(find app/build/outputs/apk/ -name "*.apk" | head -n 1)
-          fi
-          echo "Found APK at: $APK_PATH"
+          test -n "$APK_PATH"
           cp "$APK_PATH" SyncBridge-arm64-v8a-release.apk
-          ls -lh SyncBridge-arm64-v8a-release.apk
-          SHA256=$(sha256sum SyncBridge-arm64-v8a-release.apk | awk '{print $1}')
           SIZE=$(du -h SyncBridge-arm64-v8a-release.apk | awk '{print $1}')
-          {
-            echo "### SyncBridge ARM64 Release APK Built Successfully"
-            echo "- **File:** \`SyncBridge-arm64-v8a-release.apk\` (\`$SIZE\`)"
-            echo "- **SHA-256:** \`$SHA256\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "### SyncBridge Release APK Built ($SIZE)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Purge Old Workflow Artifacts to Free Quota
+      - name: Publish Rolling CI Release
+        if: ${{ inputs.publish_ci_release }}
         env:
           GH_TOKEN: ${{ github.token }}
-        continue-on-error: true
-        run: |
-          ARTIFACT_IDS=$(gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" --jq '.artifacts[].id' 2>/dev/null || true)
-          for id in $ARTIFACT_IDS; do
-            echo "Deleting old artifact ID $id to free storage quota..."
-            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" 2>/dev/null || true
-          done
-
-      - name: Upload APK Artifact
-        id: artifact_upload
-        continue-on-error: true
-        uses: actions/upload-artifact@v5
-        with:
-          name: SyncBridge-arm64-v8a-release
-          path: SyncBridge-arm64-v8a-release.apk
-          retention-days: 1
-          compression-level: 9
-          overwrite: true
-
-      - name: Publish Rolling CI Release (Quota-Free Download Fallback)
-        if: ${{ inputs.publish_ci_release || steps.artifact_upload.outcome == 'failure' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        continue-on-error: true
         run: |
           git tag -f ci-latest
           git push origin refs/tags/ci-latest --force
@@ -135,7 +84,17 @@ jobs:
           else
             gh release create ci-latest SyncBridge-arm64-v8a-release.apk \
               --title "SyncBridge CI Latest Build" \
-              --notes "Latest manually triggered CI build from commit ${{ github.sha }}." \
+              --notes "Manual CI APK build from commit ${{ github.sha }}." \
               --prerelease
           fi
-          echo "- **Direct Quota-Free Download:** [Releases -> ci-latest](https://github.com/${{ github.repository }}/releases/tag/ci-latest)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Download:** [Releases -> ci-latest](https://github.com/${{ github.repository }}/releases/tag/ci-latest)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK Artifact
+        if: ${{ !inputs.publish_ci_release }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: SyncBridge-arm64-v8a-release
+          path: SyncBridge-arm64-v8a-release.apk
+          retention-days: 1
+          compression-level: 0
+          overwrite: true

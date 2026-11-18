@@ -1,9 +1,12 @@
 # SyncBridge
 
-[![Build Compressed ARM64 Release APK](https://github.com/omni/syncbridge/actions/workflows/build-apk.yml/badge.svg)](https://github.com/omni/syncbridge/actions/workflows/build-apk.yml)
+[![ARM64 build](https://img.shields.io/github/actions/workflow/status/suvadippatra/SyncBridge/build-apk.yml?label=ARM64%20build)](https://github.com/suvadippatra/SyncBridge/actions/workflows/build-apk.yml)
+
 [![minSdk 26](https://img.shields.io/badge/minSdk-26%20(Android%208.0)-blue.svg)](https://developer.android.com/about/versions/oreo)
+
 [![targetSdk 36](https://img.shields.io/badge/targetSdk-36%20(Android%2016)-green.svg)](https://developer.android.com)
-[![Architecture](https://img.shields.io/badge/Architecture-Clean%20P2P%20%7C%20Zero%20Cloud-orange.svg)](#architecture)
+
+[![Architecture](https://img.shields.io/badge/Architecture-Clean%20P2P%20%7C%20Zero%20Cloud-orange.svg)](#build--architecture)
 
 SyncBridge is a high-performance, private peer-to-peer device bridge for Android. It seamlessly unites phone calls, SMS conversations, notification mirroring, multi-speaker synchronized audio/video playback, and remote file browsing across phones, tablets, and companion devices over local **Wi-Fi Direct**, **Local Hotspot**, **Bluetooth RFCOMM**, and **LAN**—with **zero cloud servers** and **zero internet dependency**.
 
@@ -96,23 +99,25 @@ app/src/main/java/com/omni/syncbridge/
 
 ### Compiling via GitHub Actions (ARM64-v8a with R8 Shrinking)
 
-SyncBridge includes a pre-configured CI workflow at [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml).
+SyncBridge includes manually triggered (`workflow_dispatch`) APK build workflows at [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml) (**Build APK (Manual)**) and [`.github/workflows/release-apk.yml`](.github/workflows/release-apk.yml) (**Release APK (Manual)**).
 
-Every commit or release tag automatically triggers:
-1. Setup of Temurin JDK 21 and Gradle 9.3.
-2. Execution of R8 whole-program optimization and code shrinking.
-3. Filtering to `arm64-v8a` architecture for the smallest APK footprint.
-4. Upload of the production-ready `SyncBridge-arm64-v8a-release.apk` artifact.
+Running a workflow from the Actions tab performs:
+1. Shallow checkout + Temurin JDK 21 and Gradle cache restore.
+2. Fast release APK compilation (`assembleRelease -x lintVitalAnalyzeRelease`) with R8 optimization and resource shrinking—skipping debug builds and `testDebugUnitTest`.
+3. Direct publishing of `SyncBridge-arm64-v8a-release.apk` to the `ci-latest` or versioned GitHub Release without redundant artifact uploads.
 
 ### Compiling Locally
 
 ```bash
 # Clone the repository
-git clone https://github.com/omni/syncbridge.git
-cd syncbridge
+git clone https://github.com/suvadippatra/SyncBridge.git
+cd SyncBridge
 
-# Build the release APK
+# Build the release APK directly (skips testDebugUnitTest for faster local APK builds)
 ./gradlew assembleRelease
+
+# Optional: run unit tests separately when validating changes
+./gradlew testDebugUnitTest
 
 # The compressed ARM64 APK will be generated at:
 # app/build/outputs/apk/release/app-release.apk
