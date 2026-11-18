@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -22,7 +23,12 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -54,14 +60,28 @@ fun RecentsListView(
         return
     }
 
-    val displayedLogs = remember(callLogs) { callLogs.take(30) }
+    val listState = rememberLazyListState()
+    var lastTriggeredSize by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(hasMore, callLogs.size) {
+        snapshotFlow {
+            val total = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            hasMore && total > 0 && lastVisible >= total - 5
+        }.collect { nearBottom ->
+            if (nearBottom && lastTriggeredSize != callLogs.size) {
+                lastTriggeredSize = callLogs.size
+                onLoadOlder()
+            }
+        }
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().testTag("recents_list"),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        items(displayedLogs, key = { it.id }) { log ->
+        items(callLogs, key = { it.id }) { log ->
             val isMissed = log.callType == CallLogEntryType.MISSED || log.callType == CallLogEntryType.REJECTED
             val isExpanded = expandedCallLogId == log.id
             val displayName = if (!log.cachedName.isNullOrBlank()) log.cachedName else log.number
@@ -181,7 +201,20 @@ fun ContactsListView(
         }
     }
 
-    val displayedContacts = remember(filteredContacts) { filteredContacts.take(30) }
+    val listState = rememberLazyListState()
+    var lastTriggeredSize by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(hasMore, filteredContacts.size) {
+        snapshotFlow {
+            val total = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            hasMore && total > 0 && lastVisible >= total - 5
+        }.collect { nearBottom ->
+            if (nearBottom && lastTriggeredSize != filteredContacts.size) {
+                lastTriggeredSize = filteredContacts.size
+                onLoadOlder()
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         OutlinedTextField(
@@ -211,11 +244,12 @@ fun ContactsListView(
             )
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize().testTag("contacts_list"),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(displayedContacts, key = { it.contactId }) { contact ->
+                items(filteredContacts, key = { it.contactId }) { contact ->
                     val initial = contact.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
                     Card(
                         modifier = Modifier.fillMaxWidth().testTag("contact_${contact.contactId}"),

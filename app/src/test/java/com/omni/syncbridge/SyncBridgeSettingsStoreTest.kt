@@ -152,7 +152,6 @@ class SyncBridgeSettingsStoreTest {
 
         assertTrue(store.hotspotAutoWakeEnabled.value)
         assertTrue(store.backpackSpeakerFirewallEnabled.value)
-        assertTrue(store.powerModules.value.isHeartbeatAutoHealEnabled)
 
         store.setTopologyMode(TopologyMode.HOST)
         store.setConnectionPriority(ConnectionPriority.WIFI_DIRECT_FIRST)
@@ -162,11 +161,7 @@ class SyncBridgeSettingsStoreTest {
         store.setBackpackSpeakerFirewallEnabled(false)
         store.setPowerModules(
             PowerSavingModules(
-                isAudioEngineEnabled = false,
-                isFileServerEnabled = true,
                 isTruecallerScraperEnabled = true,
-                isSmsSyncEnabled = false,
-                isHeartbeatAutoHealEnabled = false,
                 isSingleHeadphoneBypassEnabled = true
             )
         )
@@ -186,10 +181,8 @@ class SyncBridgeSettingsStoreTest {
         assertEquals("AA:BB:CC:11:22:33", reloaded.savedHeadphoneMac.value)
         assertFalse(reloaded.hotspotAutoWakeEnabled.value)
         assertFalse(reloaded.backpackSpeakerFirewallEnabled.value)
-        assertFalse(reloaded.powerModules.value.isAudioEngineEnabled)
         assertTrue(reloaded.powerModules.value.isTruecallerScraperEnabled)
-        assertFalse(reloaded.powerModules.value.isSmsSyncEnabled)
-        assertFalse(reloaded.powerModules.value.isHeartbeatAutoHealEnabled)
+        assertTrue(reloaded.powerModules.value.isSingleHeadphoneBypassEnabled)
         assertEquals(340L, reloaded.audioCalibration.value.actionDelayMs)
         assertEquals(240L, reloaded.audioCalibration.value.masterSpeakerDelayMs)
         assertEquals(-25L, reloaded.audioCalibration.value.perDeviceOffsetMap["peer-tablet"])
@@ -198,5 +191,31 @@ class SyncBridgeSettingsStoreTest {
         assertEquals(AppThemeMode.DAY, reloaded.themeMode.value)
         assertEquals(AppFontPreset.BOLD, reloaded.fontPreset.value)
         assertFalse(reloaded.dynamicColor.value)
+    }
+
+    @Test
+    fun `activity log store persists entries across instances and clears cleanly`() {
+        val logStore = com.omni.syncbridge.data.ActivityLogStore(context)
+        logStore.clearAll()
+        logStore.log(
+            category = com.omni.syncbridge.data.ActivityLogCategory.HEALS,
+            title = "Auto-Heal triggered",
+            detail = "Pixel 9 woke via Bluetooth RFCOMM",
+            peerName = "Pixel 9"
+        )
+        logStore.log(
+            category = com.omni.syncbridge.data.ActivityLogCategory.CALLS,
+            title = "Missed call",
+            detail = "+1 555-0100",
+            isError = true
+        )
+
+        val reloaded = com.omni.syncbridge.data.ActivityLogStore(context)
+        assertEquals(2, reloaded.entries.value.size)
+        assertEquals(com.omni.syncbridge.data.ActivityLogCategory.CALLS, reloaded.entries.value.first().category)
+        assertTrue(reloaded.entries.value.first().isError)
+
+        reloaded.clearAll()
+        assertTrue(reloaded.entries.value.isEmpty())
     }
 }

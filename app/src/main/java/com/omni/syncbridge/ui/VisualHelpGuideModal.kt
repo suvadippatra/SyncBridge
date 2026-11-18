@@ -78,10 +78,10 @@ private val VISUAL_HELP_ITEMS = listOf(
     VisualHelpItem(
         id = "role_modes",
         category = HelpCategory.ROLES,
-        title = "Host, Receiver & Simultaneous Modes",
+        title = "Add a Device, 6-Digit Verification & Dual QR",
         badge = "Devices Tab",
-        summary = "Host Phone holds your primary SIM, calls, and files inside a bag or desk. Receiver / Companion is the tablet or secondary phone in your hand. Simultaneous Mode makes both devices act as Host and Companion at once.",
-        howToUse = "Tap one of the 3 Material shape cards on the Devices tab first to confirm your role and start discovery.",
+        summary = "Tap 'Add a Device' to choose Host or Receiver and scan role-filtered Bluetooth (BLE beacon) or Wi-Fi (Same Wi-Fi & Wi-Fi Direct) peers. First-time links display a shared 6-digit verification code on both devices (or scan a Bluetooth / Wi-Fi QR code); once saved, 'Connect' reconnects immediately.",
+        howToUse = "Tap 'Add a Device' -> select Bluetooth or Wi-Fi tab -> tap 'Connect' and confirm the 6-digit code, or tap 'Show / Scan QR'.",
         sketchType = HelpSketchType.ROLES_BRIDGE
     ),
     VisualHelpItem(
@@ -96,10 +96,10 @@ private val VISUAL_HELP_ITEMS = listOf(
     VisualHelpItem(
         id = "studio_groups",
         category = HelpCategory.STUDIO,
-        title = "Synchronized Movie/Music Player & Broadcast Groups",
+        title = "Minimalist 2×2 Studio Deck, 8D Mixer & Audio Tune",
         badge = "Studio Tab",
-        summary = "Stream video or music files, Live Mic (meeting PA), or System Audio across multiple phones with sub-5ms acoustic alignment. Host can broadcast openly to all connected devices or lock the group with a password.",
-        howToUse = "Pick a video/audio file or tap Create Group on the Studio tab. Any group member can Play, Pause, or Seek simultaneously.",
+        summary = "The 2×2 Hero Deck ('Live Play', 'Live Mic', 'System Audio', 'Create Group') starts synchronized broadcasts with zero subtitle clutter. Use the top status bar's '8D Mixer', 'Screen Cast', and 'Tune' buttons to open on-demand pro sheets on phones or side-by-side panes on tablets.",
+        howToUse = "Tap any 2×2 Studio tile to start a stream, or tap '8D Mixer' / 'Tune' in the top status strip to adjust surround positions, EQ, and gain.",
         sketchType = HelpSketchType.STUDIO_SYNC_GROUP
     ),
     VisualHelpItem(
@@ -114,19 +114,19 @@ private val VISUAL_HELP_ITEMS = listOf(
     VisualHelpItem(
         id = "backpack_mode",
         category = HelpCategory.POWER,
-        title = "Backpack Mode (Pocket & Bag Screen Guard)",
-        badge = "Top Bar Shield Icon",
-        summary = "Dims the Host phone screen to 1% black OLED, blocks accidental pocket touches, silences local speakers during bridged alerts, and sheds thermal load inside a backpack.",
-        howToUse = "Tap the Backpack icon in the top bar before putting your Host phone in a bag. Tap 'Exit Backpack Mode Now' anytime to unlock.",
+        title = "Top Bar Default Device Switcher, Quick Share & Backpack Guard",
+        badge = "Top App Bar",
+        summary = "Tap the top status pill to switch your Default Device, 1-tap wake an idle device, or toggle Remote Hotspot. Tap the Share icon for instant Quick Share & Clipboard Sync, or the Backpack icon to dim the OLED screen in your bag.",
+        howToUse = "Tap the Top Bar status pill to switch/wake your Default Device, or tap the Share icon to send files and clipboard text from any tab.",
         sketchType = HelpSketchType.BACKPACK_SHIELD
     ),
     VisualHelpItem(
         id = "keep_alive_health",
         category = HelpCategory.POWER,
-        title = "Connection Health & Deep-Sleep Keep-Alive",
-        badge = "Settings -> Connection",
-        summary = "Sends tiny periodic heartbeat pulses over Bluetooth or Wi-Fi so neither device drops the bridge during deep sleep or long inactivity, while tracking real-time signal strength.",
-        howToUse = "Keep 'Deep-Sleep Keep-Alive' enabled in Settings -> Connection & Power.",
+        title = "Sleep Auto-Reconnect & Wake-on-Demand Command Queue",
+        badge = "Settings -> Network",
+        summary = "Automatically heals Bluetooth and Wi-Fi links to your saved Default Device in the background. If you dial a call, send an SMS, or open Remote Files while the Default Device is asleep, SyncBridge queues the action, wakes the link, and dispatches it automatically.",
+        howToUse = "Configure 'Auto-Reconnect Default Device' and 'Wake & Queue Calls, SMS & Files' in Settings -> Network & Hotspot.",
         sketchType = HelpSketchType.KEEP_ALIVE_PULSE
     )
 )
@@ -555,8 +555,6 @@ private fun AnimatedFeatureSketchCanvas(sketchType: HelpSketchType) {
 fun ConnectionHealthKeepAliveCard(
     uiState: SyncBridgeUiState,
     peers: List<PeerDeviceState> = emptyList(),
-    keepAliveEnabled: Boolean,
-    onToggleKeepAlive: (Boolean) -> Unit,
     onToggleExpandDetails: () -> Unit = {},
     onSendHeartbeatPulseNow: () -> Unit
 ) {
@@ -625,22 +623,22 @@ fun ConnectionHealthKeepAliveCard(
                     }
                     Column {
                         Text(
-                            "Connection Health & Deep-Sleep Keep-Alive",
+                            "Connection Health & Deep-Sleep Monitor",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            if (keepAliveEnabled) "Periodic heartbeat active • Prevents sleep disconnects"
-                            else "Heartbeat paused",
+                            "Auto-Heal always active • Tap for TX/RX counters",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                Switch(
-                    checked = keepAliveEnabled,
-                    onCheckedChange = onToggleKeepAlive,
-                    modifier = Modifier.testTag("keep_alive_heartbeat_switch")
+                Icon(
+                    imageVector = Icons.Default.Info,
+                    contentDescription = "Toggle Diagnostics",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 

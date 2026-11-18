@@ -40,14 +40,14 @@ class BackpackAndPowerManagerTest {
                 enableBackpackMode = false,
                 moduleToggles = mapOf(
                     BridgeModuleKeys.TRUECALLER_SCRAPER to true,
-                    BridgeModuleKeys.FILE_SERVER to false
+                    BridgeModuleKeys.SINGLE_HEADPHONE_BYPASS to true
                 )
             )
         )
         assertFalse(manager.state.value.isBackpackMode)
         assertFalse(manager.state.value.isSpeakerMuted)
         assertTrue(manager.state.value.modules.isTruecallerScraperEnabled)
-        assertFalse(manager.state.value.modules.isFileServerEnabled)
+        assertTrue(manager.state.value.modules.isSingleHeadphoneBypassEnabled)
         assertTrue(AutoBypassAccessibilityService.isTruecallerScraperEnabled.value)
     }
 

@@ -1,5 +1,11 @@
 package com.omni.syncbridge.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,15 +24,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.MoreVert
@@ -54,7 +60,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,18 +70,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.BtConnectionStatus
-import com.omni.syncbridge.BtDeviceClassIcon
+import com.omni.syncbridge.ConnectionLifecycleState
 import com.omni.syncbridge.DiscoveredBtDevice
 import com.omni.syncbridge.HotspotBand
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.SavedPeerRecord
 import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.TransportType
-import kotlinx.coroutines.delay
+import com.omni.syncbridge.data.ActivityLogEntry
 import java.util.Locale
 
 private data class MergedPeerDevice(
@@ -110,16 +114,29 @@ fun OverviewScreen(
     onRenamePeer: (String, String) -> Unit = { _, _ -> },
     onDisconnectPeerKeepSaved: (String) -> Unit = {},
     onRemoveSavedPeer: (String) -> Unit = {},
-    onReconnectSavedPeer: (String) -> Unit = {}
+    onReconnectSavedPeer: (String) -> Unit = {},
+    onInitiateBtPairing: (DiscoveredBtDevice) -> Unit = { onConnectBluetoothDevice(it.macAddress) },
+    onInitiateLanPairing: (com.omni.syncbridge.DiscoveredLanPeer) -> Unit = { onConnectLanPeer(it) },
+    onAcceptPairing: () -> Unit = {},
+    onDeclinePairing: () -> Unit = {},
+    onOpenQrWithMode: (com.omni.syncbridge.QrTransportMode) -> Unit = { onOpenQrPairing() },
+    activityLogEntries: List<ActivityLogEntry> = emptyList(),
+    onClearActivityLog: () -> Unit = {}
 ) {
-    var isScanningTriggered by remember { mutableStateOf(false) }
-    var rolePromptWarning by remember { mutableStateOf(false) }
-    var roleConfirmedForSearch by remember {
-        mutableStateOf(true)
-    }
+    var showAddDeviceSheet by remember { mutableStateOf(false) }
+    var showActivityLog by remember { mutableStateOf(false) }
     var sheetTargetDevice by remember { mutableStateOf<MergedPeerDevice?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var isRenamingInSheet by remember { mutableStateOf(false) }
+
+    if (showActivityLog) {
+        ActivityLogSubPage(
+            entries = activityLogEntries,
+            onClearAll = onClearActivityLog,
+            onBack = { showActivityLog = false }
+        )
+        return
+    }
 
     val mergedDevices = remember(connectedPeers, uiState.savedPeers, uiState.defaultPeerId) {
         val byId = LinkedHashMap<String, MergedPeerDevice>()
@@ -159,279 +176,300 @@ fun OverviewScreen(
         )
     }
 
-    val primaryPeer = connectedPeers.firstOrNull()
-    val activeTransport = primaryPeer?.activeTransport ?: uiState.localNode.activeTransport
-    val peerLimitReached = false
+    val connectedMergedDevices = remember(mergedDevices) {
+        mergedDevices.filter { it.livePeer != null }
+    }
+    val savedOfflineDevices = remember(mergedDevices) {
+        mergedDevices.filter { it.livePeer == null }
+    }
+
     val isAnyConnecting = uiState.discoveredBtDevices.any { it.connectionStatus == BtConnectionStatus.CONNECTING }
 
-    var lastConnectedCount by remember { mutableStateOf(connectedPeers.size) }
-    LaunchedEffect(connectedPeers.size) {
-        if (connectedPeers.size > lastConnectedCount) {
-            isScanningTriggered = false
-        }
-        lastConnectedCount = connectedPeers.size
-    }
-    LaunchedEffect(isScanningTriggered) {
-        if (isScanningTriggered) {
-            delay(18_000L)
-            isScanningTriggered = false
-        }
+    val effectiveLifecycleState = when {
+        uiState.transportHealth.pendingPairingSession != null -> ConnectionLifecycleState.VERIFYING
+        connectedPeers.isNotEmpty() -> ConnectionLifecycleState.CONNECTED
+        isAnyConnecting || uiState.transportHealth.connectionLifecycleState == ConnectionLifecycleState.SEARCHING ->
+            ConnectionLifecycleState.SEARCHING
+        else -> ConnectionLifecycleState.IDLE
     }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("overview_screen_list"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
     ) {
-        // Step 1: Ask User First the Role (Host searches Receivers; Receiver searches Hosts)
-        item {
-            InteractiveRoleSelectorCard(
-                selectedMode = uiState.topologyMode,
-                roleConfirmedForSearch = roleConfirmedForSearch,
-                onSelectRoleAndActivate = { mode ->
-                    onSetTopologyMode(mode)
-                    roleConfirmedForSearch = true
-                    rolePromptWarning = false
-                }
-            )
-        }
-
-        if (rolePromptWarning && !roleConfirmedForSearch) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 680.dp)
+                .testTag("overview_screen_list"),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Primary Guided "Add a Device" Button + Active Verification Banner (only when Verifying)
             item {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Select your Role above first (Host, Receiver, or Simultaneous) so SyncBridge searches only compatible devices.",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ConnectionLifecycleStatusBanner(
+                        lifecycleState = effectiveLifecycleState,
+                        connectedCount = connectedPeers.size,
+                        pendingPairing = uiState.transportHealth.pendingPairingSession
                     )
-                }
-            }
-        }
-
-        // Step 2: Pill-Shaped Quick-Connect Action Cards (Scan & Direct QR)
-        item {
-            PillQuickConnectRow(
-                isScanningTriggered = isScanningTriggered,
-                hasConnectedPeers = connectedPeers.isNotEmpty(),
-                onScanBt = {
-                    if (!roleConfirmedForSearch) {
-                        rolePromptWarning = true
-                    } else {
-                        isScanningTriggered = true
-                        onTriggerPeerScan()
-                    }
-                },
-                onOpenQr = {
-                    if (!roleConfirmedForSearch) {
-                        rolePromptWarning = true
-                    } else {
-                        onOpenQrPairing()
-                    }
-                },
-                onHotspotLink = {
-                    onTriggerHotspotWake()
-                }
-            )
-        }
-
-        val availableBtDevices = uiState.discoveredBtDevices.filter {
-            it.deviceClass != BtDeviceClassIcon.AUDIO || it.connectionStatus != BtConnectionStatus.DISCONNECTED
-        }
-
-        // Step 3: Radar Scanning Animation & Live Discovered Peers Card
-        if (isScanningTriggered || isAnyConnecting || availableBtDevices.isNotEmpty() || uiState.discoveredLanPeers.isNotEmpty()) {
-            item {
-                HeroDiscoveryAndLinkCard(
-                    localNode = uiState.localNode,
-                    localFormFactor = uiState.deviceFormFactor,
-                    primaryPeer = null,
-                    activeTransport = activeTransport,
-                    isScanning = isScanningTriggered || isAnyConnecting,
-                    isConnecting = isAnyConnecting,
-                    topologyMode = uiState.topologyMode,
-                    roleConfirmed = roleConfirmedForSearch,
-                    powerTier = uiState.transportHealth.powerTier,
-                    discoveredBtDevices = availableBtDevices,
-                    discoveredLanPeers = uiState.discoveredLanPeers,
-                    onConnectBt = onConnectBluetoothDevice,
-                    onConnectLan = onConnectLanPeer
-                )
-            }
-        }
-
-        // Step 4: Connected & Saved Devices
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Connected & Saved Devices",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (peerLimitReached) {
-                        MaterialTheme.colorScheme.tertiaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    }
-                ) {
-                    Text(
-                        text = "${connectedPeers.size} connected",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                            .testTag("connected_limit_badge")
-                    )
-                }
-            }
-        }
-
-        if (mergedDevices.isNotEmpty()) {
-            items(mergedDevices, key = { it.deviceId }) { item ->
-                MergedPeerDeviceCard(
-                    item = item,
-                    topologyMode = uiState.topologyMode,
-                    onTapOpenWorkspace = {
-                        onOpenDeviceWorkspace(item.deviceId)
-                    },
-                    onLongPressManage = {
-                        renameDraft = item.displayName
-                        isRenamingInSheet = false
-                        sheetTargetDevice = item
-                    },
-                    onReconnectSavedPeer = {
-                        val btMac = item.savedPeer?.btMac.orEmpty()
-                        if (btMac.isNotBlank()) {
-                            onConnectBluetoothDevice(btMac)
-                        } else {
-                            onReconnectSavedPeer(item.deviceId)
-                        }
-                    }
-                )
-            }
-        } else {
-            item {
-                Card(
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
+                    Button(
+                        onClick = {
+                            showAddDeviceSheet = !showAddDeviceSheet
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .height(52.dp)
+                            .testTag("add_a_device_cta_button"),
+                        shape = RoundedCornerShape(18.dp)
                     ) {
-                        Text(
-                            text = "No paired devices yet",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Select your Role above, then tap Direct QR or Scan BT.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
+                        Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Add a Device", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    }
+
+                    AnimatedVisibility(
+                        visible = showAddDeviceSheet,
+                        enter = expandVertically(
+                            expandFrom = Alignment.Top,
+                            animationSpec = tween(durationMillis = 260)
+                        ) + fadeIn(animationSpec = tween(durationMillis = 220)),
+                        exit = shrinkVertically(
+                            shrinkTowards = Alignment.Top,
+                            animationSpec = tween(durationMillis = 200)
+                        ) + fadeOut()
+                    ) {
+                        AddDeviceGuidedSheet(
+                            topologyMode = uiState.topologyMode,
+                            lifecycleState = effectiveLifecycleState,
+                            connectedCount = connectedPeers.size,
+                            pendingPairing = uiState.transportHealth.pendingPairingSession,
+                            discoveredBtDevices = uiState.discoveredBtDevices,
+                            discoveredLanPeers = uiState.discoveredLanPeers,
+                            onSelectTopologyMode = { mode -> onSetTopologyMode(mode) },
+                            onStartScan = { onTriggerPeerScan() },
+                            onConnectBtPeer = { btDev -> onInitiateBtPairing(btDev) },
+                            onConnectLanPeer = { lanPeer -> onInitiateLanPairing(lanPeer) },
+                            onOpenQrModal = { qrMode ->
+                                showAddDeviceSheet = false
+                                onOpenQrWithMode(qrMode)
+                            },
+                            onDismiss = { showAddDeviceSheet = false }
                         )
                     }
-                }
-            }
-        }
 
-        if (uiState.discoveredLanPeers.isNotEmpty() || availableBtDevices.isNotEmpty()) {
-            item {
-                val targetRoleTitle = when (uiState.topologyMode) {
-                    TopologyMode.RECEIVER -> "Available Hosts"
-                    TopologyMode.HOST, TopologyMode.SIMULTANEOUS -> "Available Nearby Devices"
-                }
-                Text(
-                    text = targetRoleTitle,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-            items(uiState.discoveredLanPeers, key = { "lan_${it.deviceId}" }) { lanPeer ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
+                        val health = uiState.transportHealth
+                        val showHealOrQueue = health.isAutoHealing || health.pendingWakeCommandCount > 0
+                        if (showHealOrQueue) {
+                            val pillLabel = buildString {
+                                if (health.isAutoHealing) {
+                                    append(health.autoHealReason.ifBlank { "Auto-Heal Active" })
+                                }
+                                if (health.pendingWakeCommandCount > 0) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("Queue Active (${health.pendingWakeCommandCount})")
+                                }
+                            }
                             Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(38.dp)
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .testTag("auto_heal_queue_status_pill")
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     Icon(
-                                        imageVector = Icons.Default.Wifi,
-                                        contentDescription = "Wi-Fi Peer",
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(18.dp)
+                                        imageVector = Icons.Default.Autorenew,
+                                        contentDescription = "Background Auto-Heal Status",
+                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = pillLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = lanPeer.deviceName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${lanPeer.topologyMode.label} · Wi-Fi (${lanPeer.host})",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        FilledTonalButton(
-                            onClick = { onConnectLanPeer(lanPeer) },
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(15.dp))
+                        } else {
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Connect")
+                        }
+
+                        FilledTonalButton(
+                            onClick = { showActivityLog = true },
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("open_activity_log_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = "Activity Log",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (activityLogEntries.isEmpty()) "Activity Log" else "Activity Log (${activityLogEntries.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
                         }
                     }
                 }
             }
-            items(availableBtDevices, key = { it.macAddress }) { btDevice ->
-                DiscoveredBluetoothDeviceCard(
-                    device = btDevice,
-                    peerLimitReached = peerLimitReached,
-                    onConnect = { onConnectBluetoothDevice(btDevice.macAddress) },
-                    onDisconnect = { onDisconnectBluetoothDevice(btDevice.macAddress) }
-                )
+
+            // Section 1: Connected Devices (Emerges from top to bottom ONLY when at least 1 device is connected)
+            item {
+                AnimatedVisibility(
+                    visible = connectedMergedDevices.isNotEmpty(),
+                    enter = expandVertically(
+                        expandFrom = Alignment.Top,
+                        animationSpec = tween(durationMillis = 280)
+                    ) + fadeIn(animationSpec = tween(durationMillis = 240)),
+                    exit = shrinkVertically(
+                        shrinkTowards = Alignment.Top,
+                        animationSpec = tween(durationMillis = 200)
+                    ) + fadeOut()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Connected Devices",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    text = "${connectedMergedDevices.size} Active",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                        .testTag("connected_limit_badge")
+                                )
+                            }
+                        }
+
+                        connectedMergedDevices.forEach { item ->
+                            MergedPeerDeviceCard(
+                                item = item,
+                                topologyMode = uiState.topologyMode,
+                                onTapOpenWorkspace = {
+                                    onOpenDeviceWorkspace(item.deviceId)
+                                },
+                                onLongPressManage = {
+                                    renameDraft = item.displayName
+                                    isRenamingInSheet = false
+                                    sheetTargetDevice = item
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Section 2: Saved Devices (Emerges from top to bottom when previously paired devices exist)
+            item {
+                AnimatedVisibility(
+                    visible = savedOfflineDevices.isNotEmpty(),
+                    enter = expandVertically(
+                        expandFrom = Alignment.Top,
+                        animationSpec = tween(durationMillis = 280)
+                    ) + fadeIn(animationSpec = tween(durationMillis = 240)),
+                    exit = shrinkVertically(
+                        shrinkTowards = Alignment.Top,
+                        animationSpec = tween(durationMillis = 200)
+                    ) + fadeOut()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Saved Devices",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        savedOfflineDevices.forEach { item ->
+                            MergedPeerDeviceCard(
+                                item = item,
+                                topologyMode = uiState.topologyMode,
+                                onTapOpenWorkspace = {
+                                    onOpenDeviceWorkspace(item.deviceId)
+                                },
+                                onLongPressManage = {
+                                    renameDraft = item.displayName
+                                    isRenamingInSheet = false
+                                    sheetTargetDevice = item
+                                },
+                                onReconnectSavedPeer = {
+                                    val btMac = item.savedPeer?.btMac.orEmpty()
+                                    if (btMac.isNotBlank()) {
+                                        onConnectBluetoothDevice(btMac)
+                                    } else {
+                                        onReconnectSavedPeer(item.deviceId)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Minimalist Empty State when neither Connected nor Saved devices exist
+            if (connectedMergedDevices.isEmpty() && savedOfflineDevices.isEmpty()) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(22.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 22.dp, horizontal = 18.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "No paired devices yet",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
         }
+    }
+
+    val pendingPairingSession = uiState.transportHealth.pendingPairingSession
+    if (pendingPairingSession != null) {
+        PairingVerificationDialog(
+            session = pendingPairingSession,
+            onAccept = onAcceptPairing,
+            onDecline = onDeclinePairing
+        )
     }
 
     val activeSheetDevice = sheetTargetDevice
@@ -584,7 +622,7 @@ private fun MergedPeerDeviceCard(
     val live = item.livePeer
     val isConnected = live != null
     val isTablet = live?.isTablet == true
-    val transportLabel = if (live != null) badgeForTransport(live.activeTransport) else "Offline · Saved"
+    val transportLabel = if (live != null) badgeForTransport(live.activeTransport) else "Saved"
 
     ElevatedCard(
         modifier = Modifier
@@ -688,8 +726,13 @@ private fun MergedPeerDeviceCard(
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
                             )
+                            val roleHint = item.savedPeer?.topologyMode?.label ?: live?.topologyMode?.label
                             Text(
-                                text = transportLabel,
+                                text = if (!isConnected && !roleHint.isNullOrBlank()) {
+                                    "$transportLabel · $roleHint"
+                                } else {
+                                    transportLabel
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isConnected) {
                                     MaterialTheme.colorScheme.primary
@@ -709,7 +752,7 @@ private fun MergedPeerDeviceCard(
                         shape = RoundedCornerShape(999.dp),
                         modifier = Modifier.testTag("reconnect_saved_peer_${item.deviceId}")
                     ) {
-                        Text("Reconnect", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        Text("Connect", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                     }
                     Spacer(modifier = Modifier.width(4.dp))
                 }
@@ -725,7 +768,7 @@ private fun MergedPeerDeviceCard(
                 }
             }
 
-            if (live != null) {
+            if (live != null && live.hasLiveTelemetry) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -742,9 +785,10 @@ private fun MergedPeerDeviceCard(
                         icon = Icons.Default.Wifi,
                         text = "Wi-Fi ${live.wifiSignalPercent}%"
                     )
+                    val cellTypePrefix = live.cellularNetworkType.ifBlank { "SIM" }
                     TelemetryChip(
                         icon = Icons.Default.SignalCellularAlt,
-                        text = if (live.hasSimCard) "SIM ${live.cellularSignalBars}/4" else "No SIM"
+                        text = if (live.hasSimCard) "$cellTypePrefix ${live.cellularSignalBars}/4" else "No SIM"
                     )
                     TelemetryChip(
                         icon = Icons.Default.BluetoothConnected,
@@ -785,139 +829,3 @@ private fun TelemetryChip(
         }
     }
 }
-
-@Composable
-private fun DiscoveredBluetoothDeviceCard(
-    device: DiscoveredBtDevice,
-    peerLimitReached: Boolean,
-    onConnect: () -> Unit,
-    onDisconnect: () -> Unit
-) {
-    val formFactorLabel = when (device.deviceClass) {
-        BtDeviceClassIcon.TABLET -> "Tablet"
-        BtDeviceClassIcon.PHONE -> "Phone"
-        BtDeviceClassIcon.AUDIO -> "Audio"
-    }
-
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("bt_device_${device.macAddress}"),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = when (device.deviceClass) {
-                                BtDeviceClassIcon.PHONE -> Icons.Default.PhoneAndroid
-                                BtDeviceClassIcon.TABLET -> Icons.Default.TabletMac
-                                BtDeviceClassIcon.AUDIO -> Icons.Default.Headphones
-                            },
-                            contentDescription = formFactorLabel,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = device.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant
-                        ) {
-                            Text(
-                                text = formFactorLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        text = buildString {
-                            append("Bluetooth")
-                            if (device.isPaired) append(" · Paired")
-                            append(" · ${device.rssi}dBm")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            when (device.connectionStatus) {
-                BtConnectionStatus.CONNECTED -> {
-                    OutlinedButton(
-                        onClick = onDisconnect,
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.testTag("bt_disconnect_${device.macAddress}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.LinkOff,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Disconnect")
-                    }
-                }
-                BtConnectionStatus.CONNECTING -> {
-                    FilledTonalButton(
-                        onClick = {},
-                        enabled = false,
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Text("Linking...")
-                    }
-                }
-                BtConnectionStatus.DISCONNECTED -> {
-                    FilledTonalButton(
-                        onClick = onConnect,
-                        enabled = !peerLimitReached,
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.testTag("bt_connect_${device.macAddress}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Link,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Connect")
-                    }
-                }
-            }
-        }
-    }
-}
-
-

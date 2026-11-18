@@ -93,7 +93,9 @@ fun DeviceWorkspaceScreen(
     onRemovePeerPermanently: () -> Unit = {},
     onSetTopologyMode: (TopologyMode) -> Unit = {},
     onOpenSettingsForNotifApps: () -> Unit,
-    onCheckScopePermissions: (PreConnectScope, () -> Unit) -> Unit = { _, action -> action() }
+    onCheckScopePermissions: (PreConnectScope, () -> Unit) -> Unit = { _, action -> action() },
+    walkieTalkieState: com.omni.syncbridge.audio.WalkieTalkieUiState = com.omni.syncbridge.audio.WalkieTalkieUiState(),
+    onToggleWalkieTalkie: () -> Unit = {}
 ) {
     // 0 = Notifications, 1 = Calls, 2 = SMS, 3 = Files
     var selectedSubTab by remember { mutableIntStateOf(0) }
@@ -149,7 +151,10 @@ fun DeviceWorkspaceScreen(
                     }
                 },
                 onQuickToggleHotspot = { onEscalateHotspot(hotspotState.activeBand) },
-                onToggleSettingsClick = { showDeviceSettings = !showDeviceSettings }
+                onToggleSettingsClick = { showDeviceSettings = !showDeviceSettings },
+                peerId = peerId,
+                walkieTalkieState = walkieTalkieState,
+                onToggleWalkieTalkie = onToggleWalkieTalkie
             )
         },
         bottomBar = {
@@ -346,8 +351,15 @@ private fun PersistentDeviceTopHeader(
     showDeviceSettings: Boolean,
     onBackClick: () -> Unit,
     onQuickToggleHotspot: () -> Unit = {},
-    onToggleSettingsClick: () -> Unit
+    onToggleSettingsClick: () -> Unit,
+    peerId: String = "",
+    walkieTalkieState: com.omni.syncbridge.audio.WalkieTalkieUiState = com.omni.syncbridge.audio.WalkieTalkieUiState(),
+    onToggleWalkieTalkie: () -> Unit = {}
 ) {
+    val isWalkieActiveHere = walkieTalkieState.isActive &&
+        (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
+    val isPeerTalkingHere = walkieTalkieState.isPeerTransmitting &&
+        (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
     val activeTransport = peer?.activeTransport ?: TransportType.NONE
     val wifiPct = peer?.wifiSignalPercent ?: 0
     val cellBars = peer?.cellularSignalBars ?: 0
@@ -364,123 +376,208 @@ private fun PersistentDeviceTopHeader(
             .fillMaxWidth()
             .testTag("workspace_persistent_header")
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            if (showBackButton) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                if (showBackButton) {
+                    IconButton(
+                        onClick = onBackClick,
+                        modifier = Modifier.testTag("workspace_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to Devices"
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (showDeviceSettings) "$displayName · Settings" else displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (peer?.isDefaultPeer == true) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "Default",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    // Responsive FlowRow so tablet split-pane and phone headers never clip!
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TelemetryBadge(peerRoleLabel)
+
+                        val linkLabel = when (activeTransport) {
+                            TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
+                            TransportType.HOTSPOT_AP -> "Hotspot AP"
+                            TransportType.LAN_MDNS -> "Wi-Fi $wifiPct%"
+                            TransportType.BLUETOOTH_RFCOMM -> "BT $btPct%"
+                            else -> "Saved Offline"
+                        }
+                        TelemetryBadge(linkLabel)
+
+                        if (hasSimCard) {
+                            TelemetryBadge("SIM ${cellBars}/4")
+                        } else {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.testTag("no_sim_device_badge")
+                            ) {
+                                Text(
+                                    text = "Wi-Fi Only",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+
+                        TelemetryBadge("🔋 $batteryPct%")
+                        if (peer != null && peer.tempCelsius > 0f) {
+                            TelemetryBadge(String.format(Locale.US, "🌡 %.0f°C", peer.tempCelsius))
+                        }
+
+                        if (isLegacyAndroid8Or9) {
+                            TelemetryBadge("Android ${if (peerSdkVersion <= 27) "8" else "9"}")
+                        }
+                    }
+                }
+
                 IconButton(
-                    onClick = onBackClick,
-                    modifier = Modifier.testTag("workspace_back_button")
+                    onClick = onToggleWalkieTalkie,
+                    modifier = Modifier.testTag("walkie_talkie_toggle_button")
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back to Devices"
+                        imageVector = if (isWalkieActiveHere) Icons.Default.Mic else Icons.Default.RecordVoiceOver,
+                        contentDescription = if (isWalkieActiveHere) "Stop Walkie-Talkie" else "Start Walkie-Talkie",
+                        tint = when {
+                            isWalkieActiveHere -> MaterialTheme.colorScheme.primary
+                            isPeerTalkingHere -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
-            } else {
-                Spacer(modifier = Modifier.width(8.dp))
+
+                IconButton(
+                    onClick = onQuickToggleHotspot,
+                    modifier = Modifier.testTag("workspace_top_bar_hotspot_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.WifiTethering,
+                        contentDescription = "Remote Hotspot & Internet Share",
+                        tint = if (isHotspotActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                IconButton(
+                    onClick = onToggleSettingsClick,
+                    modifier = Modifier.testTag("workspace_device_settings_button")
+                ) {
+                    Icon(
+                        imageVector = if (showDeviceSettings) Icons.Default.Close else Icons.Default.Settings,
+                        contentDescription = "Device Settings",
+                        tint = if (showDeviceSettings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
 
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 4.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = if (showDeviceSettings) "$displayName · Settings" else displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (peer?.isDefaultPeer == true) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text(
-                                text = "Default",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
+            AnimatedVisibility(visible = isWalkieActiveHere || isPeerTalkingHere || !walkieTalkieState.lastError.isNullOrBlank()) {
+                val mins = walkieTalkieState.elapsedSeconds / 60L
+                val secs = walkieTalkieState.elapsedSeconds % 60L
+                val timerStr = String.format(Locale.US, "%02d:%02d", mins, secs)
+                val bannerText = when {
+                    !walkieTalkieState.lastError.isNullOrBlank() && !isWalkieActiveHere -> walkieTalkieState.lastError
+                    isWalkieActiveHere && isPeerTalkingHere -> "Duplex Voice · ${walkieTalkieState.transportLabel} · $timerStr"
+                    isWalkieActiveHere -> "Walkie-Talkie Live · ${walkieTalkieState.transportLabel} · $timerStr"
+                    else -> "Peer Talking · ${walkieTalkieState.transportLabel} · $timerStr"
                 }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // Responsive FlowRow so tablet split-pane and phone headers never clip!
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    TelemetryBadge(peerRoleLabel)
-
-                    val linkLabel = when (activeTransport) {
-                        TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
-                        TransportType.HOTSPOT_AP -> "Hotspot AP"
-                        TransportType.LAN_MDNS -> "Wi-Fi $wifiPct%"
-                        TransportType.BLUETOOTH_RFCOMM -> "BT $btPct%"
-                        else -> "Saved Offline"
-                    }
-                    TelemetryBadge(linkLabel)
-
-                    if (hasSimCard) {
-                        TelemetryBadge("SIM ${cellBars}/4")
+                Surface(
+                    color = if (isWalkieActiveHere) {
+                        MaterialTheme.colorScheme.primaryContainer
                     } else {
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier.testTag("no_sim_device_badge")
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("walkie_talkie_status_banner"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.RecordVoiceOver,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = bannerText,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onToggleWalkieTalkie,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .testTag("walkie_talkie_banner_action_button")
                         ) {
                             Text(
-                                text = "Wi-Fi Only",
+                                text = if (isWalkieActiveHere) "End" else "Talk Back",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
-
-                    TelemetryBadge("🔋 $batteryPct%")
-
-                    if (isLegacyAndroid8Or9) {
-                        TelemetryBadge("Android ${if (peerSdkVersion <= 27) "8" else "9"}")
-                    }
                 }
-            }
-
-            IconButton(
-                onClick = onQuickToggleHotspot,
-                modifier = Modifier.testTag("workspace_top_bar_hotspot_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.WifiTethering,
-                    contentDescription = "Remote Hotspot & Internet Share",
-                    tint = if (isHotspotActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            IconButton(
-                onClick = onToggleSettingsClick,
-                modifier = Modifier.testTag("workspace_device_settings_button")
-            ) {
-                Icon(
-                    imageVector = if (showDeviceSettings) Icons.Default.Close else Icons.Default.Settings,
-                    contentDescription = "Device Settings",
-                    tint = if (showDeviceSettings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                )
             }
         }
     }

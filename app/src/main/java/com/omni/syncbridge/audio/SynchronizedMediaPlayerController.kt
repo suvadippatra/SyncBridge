@@ -307,6 +307,10 @@ internal class SynchronizedMediaPlayerController(
         val streamType = if (detectedVideo) StudioStreamType.LOCAL_VIDEO else StudioStreamType.LOCAL_AUDIO
 
         val router = routerProvider()
+        router?.ensureFileServerStarted()
+        if (router != null && router.peers.value.isNotEmpty() && router.peers.value.none { !it.ipAddress.isNullOrBlank() }) {
+            router.requestHighBandwidthLink()
+        }
         val fileServer = fileServerProvider() ?: router?.fileAndStreamServer
         val preferredHostIp = router?.health?.value?.localIpv4
             ?: RemoteFileAndStreamServer.resolveLocalHighSpeedIpv4()

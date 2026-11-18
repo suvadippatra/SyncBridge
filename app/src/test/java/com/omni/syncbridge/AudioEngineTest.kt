@@ -221,4 +221,74 @@ class AudioEngineTest {
 
         engine.release()
     }
+
+    @Test
+    fun `walkie talkie controller handles udp framing, single tap bt or wifi toggle, and remote peer state`() {
+        val sent = mutableListOf<Triple<ControlPacket, String?, Boolean>>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+        val controller = com.omni.syncbridge.audio.WalkieTalkieController(
+            scope = scope,
+            localDeviceIdProvider = { "node-host" },
+            onSendPacket = { pkt, target, preferBt ->
+                sent.add(Triple(pkt, target, preferBt))
+                true
+            }
+        )
+
+        // 1. UDP binary framing round-trip
+        val pcm = ByteArray(com.omni.syncbridge.audio.WalkieTalkieController.FRAME_BYTES_20MS) { (it % 64).toByte() }
+        val wire = com.omni.syncbridge.audio.WalkieTalkieController.encodeUdpAudioDatagram(sequence = 19, pcmBytes = pcm)
+        val decoded = com.omni.syncbridge.audio.WalkieTalkieController.decodeUdpAudioDatagram(wire)
+        assertNotNull(decoded)
+        assertEquals(19, decoded!!.first)
+        assertEquals(pcm.size, decoded.second.size)
+
+        val btPeer = PeerDeviceState(
+            deviceId = "peer-bt",
+            deviceName = "BT Phone",
+            batteryPct = 85,
+            tempCelsius = 32.0f,
+            isCharging = false,
+            isBackpackMode = false,
+            activeTransport = TransportType.BLUETOOTH_RFCOMM,
+            ipAddress = null
+        )
+
+        // 2. Requires mic permission
+        assertFalse(controller.toggleWalkieTalkie("peer-bt", listOf(btPeer), hasMicPermission = false))
+        assertFalse(controller.uiState.value.isActive)
+        assertNotNull(controller.uiState.value.lastError)
+
+        // 3. Single tap starts continuous BT RFCOMM voice link
+        assertTrue(controller.toggleWalkieTalkie("peer-bt", listOf(btPeer), hasMicPermission = true))
+        assertTrue(controller.uiState.value.isActive)
+        assertEquals("peer-bt", controller.uiState.value.activePeerId)
+        assertEquals("BT RFCOMM 16kHz", controller.uiState.value.transportLabel)
+        val startCmd = sent.last().first as ControlPacket.WalkieTalkieCommand
+        assertTrue(startCmd.isActive)
+        assertTrue(sent.last().third) // preferLowPowerBt = true
+
+        // 4. Remote peer replies concurrently (duplex)
+        controller.handleRemoteCommand(
+            "peer-bt",
+            ControlPacket.WalkieTalkieCommand(isActive = true, transportLabel = "BT RFCOMM 16kHz", senderDeviceId = "peer-bt")
+        )
+        assertTrue(controller.uiState.value.isPeerTransmitting)
+
+        // 5. Second tap stops local TX while peer is still talking
+        assertTrue(controller.toggleWalkieTalkie("peer-bt", listOf(btPeer), hasMicPermission = true))
+        assertFalse(controller.uiState.value.isActive)
+        val stopCmd = sent.last().first as ControlPacket.WalkieTalkieCommand
+        assertFalse(stopCmd.isActive)
+
+        // 6. Remote stop resets Walkie-Talkie state cleanly
+        controller.handleRemoteCommand(
+            "peer-bt",
+            ControlPacket.WalkieTalkieCommand(isActive = false, senderDeviceId = "peer-bt")
+        )
+        assertFalse(controller.uiState.value.isPeerTransmitting)
+        assertNull(controller.uiState.value.activePeerId)
+
+        controller.destroy()
+    }
 }

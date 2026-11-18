@@ -91,4 +91,30 @@ class ConnectionController(
     fun setBluetoothEnabledWhileOnHotspot(enabled: Boolean, peerId: String? = null) {
         routerProvider()?.setBluetoothEnabledWhileOnHotspot(enabled, peerId)
     }
+
+    fun initiatePairingWithPeer(
+        peerDeviceId: String,
+        peerDeviceName: String,
+        peerRole: TopologyMode,
+        transport: com.omni.syncbridge.TransportType,
+        btMac: String = "",
+        ipAddress: String? = null
+    ) {
+        routerProvider()?.initiatePairingWithPeer(
+            peerDeviceId = peerDeviceId,
+            peerDeviceName = peerDeviceName,
+            peerRole = peerRole,
+            transport = transport,
+            btMac = btMac,
+            ipAddress = ipAddress
+        )
+    }
+
+    fun acceptIncomingPairing() {
+        routerProvider()?.acceptIncomingPairing()
+    }
+
+    fun declineIncomingPairing() {
+        routerProvider()?.declineIncomingPairing()
+    }
 }

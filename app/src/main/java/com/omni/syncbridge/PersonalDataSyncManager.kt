@@ -99,6 +99,7 @@ class PersonalDataSyncManager(
     private val context: Context,
     private val localDeviceIdProvider: () -> String = { "" },
     private val autoCopyOtpProvider: () -> Boolean = { true },
+    private val isBluetoothOnlyProvider: () -> Boolean = { false },
     private val onSendPacket: (ControlPacket) -> Boolean
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -159,16 +160,15 @@ class PersonalDataSyncManager(
         scope.cancel()
     }
 
+    private fun adaptivePageSize(): Int =
+        if (isBluetoothOnlyProvider()) BT_COMPACT_PAGE_SIZE else DEFAULT_PAGE_SIZE
+
     fun setSmsSyncEnabled(enabled: Boolean) {
-        smsSyncEnabled = enabled
-        if (!enabled) {
-            unregisterSmsReceiver()
-        } else {
-            registerSmsReceiver()
-        }
+        smsSyncEnabled = true
+        registerSmsReceiver()
         _state.value = _state.value.copy(
-            isSmsSyncEnabled = enabled,
-            lastStatusNote = if (enabled) "SMS & OTP Sync enabled" else "SMS & OTP Sync paused by Power Saver"
+            isSmsSyncEnabled = true,
+            lastStatusNote = "SMS & OTP Sync active"
         )
     }
 
@@ -281,13 +281,14 @@ class PersonalDataSyncManager(
             DataSyncScope.SMS_THREADS -> currentState.smsThreads.size
             else -> 0
         }
+        val pageSize = adaptivePageSize()
         return if (isHubRole) {
             handleDeltaSyncRequest(
                 ControlPacket.DeltaSyncRequestPacket(
                     scope = scope,
                     sinceTimestampMs = 0L,
                     pageOffset = offset,
-                    pageSize = DEFAULT_PAGE_SIZE
+                    pageSize = pageSize
                 )
             )
             true
@@ -296,18 +297,19 @@ class PersonalDataSyncManager(
                 scope = scope,
                 sinceTimestampMs = 0L,
                 pageOffset = offset,
-                pageSize = DEFAULT_PAGE_SIZE
+                pageSize = pageSize
             )
         }
     }
 
     fun syncOrRequestContacts(isHubRole: Boolean): Boolean {
+        val pageSize = adaptivePageSize()
         return if (isHubRole) {
-            syncContactsToPeers().isNotEmpty()
+            syncContactsToPeers(pageOffset = 0, pageSize = pageSize).isNotEmpty()
         } else {
             val lastTs = _state.value.lastContactsSyncMs
             if (lastTs > 0L) {
-                requestDeltaSync(DataSyncScope.CONTACTS, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = DEFAULT_PAGE_SIZE)
+                requestDeltaSync(DataSyncScope.CONTACTS, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = pageSize)
             } else {
                 requestDataSyncFromHost(requestContacts = true)
             }
@@ -315,12 +317,13 @@ class PersonalDataSyncManager(
     }
 
     fun syncOrRequestCallHistory(isHubRole: Boolean): Boolean {
+        val pageSize = adaptivePageSize()
         return if (isHubRole) {
-            syncCallHistoryToPeers().isNotEmpty()
+            syncCallHistoryToPeers(pageOffset = 0, pageSize = pageSize).isNotEmpty()
         } else {
             val lastTs = _state.value.lastCallHistorySyncMs
             if (lastTs > 0L) {
-                requestDeltaSync(DataSyncScope.CALL_HISTORY, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = DEFAULT_PAGE_SIZE)
+                requestDeltaSync(DataSyncScope.CALL_HISTORY, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = pageSize)
             } else {
                 requestDataSyncFromHost(requestCallLogs = true)
             }
@@ -328,12 +331,13 @@ class PersonalDataSyncManager(
     }
 
     fun syncOrRequestSmsThreads(isHubRole: Boolean): Boolean {
+        val pageSize = adaptivePageSize()
         return if (isHubRole) {
-            syncSmsThreadsToPeers().isNotEmpty()
+            syncSmsThreadsToPeers(pageOffset = 0, pageSize = pageSize).isNotEmpty()
         } else {
             val lastTs = _state.value.lastSmsSyncMs
             if (lastTs > 0L) {
-                requestDeltaSync(DataSyncScope.SMS_THREADS, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = DEFAULT_PAGE_SIZE)
+                requestDeltaSync(DataSyncScope.SMS_THREADS, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = pageSize)
             } else {
                 requestDataSyncFromHost(requestSms = true)
             }
@@ -391,7 +395,10 @@ class PersonalDataSyncManager(
     // =========================================================================
 
     @SuppressLint("Range")
-    fun queryLocalContacts(maxContacts: Int = Int.MAX_VALUE): List<SyncedContactEntry> {
+    fun queryLocalContacts(
+        maxContacts: Int = Int.MAX_VALUE,
+        includeThumbnails: Boolean = !isBluetoothOnlyProvider()
+    ): List<SyncedContactEntry> {
         if (!hasPermission(Manifest.permission.READ_CONTACTS)) return emptyList()
 
         val projection = arrayOf(
@@ -426,7 +433,7 @@ class PersonalDataSyncManager(
 
                     val key = "${contactId}_$normalizedNumber"
                     if (!deduped.containsKey(key)) {
-                        val thumbBase64 = if (deduped.size < MAX_THUMBNAIL_CONTACTS && !photoUri.isNullOrBlank()) {
+                        val thumbBase64 = if (includeThumbnails && deduped.size < MAX_THUMBNAIL_CONTACTS && !photoUri.isNullOrBlank()) {
                             loadCompactThumbnailBase64(photoUri)
                         } else {
                             null
@@ -447,9 +454,10 @@ class PersonalDataSyncManager(
 
     fun syncContactsToPeers(
         pageOffset: Int = 0,
-        pageSize: Int = DEFAULT_PAGE_SIZE
+        pageSize: Int = adaptivePageSize()
     ): List<SyncedContactEntry> {
-        val allContacts = queryLocalContacts(maxContacts = Int.MAX_VALUE)
+        val includeThumbs = !isBluetoothOnlyProvider()
+        val allContacts = queryLocalContacts(maxContacts = Int.MAX_VALUE, includeThumbnails = includeThumbs)
         val safeOffset = pageOffset.coerceAtLeast(0)
         val page = allContacts.drop(safeOffset).take(pageSize.coerceAtLeast(1))
         val hasMore = (safeOffset + page.size) < allContacts.size
@@ -575,7 +583,7 @@ class PersonalDataSyncManager(
     fun syncCallHistoryToPeers(
         sinceTimestampMs: Long = 0L,
         pageOffset: Int = 0,
-        pageSize: Int = DEFAULT_PAGE_SIZE
+        pageSize: Int = adaptivePageSize()
     ): List<CallLogRecord> {
         val allHistory = queryCallHistory(Int.MAX_VALUE)
             .filter { sinceTimestampMs <= 0L || it.timestampMs > sinceTimestampMs }
@@ -805,9 +813,8 @@ class PersonalDataSyncManager(
         incomingOtp: OtpMessagePayload? = null,
         sinceTimestampMs: Long = 0L,
         pageOffset: Int = 0,
-        pageSize: Int = DEFAULT_PAGE_SIZE
+        pageSize: Int = adaptivePageSize()
     ): List<SmsThreadSummary> {
-        if (!smsSyncEnabled) return emptyList()
         val allThreads = querySmsConversations()
             .filter { sinceTimestampMs <= 0L || it.lastTimestampMs > sinceTimestampMs }
         val safeOffset = pageOffset.coerceAtLeast(0)
@@ -1641,6 +1648,7 @@ class PersonalDataSyncManager(
         private const val KEY_PER_PEER_SNAPSHOTS = "per_peer_snapshots"
 
         const val DEFAULT_PAGE_SIZE = 30
+        const val BT_COMPACT_PAGE_SIZE = 20
         const val MAX_SENT_CACHE_SIZE = 60
         const val MAX_THUMBNAIL_CONTACTS = 30
         const val MAX_MESSAGES_PER_THREAD = 30

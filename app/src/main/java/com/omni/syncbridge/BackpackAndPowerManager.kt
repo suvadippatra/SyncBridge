@@ -24,19 +24,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.net.NetworkInterface
 
 data class PowerSavingModules(
-    val isAudioEngineEnabled: Boolean = true,
-    val isFileServerEnabled: Boolean = true,
     val isTruecallerScraperEnabled: Boolean = false,
-    val isSmsSyncEnabled: Boolean = true,
-    val isHeartbeatAutoHealEnabled: Boolean = true,
     val isSingleHeadphoneBypassEnabled: Boolean = false
 ) {
     fun toModuleMap(): Map<String, Boolean> = mapOf(
-        BridgeModuleKeys.AUDIO_ENGINE to isAudioEngineEnabled,
-        BridgeModuleKeys.FILE_SERVER to isFileServerEnabled,
         BridgeModuleKeys.TRUECALLER_SCRAPER to isTruecallerScraperEnabled,
-        BridgeModuleKeys.SMS_SYNC to isSmsSyncEnabled,
-        BridgeModuleKeys.HEARTBEAT_AUTO_HEAL to isHeartbeatAutoHealEnabled,
         BridgeModuleKeys.SINGLE_HEADPHONE_BYPASS to isSingleHeadphoneBypassEnabled
     )
 }
@@ -63,15 +55,11 @@ data class BackpackFirewallState(
 )
 
 /**
- * Callback interface allowing runtime subsystems (Audio DSP, NanoHTTPD File Server, SMS Sync)
- * to start or stop dynamically when modular power-saving switches are toggled.
+ * Callback interface allowing optional subsystems (Truecaller Scraper, Headphone Bypass)
+ * to start or stop dynamically when toggled.
  */
 interface ModuleLifecycleController {
-    fun onAudioEngineToggled(enabled: Boolean) {}
-    fun onFileServerToggled(enabled: Boolean) {}
-    fun onSmsSyncToggled(enabled: Boolean) {}
     fun onTruecallerScraperToggled(enabled: Boolean) {}
-    fun onHeartbeatAutoHealToggled(enabled: Boolean) {}
     fun onSingleHeadphoneBypassToggled(enabled: Boolean) {}
 }
 
@@ -239,13 +227,8 @@ class BackpackAndPowerManager(
         updateModules(
             transform = { current ->
                 current.copy(
-                    isAudioEngineEnabled = toggles[BridgeModuleKeys.AUDIO_ENGINE] ?: current.isAudioEngineEnabled,
-                    isFileServerEnabled = toggles[BridgeModuleKeys.FILE_SERVER] ?: current.isFileServerEnabled,
                     isTruecallerScraperEnabled = toggles[BridgeModuleKeys.TRUECALLER_SCRAPER]
                         ?: current.isTruecallerScraperEnabled,
-                    isSmsSyncEnabled = toggles[BridgeModuleKeys.SMS_SYNC] ?: current.isSmsSyncEnabled,
-                    isHeartbeatAutoHealEnabled = toggles[BridgeModuleKeys.HEARTBEAT_AUTO_HEAL]
-                        ?: current.isHeartbeatAutoHealEnabled,
                     isSingleHeadphoneBypassEnabled = toggles[BridgeModuleKeys.SINGLE_HEADPHONE_BYPASS]
                         ?: current.isSingleHeadphoneBypassEnabled
                 )
@@ -363,18 +346,6 @@ class BackpackAndPowerManager(
         if (old.isSingleHeadphoneBypassEnabled != updated.isSingleHeadphoneBypassEnabled) {
             AutoBypassAccessibilityService.setSingleHeadphoneBypassEnabled(updated.isSingleHeadphoneBypassEnabled)
             moduleController?.onSingleHeadphoneBypassToggled(updated.isSingleHeadphoneBypassEnabled)
-        }
-        if (old.isAudioEngineEnabled != updated.isAudioEngineEnabled) {
-            moduleController?.onAudioEngineToggled(updated.isAudioEngineEnabled)
-        }
-        if (old.isFileServerEnabled != updated.isFileServerEnabled) {
-            moduleController?.onFileServerToggled(updated.isFileServerEnabled)
-        }
-        if (old.isSmsSyncEnabled != updated.isSmsSyncEnabled) {
-            moduleController?.onSmsSyncToggled(updated.isSmsSyncEnabled)
-        }
-        if (old.isHeartbeatAutoHealEnabled != updated.isHeartbeatAutoHealEnabled) {
-            moduleController?.onHeartbeatAutoHealToggled(updated.isHeartbeatAutoHealEnabled)
         }
     }
 

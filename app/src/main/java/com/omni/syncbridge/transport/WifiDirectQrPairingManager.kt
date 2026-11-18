@@ -468,7 +468,12 @@ class WifiDirectQrPairingManager(context: Context) {
         }
 
         fun generateQrBitmap(payload: ControlPacket.QrPairingPayload, sizePx: Int = 512): Bitmap {
-            val jsonPayload = PacketCodec.encodePacket(payload.copy(btMac = ""))
+            val normalizedPayload = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) {
+                payload
+            } else {
+                payload.copy(btMac = "")
+            }
+            val jsonPayload = PacketCodec.encodePacket(normalizedPayload)
             val hints = mapOf(EncodeHintType.CHARACTER_SET to "UTF-8", EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M, EncodeHintType.MARGIN to 1)
             val matrix = QRCodeWriter().encode(jsonPayload, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
             val pixels = IntArray(sizePx * sizePx)
@@ -533,8 +538,14 @@ class WifiDirectQrPairingManager(context: Context) {
         fun parseDecodedQrString(rawText: String): ControlPacket.QrPairingPayload? {
             val trimmed = rawText.trim()
             if (trimmed.isEmpty()) return null
-            return runCatching { (PacketCodec.decodePacket(trimmed) as? ControlPacket.QrPairingPayload)?.copy(btMac = "") }.getOrNull()
-                ?: runCatching { PacketCodec.json.decodeFromString<ControlPacket.QrPairingPayload>(trimmed).copy(btMac = "") }.getOrNull()
+            val decoded = runCatching { PacketCodec.decodePacket(trimmed) as? ControlPacket.QrPairingPayload }.getOrNull()
+                ?: runCatching { PacketCodec.json.decodeFromString<ControlPacket.QrPairingPayload>(trimmed) }.getOrNull()
+                ?: return null
+            return if (decoded.qrTransportMode == QrTransportMode.BLUETOOTH) {
+                decoded
+            } else {
+                decoded.copy(btMac = "")
+            }
         }
     }
 }

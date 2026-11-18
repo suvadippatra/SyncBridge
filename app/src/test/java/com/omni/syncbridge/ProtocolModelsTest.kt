@@ -173,6 +173,35 @@ class ProtocolModelsTest {
                 sinceTimestampMs = 4000L,
                 pageOffset = 0,
                 pageSize = 30
+            ),
+            ControlPacket.PairRequestPacket(
+                sessionId = "pair-101",
+                initiatorDeviceId = "node-alpha",
+                initiatorDeviceName = "Pixel 9 Pro",
+                initiatorRole = TopologyMode.HOST,
+                initiatorNonce = "nonceA123",
+                transport = TransportType.BLUETOOTH_RFCOMM,
+                savedTokenHmac = "hmac-abc"
+            ),
+            ControlPacket.PairChallengeResponsePacket(
+                sessionId = "pair-101",
+                responderDeviceId = "node-beta",
+                responderDeviceName = "Galaxy Tab S9",
+                responderRole = TopologyMode.RECEIVER,
+                initiatorNonce = "nonceA123",
+                responderNonce = "nonceB456",
+                verificationCode = "482915",
+                autoAcceptedSavedPeer = false,
+                sessionAuthToken = "session-tok-1"
+            ),
+            ControlPacket.PairConfirmPacket(
+                sessionId = "pair-101",
+                senderDeviceId = "node-beta",
+                senderDeviceName = "Galaxy Tab S9",
+                senderRole = TopologyMode.RECEIVER,
+                accepted = true,
+                verificationCode = "482915",
+                sessionAuthToken = "trusted-tok-999"
             )
         )
 
@@ -184,5 +213,24 @@ class ProtocolModelsTest {
 
         val encodedState = PacketCodec.encodeDeviceState(sampleState)
         assertEquals(sampleState, PacketCodec.decodeDeviceState(encodedState))
+    }
+
+    @Test
+    fun `computeSixDigitVerificationCode is deterministic and symmetric across peers`() {
+        val codeFromA = PacketCodec.computeSixDigitVerificationCode(
+            deviceIdA = "host-pixel",
+            deviceIdB = "receiver-tab",
+            nonceA = "n1",
+            nonceB = "n2"
+        )
+        val codeFromB = PacketCodec.computeSixDigitVerificationCode(
+            deviceIdA = "receiver-tab",
+            deviceIdB = "host-pixel",
+            nonceA = "n2",
+            nonceB = "n1"
+        )
+        assertEquals(6, codeFromA.length)
+        assertEquals(codeFromA, codeFromB)
+        assertEquals("${codeFromA.substring(0, 3)} ${codeFromA.substring(3, 6)}", PacketCodec.formatSixDigitCode(codeFromA))
     }
 }

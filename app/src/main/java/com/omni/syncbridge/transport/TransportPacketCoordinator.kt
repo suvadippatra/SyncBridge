@@ -1,6 +1,7 @@
 package com.omni.syncbridge
 
 import android.content.Context
+import com.omni.syncbridge.data.ActivityLogCategory
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -14,6 +15,8 @@ class TransportPacketCoordinator(
     private val router: TransportRouter,
     private val peerMap: ConcurrentHashMap<String, PeerDeviceState>
 ) {
+
+    private val lastCallStatesByKey = ConcurrentHashMap<String, CallSyncState>()
 
     private val deduplicationCache = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
@@ -66,25 +69,38 @@ class TransportPacketCoordinator(
         val staleLanEntry = peerMap.remove("lan-$host")
 
         val existing = peerMap[peerId] ?: staleLanEntry
+        val isSaved = router.settingsStore.getSavedPeer(peerId) != null
         val base = (existing ?: PeerDeviceState(
             deviceId = peerId,
             deviceName = peerId,
-            batteryPct = 100,
-            tempCelsius = 28.0f,
+            batteryPct = 0,
+            tempCelsius = 0f,
             isCharging = false,
             isBackpackMode = false,
-            activeTransport = transport
+            activeTransport = transport,
+            hasLiveTelemetry = false,
+            connectionLifecycleState = if (isSaved) ConnectionLifecycleState.CONNECTED else ConnectionLifecycleState.VERIFYING
         )).copy(
             deviceId = peerId,
             ipAddress = host,
             httpStreamPort = existing?.httpStreamPort ?: RemoteFileAndStreamServer.HTTP_PORT,
             activeTransport = pickHigherTransport(existing?.activeTransport, transport),
-            lastSeenEpochMs = System.currentTimeMillis()
+            lastSeenEpochMs = System.currentTimeMillis(),
+            hasLiveTelemetry = existing?.hasLiveTelemetry ?: false
         )
         val updated = enrichPeerWithSavedRecord(base, btAddress = null)
         peerMap[peerId] = updated
-        autoPersistConnectedPeer(updated, btAddress = null)
+        if (isSaved) {
+            autoPersistConnectedPeer(updated, btAddress = null)
+        }
         router.publishPeersInternal()
+        router.flushPendingWakeCommands(peerId)
+        router.replayActiveNotificationsToPeer(peerId)
+        router.activityLogStore.log(
+            ActivityLogCategory.HEALS,
+            "Wi-Fi peer linked",
+            "${updated.customAliasName ?: updated.deviceName} ($host)"
+        )
         router.fileAndStreamServer.drainOfflineQueueForPeer(updated) { pkt ->
             router.sendPacket(pkt, targetDeviceId = peerId, preferLowPowerBt = true)
         }
@@ -119,40 +135,88 @@ class TransportPacketCoordinator(
             is ControlPacket.HandshakeHelloPacket -> {
                 val canonicalId = rawPacket.deviceId.takeIf { it.isNotBlank() } ?: peerKey
                 val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
+                val initialSnap = rawPacket.initialTelemetry
+                val isAlreadySaved = router.settingsStore.getSavedPeer(canonicalId) != null ||
+                    rawPacket.capabilities.sessionAuthToken.isNotBlank()
 
                 router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
                 val base = (mergedExisting ?: PeerDeviceState(
                     deviceId = canonicalId,
                     deviceName = rawPacket.deviceName.ifBlank { fallbackName ?: canonicalId },
-                    batteryPct = 100,
-                    tempCelsius = 28.0f,
-                    isCharging = false,
-                    isBackpackMode = false,
+                    batteryPct = initialSnap?.batteryPct ?: 100,
+                    tempCelsius = initialSnap?.tempCelsius ?: 28.0f,
+                    isCharging = initialSnap?.isCharging ?: false,
+                    isBackpackMode = initialSnap?.isBackpackMode ?: false,
                     activeTransport = transport,
                     isTablet = rawPacket.isTablet,
-                    hasSimCard = rawPacket.capabilities.hasSimCard,
+                    hasSimCard = rawPacket.capabilities.hasSimCard || (initialSnap?.hasSimCard == true),
+                    cellularSignalBars = initialSnap?.cellularSignalBars ?: 0,
+                    cellularNetworkType = initialSnap?.cellularNetworkType.orEmpty(),
+                    wifiSignalPercent = initialSnap?.wifiSignalPercent ?: 0,
                     topologyMode = rawPacket.topologyMode,
-                    capabilities = rawPacket.capabilities
+                    capabilities = rawPacket.capabilities,
+                    hasLiveTelemetry = initialSnap != null,
+                    connectionLifecycleState = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else ConnectionLifecycleState.VERIFYING
                 )).copy(
                     deviceId = canonicalId,
                     deviceName = rawPacket.deviceName.ifBlank {
                         mergedExisting?.deviceName ?: fallbackName ?: canonicalId
                     },
                     isTablet = rawPacket.isTablet,
-                    hasSimCard = rawPacket.capabilities.hasSimCard || (mergedExisting?.hasSimCard == true),
+                    hasSimCard = rawPacket.capabilities.hasSimCard || (mergedExisting?.hasSimCard == true) || (initialSnap?.hasSimCard == true),
+                    cellularSignalBars = initialSnap?.cellularSignalBars ?: (mergedExisting?.cellularSignalBars ?: 0),
+                    cellularNetworkType = initialSnap?.cellularNetworkType?.ifBlank { mergedExisting?.cellularNetworkType.orEmpty() }
+                        ?: (mergedExisting?.cellularNetworkType.orEmpty()),
+                    wifiSignalPercent = initialSnap?.wifiSignalPercent ?: (mergedExisting?.wifiSignalPercent ?: 0),
                     topologyMode = rawPacket.topologyMode,
                     capabilities = rawPacket.capabilities,
                     activeTransport = pickHigherTransport(mergedExisting?.activeTransport, transport),
-                    lastSeenEpochMs = now
+                    lastSeenEpochMs = now,
+                    hasLiveTelemetry = (initialSnap != null) || (mergedExisting?.hasLiveTelemetry == true),
+                    connectionLifecycleState = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else (mergedExisting?.connectionLifecycleState ?: ConnectionLifecycleState.CONNECTED)
                 )
                 val updated = enrichPeerWithSavedRecord(base, btAddress)
                 peerMap[canonicalId] = updated
                 autoPersistConnectedPeer(updated, btAddress, rawPacket.capabilities.sessionAuthToken)
                 router.publishPeersInternal()
+                router.flushPendingWakeCommands(canonicalId)
+                router.replayActiveNotificationsToPeer(canonicalId)
+                router.activityLogStore.log(
+                    ActivityLogCategory.HEALS,
+                    "Connected via ${transport.name.replace('_', ' ')}",
+                    updated.customAliasName ?: updated.deviceName
+                )
                 // Drain any deferred/offline queued file transfers for this saved peer!
                 router.fileAndStreamServer.drainOfflineQueueForPeer(updated) { pkt ->
                     router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
                 }
+            }
+
+            is ControlPacket.PairRequestPacket -> {
+                router.handleIncomingPairRequestInternal(
+                    peerKey = peerKey,
+                    btAddress = btAddress,
+                    transport = transport,
+                    packet = rawPacket
+                )
+            }
+
+            is ControlPacket.PairChallengeResponsePacket -> {
+                router.handleIncomingPairChallengeResponseInternal(
+                    peerKey = peerKey,
+                    btAddress = btAddress,
+                    transport = transport,
+                    packet = rawPacket
+                )
+            }
+
+            is ControlPacket.PairConfirmPacket -> {
+                router.handleIncomingPairConfirmInternal(
+                    peerKey = peerKey,
+                    btAddress = btAddress,
+                    transport = transport,
+                    packet = rawPacket
+                )
             }
 
             is ControlPacket.HeartbeatPacket -> {
@@ -175,19 +239,26 @@ class TransportPacketCoordinator(
                         pickHigherTransport(mergedExisting?.activeTransport, rawPacket.state.activeTransport),
                         transport
                     ),
-                    lastSeenEpochMs = now
+                    lastSeenEpochMs = now,
+                    hasLiveTelemetry = true,
+                    connectionLifecycleState = ConnectionLifecycleState.CONNECTED
                 )
                 val state = enrichPeerWithSavedRecord(base, btAddress)
                 peerMap[canonicalId] = state
                 if (rawPacket.meshTelemetry.isNotEmpty()) {
                     rawPacket.meshTelemetry.forEach { peer ->
                         if (peer.deviceId.isNotBlank() && peer.deviceId != router.localDeviceId && !peerMap.containsKey(peer.deviceId)) {
-                            peerMap[peer.deviceId] = peer.copy(lastSeenEpochMs = now)
+                            peerMap[peer.deviceId] = peer.copy(
+                                lastSeenEpochMs = now,
+                                hasLiveTelemetry = true,
+                                connectionLifecycleState = ConnectionLifecycleState.CONNECTED
+                            )
                         }
                     }
                 }
                 autoPersistConnectedPeer(state, btAddress, rawPacket.state.capabilities.sessionAuthToken)
                 router.publishPeersInternal()
+                router.flushPendingWakeCommands(canonicalId)
                 router.fileAndStreamServer.drainOfflineQueueForPeer(state) { pkt ->
                     router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
                 }
@@ -263,7 +334,37 @@ class TransportPacketCoordinator(
             is ControlPacket.ModeToggleCommand -> router.backpackManager.applyRemoteModeCommand(rawPacket)
             is ControlPacket.MediaSyncCommand -> router.audioEngine.handleIncomingMediaSyncCommand(rawPacket)
             is ControlPacket.CallActionCommand -> router.telecomBridge.handleIncomingCallAction(rawPacket)
-            is ControlPacket.CallEventPacket -> router.telecomBridge.onRemoteCallEventReceived(rawPacket)
+            is ControlPacket.CallEventPacket -> {
+                val callKey = rawPacket.callId.ifBlank { rawPacket.phoneNumber.ifBlank { "call" } }
+                val prevState = lastCallStatesByKey[callKey]
+                lastCallStatesByKey[callKey] = rawPacket.state
+                val caller = rawPacket.contactName?.takeIf { it.isNotBlank() }
+                    ?: rawPacket.truecallerName?.takeIf { it.isNotBlank() }
+                    ?: rawPacket.cnapName?.takeIf { it.isNotBlank() }
+                    ?: rawPacket.phoneNumber.ifBlank { "Unknown" }
+                when {
+                    rawPacket.state == CallSyncState.RINGING && prevState != CallSyncState.RINGING -> {
+                        router.activityLogStore.log(
+                            ActivityLogCategory.CALLS,
+                            "Incoming call",
+                            "$caller (${rawPacket.phoneNumber})"
+                        )
+                    }
+                    rawPacket.state == CallSyncState.DISCONNECTED &&
+                        prevState == CallSyncState.RINGING &&
+                        rawPacket.callDurationSec <= 0 -> {
+                        router.activityLogStore.log(
+                            ActivityLogCategory.CALLS,
+                            "Missed call",
+                            "$caller (${rawPacket.phoneNumber})"
+                        )
+                    }
+                    rawPacket.state == CallSyncState.DISCONNECTED -> {
+                        lastCallStatesByKey.remove(callKey)
+                    }
+                }
+                router.telecomBridge.onRemoteCallEventReceived(rawPacket)
+            }
             is ControlPacket.HeadsetHandoffCommand -> router.headphoneController.handleRemoteHandoffCommand(rawPacket)
             is ControlPacket.ContactsSyncPacket -> {
                 val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
@@ -330,6 +431,15 @@ class TransportPacketCoordinator(
                     packet = rawPacket,
                     fallbackIp = peerIp
                 )
+            }
+            is ControlPacket.WalkieTalkieCommand -> {
+                val cleanPeer = peerKey.takeUnless {
+                    it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+                }.orEmpty()
+                router.walkieTalkieController.handleRemoteCommand(cleanPeer, rawPacket)
+            }
+            is ControlPacket.WalkieTalkieAudioFramePacket -> {
+                router.walkieTalkieController.handleIncomingBtAudioFrame(rawPacket)
             }
             else -> Unit
         }

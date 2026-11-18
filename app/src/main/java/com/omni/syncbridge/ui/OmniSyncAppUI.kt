@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backpack
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Folder
@@ -48,7 +49,9 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TabletMac
 import androidx.compose.material.icons.filled.Thermostat
@@ -105,6 +108,7 @@ import com.omni.syncbridge.HotspotBand
 import com.omni.syncbridge.MediaSyncAction
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.R
+import com.omni.syncbridge.SavedPeerRecord
 import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.TransportType
 import com.omni.syncbridge.network.CompanionInternetVpnService
@@ -141,6 +145,7 @@ fun OmniSyncAppUI(
     }
     var showPeerQuickSheet by remember { mutableStateOf(false) }
     var showQrPairingModal by remember { mutableStateOf(false) }
+    var qrModalTransportMode by remember { mutableStateOf(com.omni.syncbridge.QrTransportMode.WIFI) }
     var previousConnectedCount by remember { mutableIntStateOf(connectedPeers.size) }
 
     // Auto-dismiss QR pairing modal when a new peer connects
@@ -216,6 +221,23 @@ fun OmniSyncAppUI(
             if (projection != null) {
                 viewModel.startSystemAudioCapture(projection)
             }
+        }
+    }
+
+    var pendingCastTargetIp by remember { mutableStateOf("") }
+    val castMediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            AudioCaptureForegroundService.start(context)
+            val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            val projection = mgr?.getMediaProjection(result.resultCode, result.data!!)
+            viewModel.startCastSenderSession(
+                targetIp = pendingCastTargetIp,
+                protocol = uiState.universalCast.selectedProtocol,
+                enableDesktopMode = false,
+                mediaProjection = projection
+            )
         }
     }
 
@@ -303,12 +325,14 @@ fun OmniSyncAppUI(
                             activeTransport = activeTransport,
                             defaultPeerId = uiState.defaultPeerId,
                             peers = connectedPeers,
+                            savedPeers = uiState.savedPeers,
                             backpackScopeMode = uiState.backpackScopeMode,
                             onOpenPeerQuickSheet = { showPeerQuickSheet = true },
+                            onOpenQuickShare = { viewModel.openQuickShareSheet() },
                             onQuickBackpackToggle = {
                                 if (uiState.backpackScopeMode != BackpackScopeMode.OFF) {
                                     viewModel.setBackpackScopeMode(BackpackScopeMode.OFF)
-                                } else if (connectedPeers.isNotEmpty()) {
+                                } else if (connectedPeers.isNotEmpty() || uiState.savedPeers.isNotEmpty()) {
                                     showPeerQuickSheet = true
                                 } else {
                                     viewModel.setBackpackScopeMode(BackpackScopeMode.LOCAL)
@@ -598,7 +622,23 @@ fun OmniSyncAppUI(
                                                     viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
                                                         viewModel.connectSavedOrScannedPeer(id)
                                                     }
-                                                }
+                                                },
+                                                onInitiateBtPairing = { btDev ->
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                        viewModel.initiatePairingWithBtPeer(btDev)
+                                                    }
+                                                },
+                                                onInitiateLanPairing = { lanPeer ->
+                                                    viewModel.initiatePairingWithLanPeer(lanPeer)
+                                                },
+                                                onAcceptPairing = { viewModel.acceptIncomingPairing() },
+                                                onDeclinePairing = { viewModel.declineIncomingPairing() },
+                                                onOpenQrWithMode = { mode ->
+                                                    qrModalTransportMode = mode
+                                                    openQr()
+                                                },
+                                                activityLogEntries = uiState.activityLogEntries,
+                                                onClearActivityLog = { viewModel.clearActivityLog() }
                                             )
                                         }
                                         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -676,7 +716,23 @@ fun OmniSyncAppUI(
                                             viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
                                                 viewModel.connectSavedOrScannedPeer(id)
                                             }
-                                        }
+                                        },
+                                        onInitiateBtPairing = { btDev ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                viewModel.initiatePairingWithBtPeer(btDev)
+                                            }
+                                        },
+                                        onInitiateLanPairing = { lanPeer ->
+                                            viewModel.initiatePairingWithLanPeer(lanPeer)
+                                        },
+                                        onAcceptPairing = { viewModel.acceptIncomingPairing() },
+                                        onDeclinePairing = { viewModel.declineIncomingPairing() },
+                                        onOpenQrWithMode = { mode ->
+                                            qrModalTransportMode = mode
+                                            openQr()
+                                        },
+                                        activityLogEntries = uiState.activityLogEntries,
+                                        onClearActivityLog = { viewModel.clearActivityLog() }
                                     )
                                 }
                             }
@@ -800,11 +856,18 @@ fun OmniSyncAppUI(
                                 onAttachCastReceiverSurface = { viewModel.attachCastReceiverSurface(it) },
                                 onStartCastDiscovery = { viewModel.startCastDiscovery() },
                                 onStartCastSender = { ip, desktop ->
+                                    pendingCastTargetIp = ip
                                     viewModel.startCastSenderSession(
                                         targetIp = ip,
                                         protocol = uiState.universalCast.selectedProtocol,
                                         enableDesktopMode = desktop
                                     )
+                                    if (!desktop) {
+                                        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                                        if (mgr != null) {
+                                            runCatching { castMediaProjectionLauncher.launch(mgr.createScreenCaptureIntent()) }
+                                        }
+                                    }
                                 },
                                 onStopCastSender = { viewModel.stopCastSenderSession() }
                             )
@@ -966,6 +1029,12 @@ fun OmniSyncAppUI(
                                 },
                                 onLowBatteryGateChange = { enabled ->
                                     viewModel.setLowBatteryAutoGateEnabled(enabled)
+                                },
+                                onBackgroundAutoReconnectChange = { enabled ->
+                                    viewModel.setBackgroundAutoReconnectDefault(enabled)
+                                },
+                                onWakeOnDemandCommandsChange = { enabled ->
+                                    viewModel.setWakeOnDemandCommandsEnabled(enabled)
                                 }
                             )
                         }
@@ -989,7 +1058,7 @@ fun OmniSyncAppUI(
 
         if (showQrPairingModal) {
             QrPairingModal(
-                localPayload = uiState.localQrPairingPayload ?: viewModel.buildLocalQrPairingPayload(),
+                localPayload = uiState.localQrPairingPayload ?: viewModel.buildLocalQrPairingPayload(qrModalTransportMode),
                 isScanningCamera = uiState.isQrCameraScanning,
                 scanStatus = uiState.qrScanStatus,
                 onStartCameraScan = { viewModel.startCameraQrScanner() },
@@ -1000,7 +1069,8 @@ fun OmniSyncAppUI(
                 },
                 onDismiss = { showQrPairingModal = false },
                 onPrepareWifiDirectQrGroup = { viewModel.prepareWifiDirectQrGroup() },
-                onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) }
+                onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) },
+                initialTransportMode = qrModalTransportMode
             )
         }
 
@@ -1012,9 +1082,22 @@ fun OmniSyncAppUI(
                 PeerAndBackpackQuickSheet(
                     localNode = uiState.localNode,
                     peers = connectedPeers,
+                    savedPeers = uiState.savedPeers,
+                    defaultPeerId = uiState.defaultPeerId,
                     activeTransport = activeTransport,
                     backpackScopeMode = uiState.backpackScopeMode,
                     selectedHotspotBand = uiState.selectedHotspotBand,
+                    onSelectDefaultPeer = { peerId ->
+                        viewModel.setDefaultSavedPeer(peerId)
+                    },
+                    onWakeOrReconnectPeer = { peerId ->
+                        viewModel.wakeDefaultPeerNow(peerId)
+                        showPeerQuickSheet = false
+                    },
+                    onOpenQuickShare = {
+                        showPeerQuickSheet = false
+                        viewModel.openQuickShareSheet()
+                    },
                     onSelectHotspotBand = { viewModel.setHotspotBand(it) },
                     onSelectBackpackScope = { mode ->
                         viewModel.setBackpackScopeMode(mode)
@@ -1097,13 +1180,19 @@ private fun UltraSlimTopAppBar(
     activeTransport: TransportType,
     defaultPeerId: String,
     peers: List<PeerDeviceState>,
+    savedPeers: List<SavedPeerRecord>,
     backpackScopeMode: BackpackScopeMode,
     onOpenPeerQuickSheet: () -> Unit,
+    onOpenQuickShare: () -> Unit,
     onQuickBackpackToggle: () -> Unit
 ) {
     val singleOrDefaultPeer: PeerDeviceState? = remember(peers, defaultPeerId) {
         peers.singleOrNull()
             ?: peers.find { it.deviceId == defaultPeerId || it.isDefaultPeer }
+    }
+    val savedDefaultPeer: SavedPeerRecord? = remember(savedPeers, defaultPeerId) {
+        savedPeers.firstOrNull { it.isDefault || (defaultPeerId.isNotBlank() && it.deviceId == defaultPeerId) }
+            ?: savedPeers.firstOrNull()
     }
     val statusDotColor = when {
         peers.isNotEmpty() && (
@@ -1114,6 +1203,7 @@ private fun UltraSlimTopAppBar(
         peers.isNotEmpty() ||
             activeTransport == TransportType.BLUETOOTH_RFCOMM ||
             activeTransport == TransportType.BLE_GATT -> Color(0xFF3B82F6)
+        savedDefaultPeer != null -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.outline
     }
 
@@ -1217,6 +1307,39 @@ private fun UltraSlimTopAppBar(
                         )
                     }
                 }
+            } else if (savedDefaultPeer != null) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onOpenPeerQuickSheet() }
+                        .testTag("standby_peer_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = "Wake Default Device",
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        val defaultPeerLabel = savedDefaultPeer.customName?.takeIf { it.isNotBlank() }
+                            ?: savedDefaultPeer.deviceId
+                        Text(
+                            text = "$defaultPeerLabel · Wake",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             } else {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
@@ -1246,6 +1369,17 @@ private fun UltraSlimTopAppBar(
                         )
                     }
                 }
+            }
+
+            IconButton(
+                onClick = onOpenQuickShare,
+                modifier = Modifier.testTag("top_bar_quick_share_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Share,
+                    contentDescription = "Quick Share & Clipboard Sync",
+                    tint = MaterialTheme.colorScheme.primary
+                )
             }
 
             IconButton(
@@ -1365,19 +1499,27 @@ private fun MiniPlayerBar(
 private fun PeerAndBackpackQuickSheet(
     localNode: PeerDeviceState,
     peers: List<PeerDeviceState>,
+    savedPeers: List<SavedPeerRecord>,
+    defaultPeerId: String,
     activeTransport: TransportType,
     backpackScopeMode: BackpackScopeMode,
     selectedHotspotBand: HotspotBand,
+    onSelectDefaultPeer: (String) -> Unit,
+    onWakeOrReconnectPeer: (String?) -> Unit,
+    onOpenQuickShare: () -> Unit,
     onSelectHotspotBand: (HotspotBand) -> Unit,
     onSelectBackpackScope: (BackpackScopeMode) -> Unit,
     onWakeHotspot: () -> Unit,
     onStopHotspot: () -> Unit
 ) {
-    val primaryPeer = peers.firstOrNull()
+    val primaryPeer = peers.firstOrNull { it.deviceId == defaultPeerId || it.isDefaultPeer } ?: peers.firstOrNull()
+    val savedDefaultPeer = savedPeers.firstOrNull { it.isDefault || (defaultPeerId.isNotBlank() && it.deviceId == defaultPeerId) }
+        ?: savedPeers.firstOrNull()
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .testTag("peer_and_backpack_quick_sheet"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Row(
@@ -1385,17 +1527,20 @@ private fun PeerAndBackpackQuickSheet(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = primaryPeer?.deviceName ?: localNode.deviceName,
+                    text = primaryPeer?.deviceName
+                        ?: savedDefaultPeer?.customName?.takeIf { it.isNotBlank() }
+                        ?: savedDefaultPeer?.deviceId
+                        ?: localNode.deviceName,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = if (primaryPeer != null) {
-                        "Connected via ${transportLabel(activeTransport)}"
-                    } else {
-                        "Local Device · Standby"
+                    text = when {
+                        primaryPeer != null -> "Connected via ${transportLabel(activeTransport)}"
+                        savedDefaultPeer != null -> "Default Device Idle · Tap Wake to Reconnect"
+                        else -> "Local Device · Standby"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1436,6 +1581,122 @@ private fun PeerAndBackpackQuickSheet(
                         style = MaterialTheme.typography.labelLarge,
                         fontFamily = FontFamily.Monospace
                     )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = { onWakeOrReconnectPeer(savedDefaultPeer?.deviceId) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("quick_sheet_wake_default_peer_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Bolt,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (primaryPeer != null) "Refresh Link" else "Wake Default",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FilledTonalButton(
+                onClick = onOpenQuickShare,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("quick_sheet_open_quick_share_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Share,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Quick Share",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (savedPeers.isNotEmpty()) {
+            HorizontalDivider()
+            Text(
+                text = "Default Device Switcher",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                savedPeers.forEach { saved ->
+                    val isDefault = saved.isDefault || (defaultPeerId.isNotBlank() && saved.deviceId == defaultPeerId)
+                    val isConnected = peers.any { it.deviceId == saved.deviceId }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (isDefault) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable {
+                                onSelectDefaultPeer(saved.deviceId)
+                                if (!isConnected) {
+                                    onWakeOrReconnectPeer(saved.deviceId)
+                                }
+                            }
+                            .testTag("quick_sheet_default_peer_${saved.deviceId}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (isDefault) Icons.Default.Star else Icons.Default.PhoneAndroid,
+                                    contentDescription = null,
+                                    tint = if (isDefault) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = saved.customName?.takeIf { it.isNotBlank() } ?: saved.deviceId,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isDefault) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = when {
+                                    isConnected && isDefault -> "Default · Active"
+                                    isConnected -> "Active"
+                                    isDefault -> "Default · Tap to Wake"
+                                    else -> "Set Default"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1597,6 +1858,15 @@ private fun WorkspacePaneForPeer(
     val peerTransfers = uiState.fileExplorer.transferRecords.filter {
         it.peerId == peerId || it.peerId.isBlank() || it.peerId == "remote"
     }
+    val workspaceContext = LocalContext.current
+    val walkieMicLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runCatching { AudioCaptureForegroundService.start(workspaceContext) }
+            viewModel.toggleWalkieTalkieForPeer(peerId, hasMicPermission = true)
+        }
+    }
 
     DeviceWorkspaceScreen(
         peerId = peerId,
@@ -1688,6 +1958,24 @@ private fun WorkspacePaneForPeer(
                 action()
             } else {
                 viewModel.checkPermissionsOrRun(scope, action)
+            }
+        },
+        walkieTalkieState = uiState.walkieTalkie,
+        onToggleWalkieTalkie = {
+            val isStopping = uiState.walkieTalkie.isActive && uiState.walkieTalkie.activePeerId == peerId
+            if (isStopping) {
+                viewModel.toggleWalkieTalkieForPeer(peerId, hasMicPermission = true)
+            } else {
+                val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                    workspaceContext,
+                    Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (hasMicPerm) {
+                    runCatching { AudioCaptureForegroundService.start(workspaceContext) }
+                    viewModel.toggleWalkieTalkieForPeer(peerId, hasMicPermission = true)
+                } else {
+                    walkieMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
             }
         }
     )

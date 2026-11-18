@@ -167,10 +167,10 @@ fun PermissionOnboardingScreen(
                 val w = size.width
                 val h = size.height
 
-                rotate(degrees = triangleRotation, pivot = Offset(w * 0.16f, h * 0.18f)) {
-                    val r = size.minDimension * 0.16f * pulseScale
-                    val cx = w * 0.16f
-                    val cy = h * 0.18f
+                rotate(degrees = triangleRotation, pivot = Offset(w * 0.24f, h * 0.22f)) {
+                    val r = size.minDimension * 0.12f * pulseScale
+                    val cx = w * 0.24f
+                    val cy = h * 0.22f
                     val triPath = Path().apply {
                         for (i in 0..2) {
                             val angle = Math.toRadians((i * 120.0) - 90.0)
@@ -182,15 +182,15 @@ fun PermissionOnboardingScreen(
                     }
                     drawPath(
                         path = triPath,
-                        color = primaryColor.copy(alpha = 0.09f),
-                        style = Stroke(width = 14.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        color = primaryColor.copy(alpha = 0.08f),
+                        style = Stroke(width = 10.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
                 }
 
-                rotate(degrees = -triangleRotation * 0.8f, pivot = Offset(w * 0.85f, h * 0.78f)) {
-                    val r = size.minDimension * 0.18f
-                    val cx = w * 0.85f
-                    val cy = h * 0.78f
+                rotate(degrees = -triangleRotation * 0.8f, pivot = Offset(w * 0.76f, h * 0.76f)) {
+                    val r = size.minDimension * 0.13f
+                    val cx = w * 0.76f
+                    val cy = h * 0.76f
                     val triPath = Path().apply {
                         for (i in 0..2) {
                             val angle = Math.toRadians((i * 120.0) + 30.0)
@@ -202,19 +202,19 @@ fun PermissionOnboardingScreen(
                     }
                     drawPath(
                         path = triPath,
-                        color = tertiaryColor.copy(alpha = 0.10f),
-                        style = Stroke(width = 16.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        color = tertiaryColor.copy(alpha = 0.09f),
+                        style = Stroke(width = 12.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
                 }
 
-                rotate(degrees = triangleRotation * 0.5f, pivot = Offset(w * 0.82f, h * 0.22f)) {
-                    val sqSize = size.minDimension * 0.19f * pulseScale
+                rotate(degrees = triangleRotation * 0.5f, pivot = Offset(w * 0.76f, h * 0.24f)) {
+                    val sqSize = size.minDimension * 0.14f * pulseScale
                     drawRoundRect(
                         color = secondaryColor.copy(alpha = 0.08f),
-                        topLeft = Offset(w * 0.82f - sqSize / 2f, h * 0.22f - sqSize / 2f),
+                        topLeft = Offset(w * 0.76f - sqSize / 2f, h * 0.24f - sqSize / 2f),
                         size = Size(sqSize, sqSize),
                         cornerRadius = CornerRadius(sqSize * 0.34f, sqSize * 0.34f),
-                        style = Stroke(width = 10.dp.toPx())
+                        style = Stroke(width = 8.dp.toPx())
                     )
                 }
             }

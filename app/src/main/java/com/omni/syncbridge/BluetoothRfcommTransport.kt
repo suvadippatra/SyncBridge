@@ -53,7 +53,10 @@ data class DiscoveredBtDevice(
     val deviceClass: BtDeviceClassIcon = BtDeviceClassIcon.PHONE,
     val connectionStatus: BtConnectionStatus = BtConnectionStatus.DISCONNECTED,
     val isPaired: Boolean = false,
-    val supportsSyncBridgeUuid: Boolean = false
+    val supportsSyncBridgeUuid: Boolean = false,
+    val peerDeviceId: String = "",
+    val advertisedRole: TopologyMode? = null,
+    val isBleVerifiedSyncBridge: Boolean = false
 ) {
     val btSignalPercent: Int
         get() = computeBtSignalPercent(rssi)
@@ -667,15 +670,53 @@ class BluetoothRfcommTransport(
             else -> BtConnectionStatus.DISCONNECTED
         }
         val isPaired = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+        val existing = discoveredMap[mac]
 
         discoveredMap[mac] = DiscoveredBtDevice(
-            name = name,
+            name = if (name == mac && existing != null && existing.name.isNotBlank()) existing.name else name,
             macAddress = mac,
             rssi = rssi,
             deviceClass = iconType,
             connectionStatus = currentStatus,
             isPaired = isPaired,
-            supportsSyncBridgeUuid = hasUuid
+            supportsSyncBridgeUuid = hasUuid || (existing?.supportsSyncBridgeUuid == true),
+            peerDeviceId = existing?.peerDeviceId.orEmpty(),
+            advertisedRole = existing?.advertisedRole,
+            isBleVerifiedSyncBridge = existing?.isBleVerifiedSyncBridge == true
+        )
+        publishDiscoveredList()
+    }
+
+    /**
+     * Merges a BLE Role Beacon discovery result into the Bluetooth discovered devices map
+     * so opposite-role SyncBridge peers appear immediately with live RSSI signal bars.
+     */
+    fun upsertBleBeaconPeer(
+        macAddress: String,
+        deviceName: String,
+        rssi: Int,
+        peerDeviceId: String,
+        advertisedRole: TopologyMode,
+        isTablet: Boolean = false
+    ) {
+        val mac = macAddress.uppercase()
+        val existing = discoveredMap[mac]
+        val currentStatus = when {
+            hasMacConnected(mac) -> BtConnectionStatus.CONNECTED
+            connectingMacs.contains(mac) -> BtConnectionStatus.CONNECTING
+            else -> existing?.connectionStatus ?: BtConnectionStatus.DISCONNECTED
+        }
+        discoveredMap[mac] = DiscoveredBtDevice(
+            name = deviceName.ifBlank { existing?.name ?: mac },
+            macAddress = mac,
+            rssi = rssi,
+            deviceClass = if (isTablet) BtDeviceClassIcon.TABLET else (existing?.deviceClass ?: BtDeviceClassIcon.PHONE),
+            connectionStatus = currentStatus,
+            isPaired = existing?.isPaired ?: false,
+            supportsSyncBridgeUuid = true,
+            peerDeviceId = peerDeviceId.ifBlank { existing?.peerDeviceId.orEmpty() },
+            advertisedRole = advertisedRole,
+            isBleVerifiedSyncBridge = true
         )
         publishDiscoveredList()
     }
@@ -700,8 +741,10 @@ class BluetoothRfcommTransport(
         _discoveredDevices.value = discoveredMap.values
             .sortedWith(
                 compareByDescending<DiscoveredBtDevice> { it.connectionStatus == BtConnectionStatus.CONNECTED }
+                    .thenByDescending { it.isBleVerifiedSyncBridge || it.supportsSyncBridgeUuid }
                     .thenByDescending { it.isPaired }
                     .thenBy { it.deviceClass == BtDeviceClassIcon.AUDIO }
+                    .thenByDescending { it.rssi }
                     .thenBy { it.name }
             )
     }

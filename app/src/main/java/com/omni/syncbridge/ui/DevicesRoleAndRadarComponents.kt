@@ -196,22 +196,6 @@ fun InteractiveRoleSelectorCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = when (mode) {
-                                    TopologyMode.HOST -> "Shares SIM & files"
-                                    TopologyMode.RECEIVER -> "Uses the host"
-                                    TopologyMode.SIMULTANEOUS -> "Shares both ways"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isSelected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center
-                            )
                         }
                     }
                 }

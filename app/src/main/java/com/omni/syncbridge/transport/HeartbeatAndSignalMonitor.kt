@@ -24,6 +24,7 @@ import kotlin.math.roundToInt
 data class LocalSignalSnapshot(
     val hasSimCard: Boolean = false,
     val cellularSignalBars: Int = 0,
+    val cellularNetworkType: String = "",
     val wifiSignalPercent: Int = 0,
     val btSignalPercent: Int = 0
 )
@@ -42,8 +43,8 @@ data class BtPeerBurstMetrics(
 
 /**
  * Measures real Bluetooth RFCOMM link strength via a 512-byte timed probe burst
- * ([ControlPacket.HeartbeatBurstPing]) and reads accurate local Cellular bars (`0..4` + `hasSimCard`)
- * across Single-SIM, Dual-SIM, and Android 8–16 devices.
+ * ([ControlPacket.HeartbeatBurstPing]) and reads accurate local Cellular bars (`0..4` + `hasSimCard`
+ * + `cellularNetworkType`) across Single-SIM, Dual-SIM, and Android 8–16 devices.
  */
 class HeartbeatAndSignalMonitor(
     context: Context
@@ -59,9 +60,13 @@ class HeartbeatAndSignalMonitor(
 
     private val burstCounter = AtomicLong(0L)
     private val cachedCellularBars = AtomicInteger(-1)
+    @Volatile
+    private var cachedNetworkTypeLabel: String = ""
 
     @Volatile
     private var listenerRegistered = false
+    @Volatile
+    private var registeredDataSubId: Int = SubscriptionManager.INVALID_SUBSCRIPTION_ID
 
     private val emaByPeer = ConcurrentHashMap<String, Double>()
     private val metricsByPeer = ConcurrentHashMap<String, BtPeerBurstMetrics>()
@@ -73,7 +78,6 @@ class HeartbeatAndSignalMonitor(
 
     @SuppressLint("MissingPermission")
     fun registerCellularSignalListenerIfPermitted() {
-        if (listenerRegistered) return
         val tm = telephonyManager ?: return
         val hasPhoneState = ContextCompat.checkSelfPermission(
             appContext,
@@ -81,29 +85,111 @@ class HeartbeatAndSignalMonitor(
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPhoneState) return
 
+        val dataSubId = runCatching {
+            SubscriptionManager.getDefaultDataSubscriptionId()
+        }.getOrDefault(SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+
+        if (listenerRegistered && dataSubId == registeredDataSubId) return
+
+        val targetTm = if (dataSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching { tm.createForSubscriptionId(dataSubId) }.getOrDefault(tm)
+        } else {
+            tm
+        }
+
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val callback = object : TelephonyCallback(), TelephonyCallback.SignalStrengthsListener {
+                val callback = object :
+                    TelephonyCallback(),
+                    TelephonyCallback.SignalStrengthsListener,
+                    TelephonyCallback.DisplayInfoListener {
                     override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
-                        cachedCellularBars.set(signalStrength.level.coerceIn(0, 4))
+                        val level = extractBestLevelFromSignalStrength(signalStrength)
+                        cachedCellularBars.set(level.coerceIn(0, 4))
+                    }
+
+                    override fun onDisplayInfoChanged(telephonyDisplayInfo: android.telephony.TelephonyDisplayInfo) {
+                        val mapped = mapDisplayInfoToNetworkLabel(telephonyDisplayInfo)
+                        if (mapped.isNotBlank()) {
+                            cachedNetworkTypeLabel = mapped
+                        }
                     }
                 }
-                tm.registerTelephonyCallback(appContext.mainExecutor, callback)
+                targetTm.registerTelephonyCallback(appContext.mainExecutor, callback)
+                if (targetTm !== tm) {
+                    tm.registerTelephonyCallback(appContext.mainExecutor, callback)
+                }
                 listenerRegistered = true
+                registeredDataSubId = dataSubId
             } else {
                 @Suppress("DEPRECATION")
                 val listener = object : PhoneStateListener() {
                     @Deprecated("Deprecated in Java")
                     override fun onSignalStrengthsChanged(signalStrength: SignalStrength?) {
                         if (signalStrength != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            cachedCellularBars.set(signalStrength.level.coerceIn(0, 4))
+                            cachedCellularBars.set(extractBestLevelFromSignalStrength(signalStrength).coerceIn(0, 4))
                         }
                     }
                 }
                 @Suppress("DEPRECATION")
-                tm.listen(listener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
+                targetTm.listen(listener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
                 listenerRegistered = true
+                registeredDataSubId = dataSubId
             }
+        }
+    }
+
+    private fun extractBestLevelFromSignalStrength(signalStrength: SignalStrength?): Int {
+        if (signalStrength == null) return 0
+        var best = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { signalStrength.level }.getOrDefault(0)
+        } else {
+            0
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val subMax = runCatching {
+                signalStrength.cellSignalStrengths
+                    .map { it.level }
+                    .filter { it in 0..4 }
+                    .maxOrNull() ?: 0
+            }.getOrDefault(0)
+            best = maxOf(best, subMax)
+        }
+        return best.coerceIn(0, 4)
+    }
+
+    private fun mapDisplayInfoToNetworkLabel(info: android.telephony.TelephonyDisplayInfo): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            when (info.overrideNetworkType) {
+                android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA,
+                android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED -> return "5G"
+                android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_ADVANCED_PRO,
+                android.telephony.TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_LTE_CA -> return "LTE+"
+            }
+            return mapNetworkTypeIntToLabel(info.networkType)
+        }
+        return ""
+    }
+
+    private fun mapNetworkTypeIntToLabel(networkType: Int): String {
+        return when (networkType) {
+            TelephonyManager.NETWORK_TYPE_NR -> "5G"
+            TelephonyManager.NETWORK_TYPE_LTE,
+            19 /* NETWORK_TYPE_LTE_CA */ -> "LTE"
+            TelephonyManager.NETWORK_TYPE_HSPAP,
+            TelephonyManager.NETWORK_TYPE_HSPA,
+            TelephonyManager.NETWORK_TYPE_HSDPA,
+            TelephonyManager.NETWORK_TYPE_HSUPA -> "H+"
+            TelephonyManager.NETWORK_TYPE_UMTS,
+            TelephonyManager.NETWORK_TYPE_EVDO_0,
+            TelephonyManager.NETWORK_TYPE_EVDO_A,
+            TelephonyManager.NETWORK_TYPE_EVDO_B,
+            TelephonyManager.NETWORK_TYPE_TD_SCDMA -> "3G"
+            TelephonyManager.NETWORK_TYPE_EDGE,
+            TelephonyManager.NETWORK_TYPE_GPRS,
+            TelephonyManager.NETWORK_TYPE_CDMA,
+            TelephonyManager.NETWORK_TYPE_1xRTT -> "2G"
+            else -> ""
         }
     }
 
@@ -232,8 +318,8 @@ class HeartbeatAndSignalMonitor(
 
     /**
      * Reads local SIM card presence (`hasSimCard`) and cellular signal bars (`0..4`),
-     * supporting Dual-SIM slots, `SubscriptionManager`, `TelephonyCallback`/`PhoneStateListener`,
-     * and Android 8 (`allCellInfo`) fallback.
+     * supporting Dual-SIM slots, `SubscriptionManager.getDefaultDataSubscriptionId()`,
+     * `TelephonyCallback`/`PhoneStateListener`, and `allCellInfo` fallback.
      */
     @SuppressLint("MissingPermission")
     fun readLocalCellularTelemetry(): Pair<Boolean, Int> {
@@ -255,6 +341,10 @@ class HeartbeatAndSignalMonitor(
             emptyList()
         }
 
+        val dataSubId = runCatching {
+            SubscriptionManager.getDefaultDataSubscriptionId()
+        }.getOrDefault(SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+
         val hasReadySlot = (0..1).any { slot ->
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -267,17 +357,24 @@ class HeartbeatAndSignalMonitor(
         val hasSim = runCatching {
             tm.simState == TelephonyManager.SIM_STATE_READY ||
                 hasReadySlot ||
-                activeSubs.isNotEmpty()
+                activeSubs.isNotEmpty() ||
+                dataSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID
         }.getOrDefault(false)
 
         if (!hasSim) return false to 0
 
         var bestBars = 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            bestBars = maxOf(bestBars, runCatching { tm.signalStrength?.level ?: 0 }.getOrDefault(0))
+            bestBars = maxOf(bestBars, extractBestLevelFromSignalStrength(runCatching { tm.signalStrength }.getOrNull()))
+            if (dataSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                val dataSubBars = runCatching {
+                    extractBestLevelFromSignalStrength(tm.createForSubscriptionId(dataSubId).signalStrength)
+                }.getOrDefault(0)
+                bestBars = maxOf(bestBars, dataSubBars)
+            }
             activeSubs.forEach { sub ->
                 val subLevel = runCatching {
-                    tm.createForSubscriptionId(sub.subscriptionId).signalStrength?.level ?: 0
+                    extractBestLevelFromSignalStrength(tm.createForSubscriptionId(sub.subscriptionId).signalStrength)
                 }.getOrDefault(0)
                 bestBars = maxOf(bestBars, subLevel)
             }
@@ -291,17 +388,47 @@ class HeartbeatAndSignalMonitor(
                 @Suppress("DEPRECATION")
                 val infos: List<CellInfo> = tm.allCellInfo.orEmpty()
                 infos.filter { it.isRegistered }.maxOfOrNull { info ->
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        info.cellSignalStrength.level
-                    } else {
-                        info.cellSignalStrength.level
-                    }
+                    info.cellSignalStrength.level
                 } ?: 0
             }.getOrDefault(0)
             bestBars = maxOf(bestBars, cellLevel)
         }
 
         return true to bestBars.coerceIn(0, 4)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun readLocalCellularNetworkType(): String {
+        val tm = telephonyManager ?: return ""
+        if (cachedNetworkTypeLabel.isNotBlank()) return cachedNetworkTypeLabel
+
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasPhoneState) return ""
+
+        val dataSubId = runCatching {
+            SubscriptionManager.getDefaultDataSubscriptionId()
+        }.getOrDefault(SubscriptionManager.INVALID_SUBSCRIPTION_ID)
+
+        val targetTm = if (dataSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching { tm.createForSubscriptionId(dataSubId) }.getOrDefault(tm)
+        } else {
+            tm
+        }
+
+        val netType = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val dataType = targetTm.dataNetworkType
+                if (dataType != TelephonyManager.NETWORK_TYPE_UNKNOWN) dataType else targetTm.networkType
+            } else {
+                @Suppress("DEPRECATION")
+                targetTm.networkType
+            }
+        }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
+
+        return mapNetworkTypeIntToLabel(netType)
     }
 
     @SuppressLint("MissingPermission")
@@ -321,11 +448,13 @@ class HeartbeatAndSignalMonitor(
 
     fun readLocalSignalSnapshot(primaryBtPeerKey: String?): LocalSignalSnapshot {
         val (hasSim, cellBars) = readLocalCellularTelemetry()
+        val cellNetType = if (hasSim) readLocalCellularNetworkType() else ""
         val wifiPct = readLocalWifiSignalPercent()
         val btPct = getPeerBtSignalPercent(primaryBtPeerKey)
         return LocalSignalSnapshot(
             hasSimCard = hasSim,
             cellularSignalBars = cellBars,
+            cellularNetworkType = cellNetType,
             wifiSignalPercent = wifiPct,
             btSignalPercent = btPct
         )

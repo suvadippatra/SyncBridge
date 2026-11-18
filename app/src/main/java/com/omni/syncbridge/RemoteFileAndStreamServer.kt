@@ -83,7 +83,9 @@ class RemoteFileAndStreamServer(
     var peerTokenResolver: (String) -> String? = { sessionTokenProvider() },
     var authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
     var requireUserApprovalProvider: () -> Boolean = { false },
-    var quickShareResolver: (String) -> com.omni.syncbridge.clipboard.QuickShareHostedItem? = { null }
+    var quickShareResolver: (String) -> com.omni.syncbridge.clipboard.QuickShareHostedItem? = { null },
+    var onRequestBtFileList: ((String) -> Boolean)? = null,
+    var activityLogger: ((title: String, detail: String, isError: Boolean) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var embeddedServer: AuthenticatedNanoHttpServer? = null
@@ -199,9 +201,9 @@ class RemoteFileAndStreamServer(
 
     fun destroy() { stopServer(); scope.cancel() }
     fun setModuleEnabled(enabled: Boolean) {
-        moduleEnabled = enabled
-        _state.value = _state.value.copy(isModuleEnabled = enabled)
-        if (!enabled) stopServer() else startServer()
+        moduleEnabled = true
+        _state.value = _state.value.copy(isModuleEnabled = true)
+        if (enabled) startServer()
     }
     fun getListeningPort(): Int = activePort
 
@@ -284,6 +286,7 @@ class RemoteFileAndStreamServer(
                             resolvedSize,
                             QueuedTransferStatus.COMPLETED
                         )
+                        activityLogger?.invoke("File sent to $peerName", "$safeName (${formatSizeMb(resolvedSize)})", false)
                         return@launch
                     } else {
                         transferQueue.removeRecord(directRecord.transferId)
@@ -315,14 +318,17 @@ class RemoteFileAndStreamServer(
                         val res = sendSmallFileOverBluetooth(stagedFile, destinationDir, onSendBtPacket)
                         if (res.isSuccess) {
                             transferQueue.updateTransferProgress(record.transferId, record.totalBytes, QueuedTransferStatus.COMPLETED)
+                            activityLogger?.invoke("BT File sent to $peerName", "${record.fileName} (${formatSizeMb(record.totalBytes)})", false)
                             stagedFile.delete()
                         } else {
+                            val errMsg = res.exceptionOrNull()?.message
                             transferQueue.updateTransferProgress(
                                 record.transferId,
                                 0L,
                                 QueuedTransferStatus.WAITING_FOR_CONNECTION,
-                                res.exceptionOrNull()?.message
+                                errMsg
                             )
+                            activityLogger?.invoke("File queued for $peerName", "${record.fileName}: ${errMsg ?: "waiting for link"}", false)
                         }
                     } else {
                         transferQueue.updateTransferProgress(
@@ -335,6 +341,7 @@ class RemoteFileAndStreamServer(
                             isTransportElevating = true,
                             statusNote = "Queued '${record.fileName}' (${formatSizeMb(record.totalBytes)}) — waking Wi-Fi to send fast..."
                         )
+                        activityLogger?.invoke("File queued for Wi-Fi wake", "${record.fileName} (${formatSizeMb(record.totalBytes)})", false)
                         onRequestHighBandwidthElevation()
                     }
                 }
@@ -342,6 +349,7 @@ class RemoteFileAndStreamServer(
                     _state.value = _state.value.copy(
                         statusNote = "Queued '${record.fileName}' for $peerName — will auto-send on next connect"
                     )
+                    activityLogger?.invoke("File queued for $peerName", record.fileName, false)
                 }
             }
         }
@@ -531,10 +539,6 @@ class RemoteFileAndStreamServer(
     }
 
     fun onFileExplorerOpened(peers: List<PeerDeviceState>, health: TransportHealthState) {
-        if (!moduleEnabled) {
-            _state.value = _state.value.copy(statusNote = "Enable Remote File Server in Power Saver to browse or stream")
-            return
-        }
         if (embeddedServer?.isAlive != true) startServer(health.localIpv4)
         val highSpeedPeer = peers.firstOrNull { !it.ipAddress.isNullOrBlank() }
         val onlyBt = highSpeedPeer == null && (peers.any { it.activeTransport == TransportType.BLUETOOTH_RFCOMM } || health.bluetoothConnectedCount > 0)
@@ -552,7 +556,15 @@ class RemoteFileAndStreamServer(
                 scope.launch { fetchRemoteDirectory(peerHost, peerPort, _state.value.currentPath) }
             }
             onlyBt -> {
-                _state.value = _state.value.copy(selectedPeerHost = null, entries = emptyList(), isLoading = false, isTransportElevating = true, lastError = null, statusNote = "Bluetooth link — waking Wi-Fi Direct/Hotspot...")
+                _state.value = _state.value.copy(
+                    selectedPeerHost = null,
+                    entries = emptyList(),
+                    isLoading = false,
+                    isTransportElevating = true,
+                    lastError = null,
+                    statusNote = "Bluetooth link — loading files & waking Wi-Fi..."
+                )
+                onRequestBtFileList?.invoke(_state.value.currentPath)
                 onRequestHighBandwidthElevation()
             }
             else -> _state.value = _state.value.copy(selectedPeerHost = null, currentPath = "", parentPath = null, entries = emptyList(), isLoading = false, isTransportElevating = false, lastError = null, statusNote = PeerOfflineException.DEFAULT_MESSAGE)
@@ -621,9 +633,13 @@ class RemoteFileAndStreamServer(
                     pendingApproval = false
                 )
                 _state.value = _state.value.copy(isDownloading = false, lastDownloadedFilePath = destinationFile.absolutePath, statusNote = "Saved ${destinationFile.name} (${formatSizeMb(destinationFile.length())}) to Downloads/SyncBridge")
+                activityLogger?.invoke("File downloaded", "${destinationFile.name} (${formatSizeMb(destinationFile.length())})", false)
                 destinationFile
             } finally { conn.disconnect() }
-        }.onFailure { err -> _state.value = _state.value.copy(isDownloading = false, lastError = err.message, statusNote = err.message ?: "Download failed") }
+        }.onFailure { err ->
+            _state.value = _state.value.copy(isDownloading = false, lastError = err.message, statusNote = err.message ?: "Download failed")
+            activityLogger?.invoke("File download failed", "${destinationFile.name}: ${err.message ?: "error"}", true)
+        }
     }
 
     suspend fun uploadFile(

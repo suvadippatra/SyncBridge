@@ -55,6 +55,10 @@ class WifiDirectTransport(
     private val _discoveredPeers = MutableStateFlow<List<WifiP2pDevice>>(emptyList())
     val discoveredPeers: StateFlow<List<WifiP2pDevice>> = _discoveredPeers.asStateFlow()
 
+    private val _dnsSdRolesByAddress = MutableStateFlow<Map<String, TopologyMode>>(emptyMap())
+    val dnsSdRolesByAddress: StateFlow<Map<String, TopologyMode>> = _dnsSdRolesByAddress.asStateFlow()
+
+    private var activeDnsSdService: android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo? = null
     private var receiverRegistered = false
     private var lastConnectingAddress: String? = null
 
@@ -157,7 +161,52 @@ class WifiDirectTransport(
 
     fun stop() {
         unregisterReceiver()
+        clearDnsSdServices()
         teardownGroup()
+    }
+
+    /**
+     * Registers a Wi-Fi Direct Bonjour/DNS-SD local service (`_omnisync._tcp`) advertising
+     * this device's active role (`HOST` / `RECEIVER`), `deviceId`, and `deviceName` so
+     * nearby SyncBridge peers can filter out random TVs and printers.
+     */
+    fun registerDnsSdRoleService(
+        deviceId: String,
+        deviceName: String,
+        role: TopologyMode
+    ) {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        if (!hasP2pPermissions()) return
+
+        runCatching {
+            activeDnsSdService?.let { prev ->
+                mgr.removeLocalService(ch, prev, null)
+            }
+            val record = mapOf(
+                "app" to "omnisync",
+                "id" to deviceId,
+                "name" to deviceName.take(28),
+                "role" to role.name
+            )
+            val serviceInfo = android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo.newInstance(
+                "_omnisync",
+                "_tcp",
+                record
+            )
+            activeDnsSdService = serviceInfo
+            mgr.addLocalService(ch, serviceInfo, null)
+        }
+    }
+
+    private fun clearDnsSdServices() {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        runCatching {
+            activeDnsSdService?.let { mgr.removeLocalService(ch, it, null) }
+            activeDnsSdService = null
+            mgr.clearServiceRequests(ch, null)
+        }
     }
 
     /**
@@ -235,12 +284,33 @@ class WifiDirectTransport(
     }
 
     /**
-     * Secondary-side or concurrent P2P peer discovery.
+     * Secondary-side or concurrent P2P peer discovery + DNS-SD service discovery.
      */
     fun discoverPeers(onResult: (Boolean) -> Unit = {}) {
         val mgr = manager ?: return onResult(false)
         val ch = channel ?: return onResult(false)
         if (!hasP2pPermissions()) return onResult(false)
+
+        runCatching {
+            mgr.setDnsSdResponseListeners(
+                ch,
+                { _, _, _ -> },
+                { _, record, srcDevice ->
+                    if (record["app"] == "omnisync") {
+                        val roleStr = record["role"].orEmpty()
+                        val role = runCatching { TopologyMode.valueOf(roleStr) }.getOrDefault(TopologyMode.HOST)
+                        val addr = srcDevice?.deviceAddress?.uppercase().orEmpty()
+                        if (addr.isNotBlank()) {
+                            _dnsSdRolesByAddress.value = _dnsSdRolesByAddress.value + (addr to role)
+                        }
+                    }
+                }
+            )
+            val req = android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest.newInstance()
+            mgr.clearServiceRequests(ch, null)
+            mgr.addServiceRequest(ch, req, null)
+            mgr.discoverServices(ch, null)
+        }
 
         mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {

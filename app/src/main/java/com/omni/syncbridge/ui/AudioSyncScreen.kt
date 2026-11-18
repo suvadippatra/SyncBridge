@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
@@ -54,12 +55,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -67,6 +70,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -108,6 +113,7 @@ private fun defaultGroupName12Hr(): String {
     return "Group ${fmt.format(Date())}"
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AudioSyncScreen(
     audioState: AudioEngineState,
@@ -194,6 +200,11 @@ fun AudioSyncScreen(
     // Rename Group Popup state
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameGroupDraft by remember(audioState.groupName) { mutableStateOf(audioState.groupName) }
+
+    // On-Demand Minimalist Pro Sheets (Speakers & 8D Mixer | Screen Cast | Audio Tuning)
+    var showSpeakersBottomSheet by remember { mutableStateOf(false) }
+    var showCastBottomSheet by remember { mutableStateOf(false) }
+    var showTuneBottomSheet by remember { mutableStateOf(false) }
 
     val allPeerIds = remember(peers) { peers.map { it.deviceId }.toSet() }
 
@@ -282,149 +293,347 @@ fun AudioSyncScreen(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("audio_sync_screen_list"),
-        contentPadding = PaddingValues(horizontal = if (isExpanded) 24.dp else 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+    val hasPeersOrActiveStream = peers.isNotEmpty() ||
+        !audioState.activeGroupId.isNullOrBlank() ||
+        audioState.hasActiveMediaOrStream
+
+    val statusStripSummary = remember(
+        audioState.activeGroupId,
+        audioState.groupName,
+        audioState.hasActiveMediaOrStream,
+        audioState.syncedClockOffsetMs,
+        peers.size
     ) {
-        // 0. Status Banner
-        val statusMsg = audioState.statusMessage
-        if (!statusMsg.isNullOrBlank() && statusMsg != "Ready" && !dismissedStatusMessage) {
-            val isError = statusMsg.contains("expired", ignoreCase = true) ||
-                statusMsg.contains("incorrect", ignoreCase = true) ||
-                statusMsg.contains("rejected", ignoreCase = true) ||
-                statusMsg.contains("required", ignoreCase = true)
-            val isBankingPause = audioState.isPausedByBankingGuard
-            item {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("audio_status_message_banner"),
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = when {
-                            isError -> MaterialTheme.colorScheme.errorContainer
-                            isBankingPause -> MaterialTheme.colorScheme.tertiaryContainer
-                            else -> MaterialTheme.colorScheme.surfaceVariant
-                        }
+        when {
+            !audioState.activeGroupId.isNullOrBlank() || audioState.hasActiveMediaOrStream -> {
+                val gName = audioState.groupName.ifBlank { "Studio Live" }
+                "$gName · ${audioState.syncedClockOffsetMs}ms"
+            }
+            peers.isNotEmpty() -> {
+                "${peers.size + 1} Speakers · ${audioState.syncedClockOffsetMs}ms"
+            }
+            else -> ""
+        }
+    }
+
+    if (isExpanded) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("tablet_studio_split_pane")
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.52f)
+                    .fillMaxSize()
+                    .testTag("audio_sync_screen_list"),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item {
+                    StudioMinimalTopStatusStrip(
+                        summaryText = statusStripSummary,
+                        showSpeakersControl = true,
+                        is8dActive = audioState.is8dOrbitEnabled,
+                        onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
+                        onOpenCastSheet = { showCastBottomSheet = true },
+                        onOpenTuneSheet = { showTuneBottomSheet = true }
                     )
-                ) {
-                    Row(
+                }
+                item {
+                    if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
+                        StudioTop2x2ActionGrid(
+                            audioState = audioState,
+                            onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
+                            onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
+                            onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
+                            onCreateGroupClick = {
+                                pendingStreamAction = null
+                                groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                usePasswordInDialog = audioState.isGroupPasswordProtected
+                                passwordDraftInDialog = ""
+                                showCreateGroupDialog = true
+                            }
+                        )
+                    } else {
+                        ReceiverListenerModeCard(
+                            isReceiving = audioState.isReceiving,
+                            autoPlayOpenGroupAudio = autoPlayOpenGroupAudio,
+                            syncedClockOffsetMs = audioState.syncedClockOffsetMs,
+                            onToggleAutoPlayOpenAudio = onSetAutoPlayOpenGroupAudio,
+                            onRunClockSync = onRunNtpClockSync
+                        )
+                    }
+                }
+                if (audioState.hasActiveMediaOrStream) {
+                    item {
+                        SynchronizedTopMediaPlayerDeck(
+                            audioState = audioState,
+                            exoPlayer = exoPlayer,
+                            onDispatchMediaAction = onDispatchMediaAction,
+                            onSeekToPositionMs = onSeekToPositionMs,
+                            onSeekDeltaMs = onSeekDeltaMs,
+                            onToggleAudioTrack = onToggleAudioTrack,
+                            onToggleSubtitles = onToggleSubtitles,
+                            onStopAndClose = {
+                                when {
+                                    audioState.isLiveMicCapturing -> onToggleLiveMic()
+                                    audioState.isCapturing -> onStopCapture()
+                                    audioState.isReceiving -> onToggleReceiver()
+                                    else -> onCloseMediaPlayer()
+                                }
+                            }
+                        )
+                    }
+                }
+                if (ongoingGroupsList.isNotEmpty()) {
+                    item {
+                        OngoingGroupsSearchResultsSection(
+                            groups = ongoingGroupsList,
+                            activeGroupId = audioState.activeGroupId,
+                            localDeviceId = localDeviceId,
+                            isReceiving = audioState.isReceiving,
+                            isListenerOnlyMode = !hostPermitsReceiverBroadcast,
+                            onJoinGroupClick = { group ->
+                                if (group.isPasswordProtected) {
+                                    joinPasswordInput = ""
+                                    joinDialogTargetGroup = group
+                                } else {
+                                    onRespondToGroupInviteWithPassword(true, "")
+                                }
+                            },
+                            onRenameGroupClick = { group ->
+                                renameGroupDraft = group.groupName
+                                showRenameDialog = true
+                            },
+                            onLeaveOrCloseGroupClick = {
+                                onLeaveOrCloseGroup()
+                            }
+                        )
+                    }
+                }
+            }
+
+            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(0.48f)
+                    .fillMaxSize()
+                    .testTag("tablet_studio_right_pane"),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (hasPeersOrActiveStream) {
+                    item {
+                        StudioSpeakerAndSpatialAudioCard(
+                            localDeviceId = localDeviceId,
+                            localDeviceName = localDeviceName,
+                            peers = peers,
+                            audioState = audioState,
+                            onToggleSpeaker = onToggleSpeakerMember,
+                            onSetSpeakerVolume = onSetSpeakerVolume,
+                            onSetSpeakerPosition = onSetSpeakerPosition,
+                            onApplyAutoSurround = onApplyAutoSurround,
+                            onUpdateSpatialStagePosition = onUpdateSpatialStagePosition,
+                            onToggle8dOrbit = onToggle8dOrbit
+                        )
+                    }
+                }
+                item {
+                    com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
+                        castState = castState,
+                        connectedPeers = peers,
+                        onSelectProtocol = onSelectCastProtocol,
+                        onToggleReceiverMode = onToggleCastReceiverMode,
+                        onAttachReceiverSurface = onAttachCastReceiverSurface,
+                        onStartDiscovery = onStartCastDiscovery,
+                        onStartCastSender = onStartCastSender,
+                        onStopCastSender = onStopCastSender
+                    )
+                }
+                item {
+                    StudioParametersControlCard(
+                        audioState = audioState,
+                        topologyMode = topologyMode,
+                        localSpeakerMonitorEnabled = localSpeakerMonitorEnabled,
+                        allowReceiverStudioBroadcast = allowReceiverStudioBroadcast,
+                        onSetLocalSpeakerMonitor = onSetLocalSpeakerMonitor,
+                        onSetAudioQualityPreset = onSetAudioQualityPreset,
+                        onSetAudioEqPreset = onSetAudioEqPreset,
+                        onSetMicGainBoostDb = onSetMicGainBoostDb,
+                        onSetAllowReceiverBroadcast = onSetAllowReceiverBroadcast,
+                        onRunNtpClockSync = onRunNtpClockSync
+                    )
+                }
+            }
+        }
+    } else {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("audio_sync_screen_list"),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 0. Minimalist Top Action Strip (Speakers, Cast, Tune always accessible)
+            item {
+                StudioMinimalTopStatusStrip(
+                    summaryText = statusStripSummary,
+                    showSpeakersControl = true,
+                    is8dActive = audioState.is8dOrbitEnabled,
+                    onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
+                    onOpenCastSheet = { showCastBottomSheet = true },
+                    onOpenTuneSheet = { showTuneBottomSheet = true }
+                )
+            }
+
+            // Optional Status Banner (only shown for actionable warnings/errors, never for idle "Audio Engine ready")
+            val statusMsg = audioState.statusMessage
+            val isRoutineReady = statusMsg.equals("Ready", ignoreCase = true) ||
+                statusMsg.equals("Audio Engine ready", ignoreCase = true)
+            if (!statusMsg.isNullOrBlank() && !isRoutineReady && !dismissedStatusMessage) {
+                val isError = statusMsg.contains("expired", ignoreCase = true) ||
+                    statusMsg.contains("incorrect", ignoreCase = true) ||
+                    statusMsg.contains("rejected", ignoreCase = true) ||
+                    statusMsg.contains("required", ignoreCase = true)
+                val isBankingPause = audioState.isPausedByBankingGuard
+                item {
+                    Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            .testTag("audio_status_message_banner"),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = when {
+                                isError -> MaterialTheme.colorScheme.errorContainer
+                                isBankingPause -> MaterialTheme.colorScheme.tertiaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceVariant
+                            }
+                        )
                     ) {
-                        Icon(
-                            imageVector = if (isError) Icons.Default.Warning else Icons.Default.Info,
-                            contentDescription = "Status",
-                            tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Text(
-                            text = statusMsg,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = { dismissedStatusMessage = true },
-                            modifier = Modifier.size(24.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Dismiss",
-                                modifier = Modifier.size(16.dp)
+                                imageVector = if (isError) Icons.Default.Warning else Icons.Default.Info,
+                                contentDescription = "Status",
+                                tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
                             )
+                            Text(
+                                text = statusMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { dismissedStatusMessage = true },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // 1. Top Section: Either 2x2 Broadcast Grid (Host / Simultaneous / Permitted Receiver)
-        //    OR Receiver Listener-Only Mode Card when Host has not enabled receiver broadcasts
-        item {
-            if (hostPermitsReceiverBroadcast) {
-                StudioTop2x2ActionGrid(
-                    audioState = audioState,
-                    onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
-                    onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
-                    onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
-                    onCreateGroupClick = {
-                        pendingStreamAction = null
-                        groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
-                        usePasswordInDialog = audioState.isGroupPasswordProtected
-                        passwordDraftInDialog = ""
-                        showCreateGroupDialog = true
-                    }
-                )
-            } else {
-                ReceiverListenerModeCard(
-                    isReceiving = audioState.isReceiving,
-                    autoPlayOpenGroupAudio = autoPlayOpenGroupAudio,
-                    syncedClockOffsetMs = audioState.syncedClockOffsetMs,
-                    onToggleAutoPlayOpenAudio = onSetAutoPlayOpenGroupAudio,
-                    onRunClockSync = onRunNtpClockSync
-                )
-            }
-        }
-
-        // 2. Ongoing & Active Groups Section (Shown one-by-one like search results below the top section)
-        item {
-            OngoingGroupsSearchResultsSection(
-                groups = ongoingGroupsList,
-                activeGroupId = audioState.activeGroupId,
-                localDeviceId = localDeviceId,
-                isReceiving = audioState.isReceiving,
-                isListenerOnlyMode = !hostPermitsReceiverBroadcast,
-                onJoinGroupClick = { group ->
-                    if (group.isPasswordProtected) {
-                        joinPasswordInput = ""
-                        joinDialogTargetGroup = group
-                    } else {
-                        onRespondToGroupInviteWithPassword(true, "")
-                    }
-                },
-                onRenameGroupClick = { group ->
-                    renameGroupDraft = group.groupName
-                    showRenameDialog = true
-                },
-                onLeaveOrCloseGroupClick = {
-                    onLeaveOrCloseGroup()
-                }
-            )
-        }
-
-        // 3. Synchronized Movie & Music Player Deck (Shown when media or live broadcast is active)
-        if (audioState.hasActiveMediaOrStream) {
+            // 1. Top Section: Either 2x2 Minimal Hero Source Deck (Zero Subtitles)
+            //    OR Receiver Listener-Only Mode Pill
             item {
-                SynchronizedTopMediaPlayerDeck(
-                    audioState = audioState,
-                    exoPlayer = exoPlayer,
-                    onDispatchMediaAction = onDispatchMediaAction,
-                    onSeekToPositionMs = onSeekToPositionMs,
-                    onSeekDeltaMs = onSeekDeltaMs,
-                    onToggleAudioTrack = onToggleAudioTrack,
-                    onToggleSubtitles = onToggleSubtitles,
-                    onStopAndClose = {
-                        when {
-                            audioState.isLiveMicCapturing -> onToggleLiveMic()
-                            audioState.isCapturing -> onStopCapture()
-                            audioState.isReceiving -> onToggleReceiver()
-                            else -> onCloseMediaPlayer()
+                if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
+                    StudioTop2x2ActionGrid(
+                        audioState = audioState,
+                        onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
+                        onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
+                        onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
+                        onCreateGroupClick = {
+                            pendingStreamAction = null
+                            groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                            usePasswordInDialog = audioState.isGroupPasswordProtected
+                            passwordDraftInDialog = ""
+                            showCreateGroupDialog = true
                         }
-                    }
-                )
+                    )
+                } else {
+                    ReceiverListenerModeCard(
+                        isReceiving = audioState.isReceiving,
+                        autoPlayOpenGroupAudio = autoPlayOpenGroupAudio,
+                        syncedClockOffsetMs = audioState.syncedClockOffsetMs,
+                        onToggleAutoPlayOpenAudio = onSetAutoPlayOpenGroupAudio,
+                        onRunClockSync = onRunNtpClockSync
+                    )
+                }
+            }
+
+            // 2. Contextual Active Media Player Deck (Shown when media or live broadcast is active)
+            if (audioState.hasActiveMediaOrStream) {
+                item {
+                    SynchronizedTopMediaPlayerDeck(
+                        audioState = audioState,
+                        exoPlayer = exoPlayer,
+                        onDispatchMediaAction = onDispatchMediaAction,
+                        onSeekToPositionMs = onSeekToPositionMs,
+                        onSeekDeltaMs = onSeekDeltaMs,
+                        onToggleAudioTrack = onToggleAudioTrack,
+                        onToggleSubtitles = onToggleSubtitles,
+                        onStopAndClose = {
+                            when {
+                                audioState.isLiveMicCapturing -> onToggleLiveMic()
+                                audioState.isCapturing -> onStopCapture()
+                                audioState.isReceiving -> onToggleReceiver()
+                                else -> onCloseMediaPlayer()
+                            }
+                        }
+                    )
+                }
+            }
+
+            // 3. Ongoing & Active Groups Section (Only shown when at least 1 group is active)
+            if (ongoingGroupsList.isNotEmpty()) {
+                item {
+                    OngoingGroupsSearchResultsSection(
+                        groups = ongoingGroupsList,
+                        activeGroupId = audioState.activeGroupId,
+                        localDeviceId = localDeviceId,
+                        isReceiving = audioState.isReceiving,
+                        isListenerOnlyMode = !hostPermitsReceiverBroadcast,
+                        onJoinGroupClick = { group ->
+                            if (group.isPasswordProtected) {
+                                joinPasswordInput = ""
+                                joinDialogTargetGroup = group
+                            } else {
+                                onRespondToGroupInviteWithPassword(true, "")
+                            }
+                        },
+                        onRenameGroupClick = { group ->
+                            renameGroupDraft = group.groupName
+                            showRenameDialog = true
+                        },
+                        onLeaveOrCloseGroupClick = {
+                            onLeaveOrCloseGroup()
+                        }
+                    )
+                }
             }
         }
+    }
 
-        // 4. Studio Speaker & Spatial Audio Control Section (BeatSync / Dolby-Style Mixer)
-        if (audioState.activeGroupId != null || audioState.hasActiveMediaOrStream || peers.isNotEmpty()) {
-            item {
+    if (showSpeakersBottomSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showSpeakersBottomSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            modifier = Modifier.testTag("studio_speakers_bottom_sheet")
+        ) {
+            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                 StudioSpeakerAndSpatialAudioCard(
                     localDeviceId = localDeviceId,
                     localDeviceName = localDeviceName,
@@ -439,35 +648,49 @@ fun AudioSyncScreen(
                 )
             }
         }
+    }
 
-        // 5. Universal Bi-Directional Cast, Miracast WFD & Wireless Desktop Card (Q4)
-        item {
-            com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
-                castState = castState,
-                connectedPeers = peers,
-                onSelectProtocol = onSelectCastProtocol,
-                onToggleReceiverMode = onToggleCastReceiverMode,
-                onAttachReceiverSurface = onAttachCastReceiverSurface,
-                onStartDiscovery = onStartCastDiscovery,
-                onStartCastSender = onStartCastSender,
-                onStopCastSender = onStopCastSender
-            )
+    if (showCastBottomSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showCastBottomSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            modifier = Modifier.testTag("studio_cast_bottom_sheet")
+        ) {
+            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
+                    castState = castState,
+                    connectedPeers = peers,
+                    onSelectProtocol = onSelectCastProtocol,
+                    onToggleReceiverMode = onToggleCastReceiverMode,
+                    onAttachReceiverSurface = onAttachCastReceiverSurface,
+                    onStartDiscovery = onStartCastDiscovery,
+                    onStartCastSender = onStartCastSender,
+                    onStopCastSender = onStopCastSender
+                )
+            }
         }
+    }
 
-        // 6. Studio Audio Parameters & Host Broadcast Permission Card (WP11)
-        item {
-            StudioParametersControlCard(
-                audioState = audioState,
-                topologyMode = topologyMode,
-                localSpeakerMonitorEnabled = localSpeakerMonitorEnabled,
-                allowReceiverStudioBroadcast = allowReceiverStudioBroadcast,
-                onSetLocalSpeakerMonitor = onSetLocalSpeakerMonitor,
-                onSetAudioQualityPreset = onSetAudioQualityPreset,
-                onSetAudioEqPreset = onSetAudioEqPreset,
-                onSetMicGainBoostDb = onSetMicGainBoostDb,
-                onSetAllowReceiverBroadcast = onSetAllowReceiverBroadcast,
-                onRunNtpClockSync = onRunNtpClockSync
-            )
+    if (showTuneBottomSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showTuneBottomSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            modifier = Modifier.testTag("studio_tune_bottom_sheet")
+        ) {
+            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                StudioParametersControlCard(
+                    audioState = audioState,
+                    topologyMode = topologyMode,
+                    localSpeakerMonitorEnabled = localSpeakerMonitorEnabled,
+                    allowReceiverStudioBroadcast = allowReceiverStudioBroadcast,
+                    onSetLocalSpeakerMonitor = onSetLocalSpeakerMonitor,
+                    onSetAudioQualityPreset = onSetAudioQualityPreset,
+                    onSetAudioEqPreset = onSetAudioEqPreset,
+                    onSetMicGainBoostDb = onSetMicGainBoostDb,
+                    onSetAllowReceiverBroadcast = onSetAllowReceiverBroadcast,
+                    onRunNtpClockSync = onRunNtpClockSync
+                )
+            }
         }
     }
 
@@ -705,8 +928,138 @@ fun AudioSyncScreen(
 }
 
 /**
- * Receiver Listener-Only Mode Card (shown when `topologyMode == RECEIVER` and the Host has not
- * enabled `allowReceiverStudioBroadcast`).
+ * Single-line Minimalist Studio Top Status Strip with quick-launch pills for
+ * Speakers & 8D Mixer, Screen Cast, and Audio Tuning.
+ */
+@Composable
+private fun StudioMinimalTopStatusStrip(
+    summaryText: String,
+    showSpeakersControl: Boolean,
+    is8dActive: Boolean,
+    onOpenSpeakersSheet: () -> Unit,
+    onOpenCastSheet: () -> Unit,
+    onOpenTuneSheet: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("studio_top_status_strip"),
+        horizontalArrangement = if (showSpeakersControl && summaryText.isNotBlank()) Arrangement.SpaceBetween else Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (showSpeakersControl && summaryText.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+                Text(
+                    text = summaryText,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (showSpeakersControl) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (is8dActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenSpeakersSheet)
+                        .testTag("studio_speakers_sheet_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SurroundSound,
+                            contentDescription = "Speakers & 8D Mixer",
+                            tint = if (is8dActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Speakers",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (is8dActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onOpenCastSheet)
+                    .testTag("studio_cast_sheet_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Cast,
+                        contentDescription = "Screen Cast",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Cast",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onOpenTuneSheet)
+                    .testTag("studio_tune_sheet_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "Audio Tuning",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Tune",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Receiver Listener-Only Mode Compact Pill (shown when `topologyMode == RECEIVER` and the Host has not
+ * enabled `allowReceiverStudioBroadcast`). Zero subtitle clutter.
  */
 @Composable
 private fun ReceiverListenerModeCard(
@@ -720,101 +1073,73 @@ private fun ReceiverListenerModeCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("receiver_listener_mode_card"),
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.elevatedCardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
         )
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(36.dp)
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Headphones,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    Column {
-                        Text(
-                            text = if (isReceiving) "Listening to Host Broadcast" else "Receiver Listener Mode",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Host controls broadcast starts · Clock offset ${syncedClockOffsetMs}ms",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Headphones,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
-
-                FilledTonalButton(
-                    onClick = onRunClockSync,
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("receiver_resync_clock_button")
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Re-Sync", style = MaterialTheme.typography.labelSmall)
-                }
+                Text(
+                    text = if (isReceiving) "Listening · ${syncedClockOffsetMs}ms · Auto-Play" else "Waiting for Host stream · Auto-Play",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Auto-Play Open Group Audio",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Automatically play non-password audio streams from Host",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f)
-                    )
-                }
                 Switch(
                     checked = autoPlayOpenGroupAudio,
                     onCheckedChange = onToggleAutoPlayOpenAudio,
                     modifier = Modifier.testTag("receiver_autoplay_open_audio_switch")
                 )
+                IconButton(
+                    onClick = onRunClockSync,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("receiver_resync_clock_button")
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Re-Sync Clock", modifier = Modifier.size(18.dp))
+                }
             }
         }
     }
 }
 
 /**
- * Top 2x2 Action Grid featuring the 4 requested Studio buttons:
+ * Top 2x2 Minimalist Hero Source Deck (Zero Subtitles):
  * 1. Live Play (Audio/Video file sync)
  * 2. Live Mic (Microphone broadcast)
- * 3. System Audio (Internal app/device audio capture — hidden on Android 8/9 where unsupported without root)
+ * 3. System Audio (Internal app/device audio capture)
  * 4. Create Group (Open vs Password group setup)
  */
 @Composable
@@ -841,7 +1166,6 @@ private fun StudioTop2x2ActionGrid(
         ) {
             StudioGridTile(
                 title = "Live Play",
-                subtitle = if (isLivePlayActive) (audioState.currentMediaTitle ?: "Playing") else "Music & Movie Sync",
                 icon = if (audioState.isLocalVideoStream) Icons.Default.Movie else Icons.Default.PlayCircleFilled,
                 isActive = isLivePlayActive,
                 onClick = onLivePlayClick,
@@ -851,7 +1175,6 @@ private fun StudioTop2x2ActionGrid(
             )
             StudioGridTile(
                 title = "Live Mic",
-                subtitle = if (isLiveMicActive) "Broadcasting Mic" else "Voice Speaker PA",
                 icon = Icons.Default.Mic,
                 isActive = isLiveMicActive,
                 onClick = onLiveMicClick,
@@ -867,7 +1190,6 @@ private fun StudioTop2x2ActionGrid(
             if (supportsSystemAudio) {
                 StudioGridTile(
                     title = "System Audio",
-                    subtitle = if (isSystemAudioActive) "Capturing Audio" else "App & Game Sound",
                     icon = Icons.Default.GraphicEq,
                     isActive = isSystemAudioActive,
                     onClick = onSystemAudioClick,
@@ -878,7 +1200,6 @@ private fun StudioTop2x2ActionGrid(
             }
             StudioGridTile(
                 title = "Create Group",
-                subtitle = if (isGroupActive) audioState.groupName.ifBlank { "Group Active" } else "Open or Password",
                 icon = Icons.Default.AddCircleOutline,
                 isActive = isGroupActive,
                 onClick = onCreateGroupClick,
@@ -893,7 +1214,6 @@ private fun StudioTop2x2ActionGrid(
 @Composable
 private fun StudioGridTile(
     title: String,
-    subtitle: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     isActive: Boolean,
     onClick: () -> Unit,
@@ -901,9 +1221,9 @@ private fun StudioGridTile(
 ) {
     ElevatedCard(
         modifier = modifier
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(22.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.elevatedCardColors(
             containerColor = if (isActive) {
                 MaterialTheme.colorScheme.primaryContainer
@@ -912,16 +1232,17 @@ private fun StudioGridTile(
             }
         )
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
             ) {
                 Surface(
                     shape = CircleShape,
@@ -930,7 +1251,7 @@ private fun StudioGridTile(
                     } else {
                         MaterialTheme.colorScheme.secondaryContainer
                     },
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(38.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -945,33 +1266,22 @@ private fun StudioGridTile(
                         )
                     }
                 }
-                if (isActive) {
-                    AnimatedEqualizerWave(
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .width(38.dp)
-                            .height(20.dp)
-                    )
-                }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (isActive) {
-                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (isActive) {
+                AnimatedEqualizerWave(
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(18.dp)
+                )
+            }
         }
     }
 }
@@ -1223,24 +1533,18 @@ private fun StudioParametersControlCard(
                 }
             }
 
-            // 1. Play on This Host Device Too (Local Speaker Monitor)
+            // 1. Play on This Host Device Too (Local Speaker Monitor — Zero Subtitles)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Play on This Host Device Too",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Turn off to use connected devices as wireless speakers only",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "Play on This Host Device Too",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
                 Switch(
                     checked = localSpeakerMonitorEnabled,
                     onCheckedChange = onSetLocalSpeakerMonitor,
@@ -1304,7 +1608,7 @@ private fun StudioParametersControlCard(
                 )
             }
 
-            // 5. Host Permission: Allow Receivers to Start Broadcasts
+            // 5. Host Permission: Allow Receivers to Start Broadcasts (Zero Subtitles)
             if (topologyMode == TopologyMode.HOST) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                 Row(
@@ -1312,18 +1616,12 @@ private fun StudioParametersControlCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Allow Secondary Devices to Broadcast",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "When off, Receiver devices stay in Listener-Only mode",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "Allow Secondary Devices to Broadcast",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
                     Switch(
                         checked = allowReceiverStudioBroadcast,
                         onCheckedChange = onSetAllowReceiverBroadcast,
@@ -1392,18 +1690,11 @@ private fun StudioSpeakerAndSpatialAudioCard(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary
                     )
-                    Column {
-                        Text(
-                            text = "Studio Speaker & Spatial Audio",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = audioState.connectionLatencyHint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
+                    Text(
+                        text = "Studio Speaker & Spatial Audio",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
 
                 FilledTonalButton(

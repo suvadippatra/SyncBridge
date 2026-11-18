@@ -1,11 +1,14 @@
 package com.omni.syncbridge.transport
 
+import com.omni.syncbridge.ConnectionLifecycleState
 import com.omni.syncbridge.HotspotWakeState
+import com.omni.syncbridge.PendingPairingSession
 import com.omni.syncbridge.WifiDirectStatus
 
 /**
  * Health telemetry state describing all active mesh link statuses, socket counts,
- * packet throughput, and watchdog auto-heal notes.
+ * packet throughput, 3-state connection lifecycle (`Searching` / `Verifying` / `Connected`),
+ * and watchdog auto-heal notes.
  */
 data class TransportHealthState(
     val isStarted: Boolean = false,
@@ -25,7 +28,12 @@ data class TransportHealthState(
     val lastWatchdogNote: String = "Idle",
     val powerTier: PowerTierState = PowerTierState.ACTIVE,
     val heartbeatIntervalMs: Long = 5_000L,
-    val powerStatusNote: String = "Active (Peak Performance)"
+    val powerStatusNote: String = "Active (Peak Performance)",
+    val connectionLifecycleState: ConnectionLifecycleState = ConnectionLifecycleState.IDLE,
+    val pendingPairingSession: PendingPairingSession? = null,
+    val isAutoHealing: Boolean = false,
+    val pendingWakeCommandCount: Int = 0,
+    val autoHealReason: String = ""
 )
 
 typealias TransportRouter = com.omni.syncbridge.TransportRouter

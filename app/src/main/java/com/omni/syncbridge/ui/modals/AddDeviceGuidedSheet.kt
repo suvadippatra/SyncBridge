@@ -1,0 +1,726 @@
+package com.omni.syncbridge.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.TabletAndroid
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.omni.syncbridge.BtDeviceClassIcon
+import com.omni.syncbridge.ConnectionLifecycleState
+import com.omni.syncbridge.DiscoveredBtDevice
+import com.omni.syncbridge.DiscoveredLanPeer
+import com.omni.syncbridge.PacketCodec
+import com.omni.syncbridge.PendingPairingSession
+import com.omni.syncbridge.QrTransportMode
+import com.omni.syncbridge.TopologyMode
+
+/**
+ * Compact active verification banner shown ONLY when a 6-digit pairing verification handshake
+ * is actively waiting for confirmation (never shown when idle).
+ */
+@Composable
+fun ConnectionLifecycleStatusBanner(
+    lifecycleState: ConnectionLifecycleState,
+    connectedCount: Int,
+    pendingPairing: PendingPairingSession?,
+    onOpenVerificationDialog: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    if (lifecycleState != ConnectionLifecycleState.VERIFYING || pendingPairing == null) {
+        return
+    }
+
+    val badgeColor = Color(0xFFFBBF24)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("connection_lifecycle_status_banner"),
+        shape = RoundedCornerShape(18.dp),
+        color = badgeColor.copy(alpha = 0.14f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor)
+                )
+                Text(
+                    text = "Verify ${pendingPairing.peerDeviceName}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("connection_lifecycle_state_label")
+                )
+            }
+            FilledTonalButton(
+                onClick = onOpenVerificationDialog,
+                modifier = Modifier
+                    .height(36.dp)
+                    .testTag("open_verification_code_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    text = PacketCodec.formatSixDigitCode(pendingPairing.verificationCode),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Inline Progressive Top-to-Bottom Animated "Add a Device" Card:
+ * - Role selection card (`Host` or `Receiver`).
+ * - Connection card (`Bluetooth` | `Wi-Fi`) emerging top-to-bottom after role selection.
+ * - Live Discovery & QR card showing actual count of discovered opposite-role peers.
+ */
+@Composable
+fun AddDeviceGuidedSheet(
+    topologyMode: TopologyMode,
+    lifecycleState: ConnectionLifecycleState,
+    connectedCount: Int,
+    pendingPairing: PendingPairingSession?,
+    discoveredBtDevices: List<DiscoveredBtDevice>,
+    discoveredLanPeers: List<DiscoveredLanPeer>,
+    onSelectTopologyMode: (TopologyMode) -> Unit,
+    onStartScan: () -> Unit,
+    onConnectBtPeer: (DiscoveredBtDevice) -> Unit,
+    onConnectLanPeer: (DiscoveredLanPeer) -> Unit,
+    onOpenQrModal: (QrTransportMode) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Progressive step states: Role -> Connection -> Live Scan & QR
+    var selectedRole by remember { mutableStateOf<TopologyMode?>(null) }
+    var selectedTransport by remember { mutableStateOf<QrTransportMode?>(null) }
+
+    val effectiveRole = selectedRole
+        ?: if (topologyMode == TopologyMode.RECEIVER) TopologyMode.RECEIVER else TopologyMode.HOST
+    val targetOppositeRole = if (effectiveRole == TopologyMode.HOST) TopologyMode.RECEIVER else TopologyMode.HOST
+
+    val roleFilteredBtPeers = remember(discoveredBtDevices, effectiveRole) {
+        discoveredBtDevices.filter { dev ->
+            dev.deviceClass != BtDeviceClassIcon.AUDIO &&
+                (dev.advertisedRole == null || dev.advertisedRole == targetOppositeRole || dev.advertisedRole == TopologyMode.SIMULTANEOUS)
+        }
+    }
+
+    val roleFilteredWifiPeers = remember(discoveredLanPeers, effectiveRole) {
+        discoveredLanPeers.filter { peer ->
+            peer.topologyMode == targetOppositeRole || peer.topologyMode == TopologyMode.SIMULTANEOUS
+        }
+    }
+
+    ElevatedCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("add_device_guided_sheet"),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Sheet Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Radar,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "Add a Device",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (selectedTransport != null) {
+                        IconButton(
+                            onClick = onStartScan,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("guided_sheet_rescan_button")
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Rescan nearby peers")
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("guided_sheet_close_button")
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Close Add a Device sheet")
+                    }
+                }
+            }
+
+            // STEP 1: Role Selection Card (Always visible first)
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Select Role",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ProgressiveSelectionTile(
+                            title = "Host",
+                            icon = Icons.Default.PhoneAndroid,
+                            selected = selectedRole == TopologyMode.HOST,
+                            onClick = {
+                                selectedRole = TopologyMode.HOST
+                                onSelectTopologyMode(TopologyMode.HOST)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("guided_role_host")
+                        )
+                        ProgressiveSelectionTile(
+                            title = "Receiver",
+                            icon = Icons.Default.TabletAndroid,
+                            selected = selectedRole == TopologyMode.RECEIVER,
+                            onClick = {
+                                selectedRole = TopologyMode.RECEIVER
+                                onSelectTopologyMode(TopologyMode.RECEIVER)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("guided_role_receiver")
+                        )
+                    }
+                }
+            }
+
+            // STEP 2: Transport Selection Card (Emerges top-to-bottom after Role is selected)
+            AnimatedVisibility(
+                visible = selectedRole != null,
+                enter = expandVertically(
+                    expandFrom = Alignment.Top,
+                    animationSpec = tween(durationMillis = 260)
+                ) + fadeIn(animationSpec = tween(durationMillis = 220)),
+                exit = shrinkVertically(
+                    shrinkTowards = Alignment.Top,
+                    animationSpec = tween(durationMillis = 200)
+                ) + fadeOut()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Select Connection",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            ProgressiveSelectionTile(
+                                title = "Bluetooth",
+                                icon = Icons.Default.Bluetooth,
+                                selected = selectedTransport == QrTransportMode.BLUETOOTH,
+                                onClick = {
+                                    selectedTransport = QrTransportMode.BLUETOOTH
+                                    onStartScan()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("guided_tab_bluetooth")
+                            )
+                            ProgressiveSelectionTile(
+                                title = "Wi-Fi",
+                                icon = Icons.Default.Wifi,
+                                selected = selectedTransport == QrTransportMode.WIFI,
+                                onClick = {
+                                    selectedTransport = QrTransportMode.WIFI
+                                    onStartScan()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("guided_tab_wifi")
+                            )
+                        }
+                    }
+                }
+            }
+
+            // STEP 3: Live Scanning & QR Card (Emerges top-to-bottom after Transport is selected)
+            AnimatedVisibility(
+                visible = selectedRole != null && selectedTransport != null,
+                enter = expandVertically(
+                    expandFrom = Alignment.Top,
+                    animationSpec = tween(durationMillis = 280)
+                ) + fadeIn(animationSpec = tween(durationMillis = 240)),
+                exit = shrinkVertically(
+                    shrinkTowards = Alignment.Top,
+                    animationSpec = tween(durationMillis = 200)
+                ) + fadeOut()
+            ) {
+                val activeTransport = selectedTransport ?: QrTransportMode.BLUETOOTH
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val nearbyCount = if (activeTransport == QrTransportMode.BLUETOOTH) {
+                                roleFilteredBtPeers.size
+                            } else {
+                                roleFilteredWifiPeers.size
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "Nearby ${targetOppositeRole.label}s ($nearbyCount found)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            FilledTonalButton(
+                                onClick = { onOpenQrModal(activeTransport) },
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .testTag(
+                                        if (activeTransport == QrTransportMode.BLUETOOTH) {
+                                            "guided_bt_qr_button"
+                                        } else {
+                                            "guided_wifi_qr_button"
+                                        }
+                                    )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.QrCodeScanner,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "QR Code",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        if (activeTransport == QrTransportMode.BLUETOOTH) {
+                            if (roleFilteredBtPeers.isEmpty()) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                ) {
+                                    Text(
+                                        text = "Scanning Bluetooth for ${targetOppositeRole.label} devices...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(16.dp)
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    roleFilteredBtPeers.forEach { btPeer ->
+                                        ElevatedCard(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("guided_bt_peer_${btPeer.macAddress}"),
+                                            shape = RoundedCornerShape(16.dp),
+                                            colors = CardDefaults.elevatedCardColors(
+                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                            )
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (btPeer.deviceClass == BtDeviceClassIcon.TABLET) {
+                                                            Icons.Default.TabletAndroid
+                                                        } else {
+                                                            Icons.Default.PhoneAndroid
+                                                        },
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Column {
+                                                        Text(
+                                                            text = btPeer.name,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "Signal ${btPeer.btSignalPercent}%",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
+                                                }
+                                                Button(
+                                                    onClick = { onConnectBtPeer(btPeer) },
+                                                    modifier = Modifier
+                                                        .height(40.dp)
+                                                        .testTag("guided_connect_bt_${btPeer.macAddress}"),
+                                                    shape = RoundedCornerShape(999.dp)
+                                                ) {
+                                                    Text("Connect")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if (roleFilteredWifiPeers.isEmpty()) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                ) {
+                                    Text(
+                                        text = "Scanning Wi-Fi for ${targetOppositeRole.label} devices...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(16.dp)
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    roleFilteredWifiPeers.forEach { wifiPeer ->
+                                        val isDirect = wifiPeer.host.startsWith("192.168.49.")
+                                        ElevatedCard(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("guided_wifi_peer_${wifiPeer.deviceId}"),
+                                            shape = RoundedCornerShape(16.dp),
+                                            colors = CardDefaults.elevatedCardColors(
+                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                            )
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Wifi,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Column {
+                                                        Text(
+                                                            text = wifiPeer.deviceName,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = if (isDirect) "Wi-Fi Direct" else "Same Wi-Fi",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
+                                                }
+                                                Button(
+                                                    onClick = { onConnectLanPeer(wifiPeer) },
+                                                    modifier = Modifier
+                                                        .height(40.dp)
+                                                        .testTag("guided_connect_wifi_${wifiPeer.deviceId}"),
+                                                    shape = RoundedCornerShape(999.dp)
+                                                ) {
+                                                    Text("Connect")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProgressiveSelectionTile(
+    title: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .height(54.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = title,
+                tint = if (selected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/**
+ * Mutual 6-Digit Verification Code Dialog shown on both devices during first-time pairing.
+ */
+@Composable
+fun PairingVerificationDialog(
+    session: PendingPairingSession,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDecline,
+        modifier = Modifier
+            .widthIn(max = 420.dp)
+            .testTag("pairing_verification_dialog"),
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = "Verify 6-Digit Pairing Code",
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = {
+            Text(
+                text = if (session.isIncoming) {
+                    "Connect with ${session.peerDeviceName}?"
+                } else {
+                    "Verify Code on ${session.peerDeviceName}"
+                },
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.testTag("pairing_verification_code_box")
+                ) {
+                    Text(
+                        text = PacketCodec.formatSixDigitCode(session.verificationCode),
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+                    )
+                }
+                Text(
+                    text = "${session.peerRole.label} • ${session.transport.name.replace('_', ' ')}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onAccept,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("pairing_accept_button")
+            ) {
+                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Accept & Connect")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onDecline,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("pairing_decline_button")
+            ) {
+                Text("Decline")
+            }
+        }
+    )
+}

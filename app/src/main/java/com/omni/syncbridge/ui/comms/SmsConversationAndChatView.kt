@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -15,7 +16,12 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -67,14 +73,28 @@ fun SmsThreadsListView(
         return
     }
 
-    val displayedThreads = remember(smsThreads) { smsThreads.take(30) }
+    val listState = rememberLazyListState()
+    var lastTriggeredSize by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(hasMore, smsThreads.size) {
+        snapshotFlow {
+            val total = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            hasMore && total > 0 && lastVisible >= total - 5
+        }.collect { nearBottom ->
+            if (nearBottom && lastTriggeredSize != smsThreads.size) {
+                lastTriggeredSize = smsThreads.size
+                onLoadOlder()
+            }
+        }
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().testTag("sms_threads_list"),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        items(displayedThreads, key = { it.threadId }) { thread ->
+        items(smsThreads, key = { it.threadId }) { thread ->
             val displayName = if (!thread.contactName.isNullOrBlank()) thread.contactName else thread.address
             val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
             val isSelected = activeChatAddress == thread.address

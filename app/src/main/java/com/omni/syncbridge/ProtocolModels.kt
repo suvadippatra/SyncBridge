@@ -46,6 +46,47 @@ enum class DiscoveryPhase {
 }
 
 /**
+ * 3-stage connection lifecycle state surfaced in the Devices UI:
+ * - IDLE: No scan or connection in progress.
+ * - SEARCHING: Active BLE / Wi-Fi Direct / LAN scan for opposite-role SyncBridge peers.
+ * - VERIFYING: Transport socket opened; waiting for 6-digit verification code confirmation or token validation.
+ * - CONNECTED: Verified, encrypted/authenticated session active with live telemetry.
+ */
+@Serializable
+enum class ConnectionLifecycleState(val label: String) {
+    IDLE("Idle"),
+    SEARCHING("Searching"),
+    VERIFYING("Verifying"),
+    CONNECTED("Connected")
+}
+
+/**
+ * Transport mode encoded in a SyncBridge QR code.
+ */
+@Serializable
+enum class QrTransportMode(val label: String) {
+    WIFI("Wi-Fi / Direct"),
+    BLUETOOTH("Bluetooth")
+}
+
+/**
+ * Active 6-digit verification handshake session displayed on both initiator and responder devices.
+ */
+@Serializable
+data class PendingPairingSession(
+    val sessionId: String,
+    val peerDeviceId: String,
+    val peerDeviceName: String,
+    val peerRole: TopologyMode = TopologyMode.RECEIVER,
+    val transport: TransportType = TransportType.BLUETOOTH_RFCOMM,
+    val verificationCode: String,
+    val isIncoming: Boolean,
+    val peerBtMac: String = "",
+    val peerIpAddress: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+/**
  * Virtual speaker surround position for BeatSync / Dolby-style multi-device spatial audio.
  */
 @Serializable
@@ -181,13 +222,16 @@ data class PeerDeviceState(
     val isAudioPlaying: Boolean = false,
     val hasSimCard: Boolean = false,
     val cellularSignalBars: Int = 0,
+    val cellularNetworkType: String = "",
     val wifiSignalPercent: Int = 0,
     val btSignalPercent: Int = 0,
     val isDefaultPeer: Boolean = false,
     val isSavedPeer: Boolean = false,
     val customAliasName: String? = null,
     val topologyMode: TopologyMode = TopologyMode.HOST,
-    val capabilities: PeerCapabilityMatrix = PeerCapabilityMatrix()
+    val capabilities: PeerCapabilityMatrix = PeerCapabilityMatrix(),
+    val hasLiveTelemetry: Boolean = false,
+    val connectionLifecycleState: ConnectionLifecycleState = ConnectionLifecycleState.CONNECTED
 )
 
 /**
@@ -578,7 +622,46 @@ sealed interface ControlPacket {
         val isTablet: Boolean = false,
         val topologyMode: TopologyMode = TopologyMode.HOST,
         val capabilities: PeerCapabilityMatrix = PeerCapabilityMatrix(),
-        val protocolVersion: Int = 2
+        val protocolVersion: Int = 2,
+        val initialTelemetry: PeerDeviceState? = null
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("pair_request")
+    data class PairRequestPacket(
+        val sessionId: String,
+        val initiatorDeviceId: String,
+        val initiatorDeviceName: String,
+        val initiatorRole: TopologyMode,
+        val initiatorNonce: String,
+        val transport: TransportType = TransportType.BLUETOOTH_RFCOMM,
+        val savedTokenHmac: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("pair_challenge_response")
+    data class PairChallengeResponsePacket(
+        val sessionId: String,
+        val responderDeviceId: String,
+        val responderDeviceName: String,
+        val responderRole: TopologyMode,
+        val initiatorNonce: String,
+        val responderNonce: String,
+        val verificationCode: String,
+        val autoAcceptedSavedPeer: Boolean = false,
+        val sessionAuthToken: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("pair_confirm")
+    data class PairConfirmPacket(
+        val sessionId: String,
+        val senderDeviceId: String,
+        val senderDeviceName: String,
+        val senderRole: TopologyMode = TopologyMode.HOST,
+        val accepted: Boolean,
+        val verificationCode: String,
+        val sessionAuthToken: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -601,7 +684,9 @@ sealed interface ControlPacket {
         val protocolVersion: Int = 2,
         val ipAddress: String? = lastKnownIp,
         val port: Int = controlPort,
-        val sessionPin: String? = sessionAuthToken
+        val sessionPin: String? = sessionAuthToken,
+        val qrTransportMode: QrTransportMode = QrTransportMode.WIFI,
+        val verificationCode6Digit: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -743,6 +828,24 @@ sealed interface ControlPacket {
         val sourceDeviceName: String = "",
         val timestampMs: Long = System.currentTimeMillis()
     ) : ControlPacket
+
+    @Serializable
+    @SerialName("walkie_talkie_command")
+    data class WalkieTalkieCommand(
+        val isActive: Boolean,
+        val transportLabel: String = "",
+        val senderDeviceId: String = "",
+        val udpPort: Int = 45457
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("walkie_talkie_audio_frame")
+    data class WalkieTalkieAudioFramePacket(
+        val senderDeviceId: String = "",
+        val sequence: Int = 0,
+        val sampleRateHz: Int = 16_000,
+        val pcm16Base64: String
+    ) : ControlPacket
 }
 
 @Serializable
@@ -799,4 +902,36 @@ object PacketCodec {
     fun encodeDeviceState(state: PeerDeviceState): String = json.encodeToString(state)
 
     fun decodeDeviceState(rawJson: String): PeerDeviceState = json.decodeFromString(rawJson)
+
+    /**
+     * Deterministically derives a 6-digit numeric verification code (e.g., "482915")
+     * from both devices' IDs and nonces using SHA-256 so both peers display the exact same code.
+     */
+    fun computeSixDigitVerificationCode(
+        deviceIdA: String,
+        deviceIdB: String,
+        nonceA: String,
+        nonceB: String,
+        transport: TransportType = TransportType.BLUETOOTH_RFCOMM
+    ): String {
+        val sortedIds = listOf(deviceIdA.trim(), deviceIdB.trim()).sorted().joinToString("|")
+        val sortedNonces = listOf(nonceA.trim(), nonceB.trim()).sorted().joinToString("|")
+        val material = "$sortedIds|$sortedNonces|${transport.name}"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(material.toByteArray(Charsets.UTF_8))
+        val rawInt = ((digest[0].toInt() and 0x7F) shl 24) or
+            ((digest[1].toInt() and 0xFF) shl 16) or
+            ((digest[2].toInt() and 0xFF) shl 8) or
+            (digest[3].toInt() and 0xFF)
+        val sixDigits = rawInt % 1_000_000
+        return String.format(java.util.Locale.US, "%06d", sixDigits)
+    }
+
+    /**
+     * Formats a 6-digit verification code as "482 915" for high-legibility mutual verification UI.
+     */
+    fun formatSixDigitCode(code: String): String {
+        val digits = code.filter { it.isDigit() }.padStart(6, '0').take(6)
+        return "${digits.substring(0, 3)} ${digits.substring(3, 6)}"
+    }
 }

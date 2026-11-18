@@ -55,6 +55,7 @@ class HybridTransportService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var notificationUpdateJob: Job? = null
     private var studioNotificationJob: Job? = null
+    private var pairingNotificationJob: Job? = null
     private var powerLockMonitorJob: Job? = null
     private var wakeLockRenewalJob: Job? = null
     private var lastNotifiedVideoGroupId: String? = null
@@ -99,6 +100,18 @@ class HybridTransportService : Service() {
                 return START_STICKY
             }
 
+            ACTION_ACCEPT_INCOMING_PAIRING -> {
+                router.acceptIncomingPairing()
+                getSystemService(NotificationManager::class.java)?.cancel(PAIRING_ALERT_NOTIFICATION_ID)
+                return START_STICKY
+            }
+
+            ACTION_DECLINE_INCOMING_PAIRING -> {
+                router.declineIncomingPairing()
+                getSystemService(NotificationManager::class.java)?.cancel(PAIRING_ALERT_NOTIFICATION_ID)
+                return START_STICKY
+            }
+
             else -> {
                 val defaultHub = router.settingsStore.resolveIsHubRole()
                 val hubMode = if (intent?.hasExtra(EXTRA_HUB_MODE) == true) {
@@ -122,6 +135,7 @@ class HybridTransportService : Service() {
                 _isServiceRunning.value = true
                 observeRouterForNotification()
                 observeStudioGroupForBackgroundNotifications()
+                observeIncomingPairingForBackgroundNotification()
                 observeActiveWorkForPowerLocks()
                 return START_STICKY
             }
@@ -156,6 +170,8 @@ class HybridTransportService : Service() {
         notificationUpdateJob = null
         studioNotificationJob?.cancel()
         studioNotificationJob = null
+        pairingNotificationJob?.cancel()
+        pairingNotificationJob = null
         powerLockMonitorJob?.cancel()
         powerLockMonitorJob = null
         wakeLockRenewalJob?.cancel()
@@ -318,6 +334,66 @@ class HybridTransportService : Service() {
             .setOngoing(true)
             .addAction(0, if (isMuted) "Unmute" else "Mute", mutePi)
             .addAction(0, "Leave Group", leavePi)
+            .build()
+    }
+
+    private fun observeIncomingPairingForBackgroundNotification() {
+        pairingNotificationJob?.cancel()
+        pairingNotificationJob = serviceScope.launch {
+            router.health
+                .collect { health ->
+                    val mgr = getSystemService(NotificationManager::class.java) ?: return@collect
+                    val session = health.pendingPairingSession
+                    if (session != null && session.isIncoming) {
+                        mgr.notify(
+                            PAIRING_ALERT_NOTIFICATION_ID,
+                            buildIncomingPairingNotification(session)
+                        )
+                    } else {
+                        mgr.cancel(PAIRING_ALERT_NOTIFICATION_ID)
+                    }
+                }
+        }
+    }
+
+    private fun buildIncomingPairingNotification(session: PendingPairingSession): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            30,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val acceptIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_ACCEPT_INCOMING_PAIRING
+        }
+        val acceptPi = PendingIntent.getService(
+            this,
+            31,
+            acceptIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val declineIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_DECLINE_INCOMING_PAIRING
+        }
+        val declinePi = PendingIntent.getService(
+            this,
+            32,
+            declineIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val formattedCode = PacketCodec.formatSixDigitCode(session.verificationCode)
+        return NotificationCompat.Builder(this, MEDIA_ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_syncbridge)
+            .setContentTitle("Connect with ${session.peerDeviceName}?")
+            .setContentText("6-Digit Verification Code: $formattedCode (${session.peerRole.label})")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentPi)
+            .addAction(0, "Accept & Connect", acceptPi)
+            .addAction(0, "Decline", declinePi)
             .build()
     }
 
@@ -507,6 +583,7 @@ class HybridTransportService : Service() {
         const val NOTIFICATION_ID = 1003
         const val STUDIO_MEDIA_NOTIFICATION_ID = 1004
         const val STUDIO_VIDEO_NOTIFICATION_ID = 1005
+        const val PAIRING_ALERT_NOTIFICATION_ID = 1006
         private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
         private const val WAKE_LOCK_RENEWAL_INTERVAL_MS = 2 * 60 * 60 * 1000L
 
@@ -515,6 +592,8 @@ class HybridTransportService : Service() {
         const val ACTION_LEAVE_STUDIO_GROUP = "com.omni.syncbridge.action.LEAVE_STUDIO_GROUP"
         const val ACTION_MUTE_STUDIO_GROUP = "com.omni.syncbridge.action.MUTE_STUDIO_GROUP"
         const val ACTION_REQUEST_HIGH_BANDWIDTH = "com.omni.syncbridge.action.REQUEST_HIGH_BANDWIDTH"
+        const val ACTION_ACCEPT_INCOMING_PAIRING = "com.omni.syncbridge.action.ACCEPT_INCOMING_PAIRING"
+        const val ACTION_DECLINE_INCOMING_PAIRING = "com.omni.syncbridge.action.DECLINE_INCOMING_PAIRING"
 
         const val EXTRA_HUB_MODE = "extra_hub_mode"
         const val EXTRA_BACKPACK_MODE = "extra_backpack_mode"

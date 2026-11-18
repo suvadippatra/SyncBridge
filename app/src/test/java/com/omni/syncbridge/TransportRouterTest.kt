@@ -332,4 +332,66 @@ class TransportRouterTest {
         assertTrue(secondPct in 60..75)
         assertEquals(secondPct, monitor.getPeerBtSignalPercent("AA:BB:CC:DD:EE:11"))
     }
+
+    @Test
+    fun `Wake-on-Demand queues Calls, SMS, and Files when Default Device is asleep and flushes upon reconnect`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+        router.settingsStore.setWakeOnDemandCommandsEnabled(true)
+        router.settingsStore.setBackgroundAutoReconnectDefault(true)
+
+        // Save a Default Device while offline
+        router.connectFromQrPayload(
+            ControlPacket.QrPairingPayload(
+                deviceId = "node-sleephost",
+                deviceName = "Sleeping SIM Host",
+                btMac = "AA:BB:CC:DD:EE:77",
+                lastKnownIp = "192.168.1.77",
+                hasSimCard = true,
+                topologyMode = TopologyMode.HOST
+            )
+        )
+        assertEquals(0, router.peers.value.size)
+        assertEquals(0, router.pendingWakeCommandCountForTest())
+
+        // Send Call, SMS, and Remote File directory listing while disconnected -> queued for wake
+        val callQueued = router.sendPacket(
+            ControlPacket.CallActionCommand(
+                cmd = CallActionType.DIAL,
+                dialNumber = "+15550199"
+            )
+        )
+        val smsQueued = router.sendPacket(
+            ControlPacket.SendSmsCommand(
+                recipient = "+15550199",
+                body = "Wake up and send SMS"
+            )
+        )
+        val filesQueued = router.sendPacket(
+            ControlPacket.BtFileListPacket(
+                requestPath = "/storage/emulated/0"
+            )
+        )
+        assertTrue(callQueued)
+        assertTrue(smsQueued)
+        assertTrue(filesQueued)
+        assertEquals(3, router.pendingWakeCommandCountForTest())
+
+        // When the sleeping Default Device connects and sends HandshakeHelloPacket, the queue flushes automatically
+        router.processIncomingPacketForTest(
+            peerKey = "node-sleephost",
+            btAddress = "AA:BB:CC:DD:EE:77",
+            fallbackName = "Sleeping SIM Host",
+            rawPacket = ControlPacket.HandshakeHelloPacket(
+                deviceId = "node-sleephost",
+                deviceName = "Sleeping SIM Host",
+                isTablet = false
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        assertEquals(0, router.pendingWakeCommandCountForTest())
+
+        router.settingsStore.removeSavedPeer("node-sleephost")
+        router.destroy()
+    }
 }

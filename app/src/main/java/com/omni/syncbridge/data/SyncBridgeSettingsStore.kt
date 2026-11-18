@@ -76,6 +76,14 @@ class SyncBridgeSettingsStore(context: Context) {
     )
     val defaultPeerId: StateFlow<String?> = _defaultPeerId.asStateFlow()
 
+    fun resolveDefaultSavedPeer(): SavedPeerRecord? {
+        val explicitId = _defaultPeerId.value
+        if (!explicitId.isNullOrBlank()) {
+            _savedPeers.value.firstOrNull { it.deviceId == explicitId }?.let { return it }
+        }
+        return _savedPeers.value.firstOrNull { it.isDefault } ?: _savedPeers.value.firstOrNull()
+    }
+
     private val _allowHotspotPasswordSharing = MutableStateFlow(
         prefs.getBoolean(KEY_ALLOW_HOTSPOT_PASSWORD_SHARING, false)
     )
@@ -233,6 +241,19 @@ class SyncBridgeSettingsStore(context: Context) {
     val audioEqPreset: StateFlow<AudioEqPreset> =
         _audioEqPreset.asStateFlow()
 
+    // 8. Background Auto-Reconnect Default Device & Wake-on-Demand Command Queue
+    private val _backgroundAutoReconnectDefault = MutableStateFlow(
+        prefs.getBoolean(KEY_BACKGROUND_AUTO_RECONNECT_DEFAULT, true)
+    )
+    val backgroundAutoReconnectDefault: StateFlow<Boolean> =
+        _backgroundAutoReconnectDefault.asStateFlow()
+
+    private val _wakeOnDemandCommandsEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_WAKE_ON_DEMAND_COMMANDS_ENABLED, true)
+    )
+    val wakeOnDemandCommandsEnabled: StateFlow<Boolean> =
+        _wakeOnDemandCommandsEnabled.asStateFlow()
+
     fun refreshFormFactor(smallestScreenWidthDp: Int) {
         _deviceFormFactor.value = detectFormFactor(smallestScreenWidthDp)
     }
@@ -247,8 +268,25 @@ class SyncBridgeSettingsStore(context: Context) {
         _topologyMode.value = mode
         prefs.edit().putString(KEY_TOPOLOGY_MODE, mode.name).apply()
         if (mode == TopologyMode.SIMULTANEOUS) {
-            setDefaultPeer(null)
+            _defaultPeerId.value = null
+            prefs.edit().remove(KEY_DEFAULT_PEER_ID).apply()
+        } else {
+            val existingDefault = _savedPeers.value.firstOrNull { it.isDefault }?.deviceId
+            if (!existingDefault.isNullOrBlank()) {
+                _defaultPeerId.value = existingDefault
+                prefs.edit().putString(KEY_DEFAULT_PEER_ID, existingDefault).apply()
+            }
         }
+    }
+
+    fun setBackgroundAutoReconnectDefault(enabled: Boolean) {
+        _backgroundAutoReconnectDefault.value = enabled
+        prefs.edit().putBoolean(KEY_BACKGROUND_AUTO_RECONNECT_DEFAULT, enabled).apply()
+    }
+
+    fun setWakeOnDemandCommandsEnabled(enabled: Boolean) {
+        _wakeOnDemandCommandsEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_WAKE_ON_DEMAND_COMMANDS_ENABLED, enabled).apply()
     }
 
     fun setHasCompletedPermissionOnboarding(completed: Boolean) {
@@ -339,19 +377,21 @@ class SyncBridgeSettingsStore(context: Context) {
     fun renameSavedPeer(id: String, newName: String) = renamePeer(id, newName)
 
     fun setDefaultPeer(id: String?) {
+        val cleanId = id?.trim()?.ifEmpty { null }
+        if (cleanId != null) {
+            val updated = _savedPeers.value.map {
+                it.copy(isDefault = it.deviceId == cleanId)
+            }
+            _savedPeers.value = updated
+            persistSavedPeers(updated)
+        }
         if (_topologyMode.value == TopologyMode.SIMULTANEOUS) {
             _defaultPeerId.value = null
             prefs.edit().remove(KEY_DEFAULT_PEER_ID).apply()
             return
         }
-        val cleanId = id?.trim()?.ifEmpty { null }
         _defaultPeerId.value = cleanId
         prefs.edit().putString(KEY_DEFAULT_PEER_ID, cleanId).apply()
-        val updated = _savedPeers.value.map {
-            it.copy(isDefault = it.deviceId == cleanId)
-        }
-        _savedPeers.value = updated
-        persistSavedPeers(updated)
     }
 
     fun setDefaultPeerId(id: String?) = setDefaultPeer(id)
@@ -480,11 +520,7 @@ class SyncBridgeSettingsStore(context: Context) {
     fun setPowerModules(modules: PowerSavingModules) {
         _powerModules.value = modules
         prefs.edit()
-            .putBoolean(KEY_MOD_AUDIO_ENGINE, modules.isAudioEngineEnabled)
-            .putBoolean(KEY_MOD_FILE_SERVER, modules.isFileServerEnabled)
             .putBoolean(KEY_MOD_TRUECALLER_SCRAPER, modules.isTruecallerScraperEnabled)
-            .putBoolean(KEY_MOD_SMS_SYNC, modules.isSmsSyncEnabled)
-            .putBoolean(KEY_MOD_HEARTBEAT_AUTO_HEAL, modules.isHeartbeatAutoHealEnabled)
             .putBoolean(KEY_MOD_SINGLE_HEADPHONE_BYPASS, modules.isSingleHeadphoneBypassEnabled)
             .apply()
     }
@@ -563,11 +599,7 @@ class SyncBridgeSettingsStore(context: Context) {
     }
 
     private fun readPowerModules(): PowerSavingModules = PowerSavingModules(
-        isAudioEngineEnabled = prefs.getBoolean(KEY_MOD_AUDIO_ENGINE, true),
-        isFileServerEnabled = prefs.getBoolean(KEY_MOD_FILE_SERVER, true),
         isTruecallerScraperEnabled = prefs.getBoolean(KEY_MOD_TRUECALLER_SCRAPER, false),
-        isSmsSyncEnabled = prefs.getBoolean(KEY_MOD_SMS_SYNC, true),
-        isHeartbeatAutoHealEnabled = prefs.getBoolean(KEY_MOD_HEARTBEAT_AUTO_HEAL, true),
         isSingleHeadphoneBypassEnabled = prefs.getBoolean(KEY_MOD_SINGLE_HEADPHONE_BYPASS, false)
     )
 
@@ -602,11 +634,7 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_CONNECTION_PRIORITY = "connection_priority"
         private const val KEY_HEADPHONE_ROUTING_MODE = "headphone_routing_mode"
         private const val KEY_SAVED_HEADPHONE_MAC = "saved_headphone_mac"
-        private const val KEY_MOD_AUDIO_ENGINE = "mod_audio_engine"
-        private const val KEY_MOD_FILE_SERVER = "mod_file_server"
         private const val KEY_MOD_TRUECALLER_SCRAPER = "mod_truecaller_scraper"
-        private const val KEY_MOD_SMS_SYNC = "mod_sms_sync"
-        private const val KEY_MOD_HEARTBEAT_AUTO_HEAL = "mod_heartbeat_auto_heal"
         private const val KEY_MOD_SINGLE_HEADPHONE_BYPASS = "mod_single_headphone_bypass"
         private const val KEY_ACTION_DELAY_MS = "audio_action_delay_ms"
         private const val KEY_MASTER_SPEAKER_DELAY_MS = "audio_master_speaker_delay_ms"
@@ -637,6 +665,8 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_LOCAL_SPEAKER_MONITOR_ENABLED = "local_speaker_monitor_enabled"
         private const val KEY_AUDIO_QUALITY_PRESET = "audio_quality_preset"
         private const val KEY_AUDIO_EQ_PRESET = "audio_eq_preset"
+        private const val KEY_BACKGROUND_AUTO_RECONNECT_DEFAULT = "background_auto_reconnect_default"
+        private const val KEY_WAKE_ON_DEMAND_COMMANDS_ENABLED = "wake_on_demand_commands_enabled"
 
         fun detectFormFactor(smallestScreenWidthDp: Int): DeviceFormFactor =
             if (smallestScreenWidthDp >= 600) DeviceFormFactor.TABLET else DeviceFormFactor.PHONE

@@ -557,6 +557,70 @@ class CallNotificationListener : NotificationListenerService() {
             return false
         }
 
+        /**
+         * Snapshots currently active status-bar notifications matching user filter rules so newly
+         * connected or waking Companion devices immediately receive notifications posted while asleep.
+         */
+        fun collectActiveMirroredNotifications(
+            context: Context,
+            settingsStore: SyncBridgeSettingsStore,
+            maxCount: Int = 40
+        ): List<ControlPacket.MirroredNotificationPacket> {
+            val listener = activeInstance ?: return emptyList()
+            val activeList = runCatching { listener.activeNotifications }.getOrNull() ?: return emptyList()
+            val pm = context.applicationContext.packageManager
+            val ownPkg = context.applicationContext.packageName
+            return activeList.asSequence()
+                .sortedByDescending { it.postTime }
+                .mapNotNull { sbn ->
+                    val pkg = sbn.packageName.orEmpty()
+                    val notif = sbn.notification ?: return@mapNotNull null
+                    if (pkg.isBlank() || pkg == ownPkg) return@mapNotNull null
+                    if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return@mapNotNull null
+                    if (isTruecallerPackage(pkg) || isDialerPackage(pkg)) return@mapNotNull null
+                    if (!settingsStore.isNotificationAllowed(pkg)) return@mapNotNull null
+
+                    val extras = notif.extras ?: Bundle.EMPTY
+                    val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                    val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+                    val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+                    val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+
+                    val appName = runCatching {
+                        val appInfo = pm.getApplicationInfo(pkg, 0)
+                        pm.getApplicationLabel(appInfo).toString().trim()
+                    }.getOrDefault(pkg).ifBlank { pkg }
+
+                    val resolvedTitle = title.ifBlank { appName }
+                    val resolvedText = bigText.ifBlank { text }.ifBlank { subText }
+                    if (resolvedTitle.isBlank() && resolvedText.isBlank()) return@mapNotNull null
+
+                    val replyAction = notif.actions?.firstOrNull { action ->
+                        action.actionIntent != null && !action.remoteInputs.isNullOrEmpty()
+                    }
+                    if (replyAction != null && replyAction.remoteInputs != null) {
+                        replyTargetCache[sbn.key] = CachedReplyTarget(
+                            notifKey = sbn.key,
+                            pendingIntent = replyAction.actionIntent,
+                            remoteInputs = replyAction.remoteInputs
+                        )
+                    }
+
+                    ControlPacket.MirroredNotificationPacket(
+                        notifKey = sbn.key,
+                        packageName = pkg,
+                        appName = appName,
+                        title = resolvedTitle,
+                        text = resolvedText,
+                        timestamp = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                        canReply = replyAction != null,
+                        isRemoved = false
+                    )
+                }
+                .take(maxCount)
+                .toList()
+        }
+
         private fun extractCleanCallerNameFromLine(line: String): String? {
             val withoutPhone = PHONE_REGEX.replace(line, "").trim(' ', '-', '•', '|', ':', ',')
             val candidate = withoutPhone.ifBlank { line.trim() }

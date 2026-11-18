@@ -474,38 +474,15 @@ private data class SettingsModuleMeta(
 
 private val PowerModuleItems = listOf(
     SettingsModuleMeta(
-        key = BridgeModuleKeys.AUDIO_ENGINE,
-        title = "Multi-Speaker Audio Engine",
-        icon = Icons.Outlined.GraphicEq
-    ),
-    SettingsModuleMeta(
-        key = BridgeModuleKeys.FILE_SERVER,
-        title = "Wireless File Server",
-        icon = Icons.Outlined.FolderOpen
-    ),
-    SettingsModuleMeta(
         key = BridgeModuleKeys.TRUECALLER_SCRAPER,
         title = "Truecaller Caller ID Reader",
         icon = Icons.Outlined.Call
-    ),
-    SettingsModuleMeta(
-        key = BridgeModuleKeys.SMS_SYNC,
-        title = "Real-Time SMS & OTP Relay",
-        icon = Icons.AutoMirrored.Outlined.Message
-    ),
-    SettingsModuleMeta(
-        key = BridgeModuleKeys.HEARTBEAT_AUTO_HEAL,
-        title = "Background Heartbeat Auto-Heal",
-        icon = Icons.Outlined.Autorenew
     )
 )
 
 private fun moduleStateForKey(modules: PowerSavingModules, key: String): Boolean = when (key) {
-    BridgeModuleKeys.AUDIO_ENGINE -> modules.isAudioEngineEnabled
-    BridgeModuleKeys.FILE_SERVER -> modules.isFileServerEnabled
     BridgeModuleKeys.TRUECALLER_SCRAPER -> modules.isTruecallerScraperEnabled
-    BridgeModuleKeys.SMS_SYNC -> modules.isSmsSyncEnabled
-    BridgeModuleKeys.HEARTBEAT_AUTO_HEAL -> modules.isHeartbeatAutoHealEnabled
+    BridgeModuleKeys.SINGLE_HEADPHONE_BYPASS -> modules.isSingleHeadphoneBypassEnabled
     else -> false
 }
 
@@ -535,7 +512,7 @@ fun PowerModulesCategoryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "MODULAR BATTERY SWITCHES",
+                    text = "EXTRA CONTROLS & BATTERY GATE",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
@@ -828,7 +805,7 @@ fun ExpandableCategoryRowCard(
 }
 
 @Composable
-private fun MinimalistSwitchRow(
+fun MinimalistSwitchRow(
     icon: ImageVector,
     title: String,
     checked: Boolean,
@@ -869,3 +846,298 @@ private fun MinimalistSwitchRow(
         )
     }
 }
+
+/**
+ * Google Pixel Settings-style clean single-line category row (Icon + Title + Value Pill).
+ */
+@Composable
+fun PixelSettingsCategoryRow(
+    title: String,
+    icon: ImageVector,
+    badgeText: String? = null,
+    selected: Boolean = false,
+    onClick: () -> Unit,
+    rowTestTag: String
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(onClick = onClick)
+            .testTag(rowTestTag),
+        shape = RoundedCornerShape(24.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 58.dp)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                modifier = Modifier.size(38.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = title,
+                        tint = if (selected) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+
+            if (!badgeText.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    }
+                ) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NetworkAndHotspotSettingsCard(
+    connectionPriority: ConnectionPriority,
+    hotspotAutoWakeEnabled: Boolean,
+    allowHotspotPasswordSharing: Boolean,
+    backgroundAutoReconnectDefault: Boolean = true,
+    wakeOnDemandCommandsEnabled: Boolean = true,
+    onConnectionPriorityChange: (ConnectionPriority) -> Unit,
+    onHotspotAutoWakeChange: (Boolean) -> Unit,
+    onAllowHotspotPasswordSharingChange: (Boolean) -> Unit,
+    onBackgroundAutoReconnectChange: (Boolean) -> Unit = {},
+    onWakeOnDemandCommandsChange: (Boolean) -> Unit = {}
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_subpage_network"),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SettingsPopupMenuRow(
+                title = "Transport Priority",
+                selectedValue = connectionPriority,
+                selectedLabel = connectionPriority.label,
+                options = listOf(
+                    ConnectionPriority.WIFI_HOTSPOT_FIRST to "Wi-Fi / Hotspot First",
+                    ConnectionPriority.WIFI_DIRECT_FIRST to "Wi-Fi Direct P2P",
+                    ConnectionPriority.BLUETOOTH_LOW_POWER to "Bluetooth Low Power"
+                ),
+                onOptionSelected = onConnectionPriorityChange,
+                rowTestTag = "settings_popup_transport_priority",
+                optionTagPrefix = "connection_priority"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            MinimalistSwitchRow(
+                icon = Icons.Outlined.Autorenew,
+                title = "Auto-Reconnect Default Device",
+                checked = backgroundAutoReconnectDefault,
+                onCheckedChange = onBackgroundAutoReconnectChange,
+                switchTestTag = "background_auto_reconnect_default_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Outlined.Call,
+                title = "Wake & Queue Calls, SMS & Files",
+                checked = wakeOnDemandCommandsEnabled,
+                onCheckedChange = onWakeOnDemandCommandsChange,
+                switchTestTag = "wake_on_demand_commands_switch"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.WifiTethering,
+                title = "Hotspot Auto-Wake via Bluetooth",
+                checked = hotspotAutoWakeEnabled,
+                onCheckedChange = onHotspotAutoWakeChange,
+                switchTestTag = "hotspot_auto_wake_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.Shield,
+                title = "Share Hotspot Password",
+                checked = allowHotspotPasswordSharing,
+                onCheckedChange = onAllowHotspotPasswordSharingChange,
+                switchTestTag = "allow_hotspot_password_sharing_switch"
+            )
+        }
+    }
+}
+
+@Composable
+fun NotificationsAndOtpSettingsCard(
+    autoCopyIncomingOtp: Boolean,
+    twoWayNotificationDismissSync: Boolean,
+    onAutoCopyIncomingOtpChange: (Boolean) -> Unit,
+    onTwoWayNotificationDismissSyncChange: (Boolean) -> Unit,
+    onOpenAppFilterPage: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_subpage_notifications"),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            MinimalistSwitchRow(
+                icon = Icons.Default.ContentCopy,
+                title = "Auto-Copy Incoming OTP",
+                checked = autoCopyIncomingOtp,
+                onCheckedChange = onAutoCopyIncomingOtpChange,
+                switchTestTag = "auto_copy_incoming_otp_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.NotificationsOff,
+                title = "2-Way Notification Dismiss",
+                checked = twoWayNotificationDismissSync,
+                onCheckedChange = onTwoWayNotificationDismissSyncChange,
+                switchTestTag = "two_way_notif_dismiss_sync_switch"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onOpenAppFilterPage() }
+                    .padding(vertical = 4.dp)
+                    .testTag("open_notif_app_filter_button"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "App Notification Filter",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FilledTonalButton(
+                    onClick = onOpenAppFilterPage,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Text("Configure", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ProAdvancedSettingsCard(
+    topologyMode: TopologyMode,
+    pauseForBankingAppsEnabled: Boolean,
+    allowReceiverStudioBroadcast: Boolean,
+    requireFileAcceptConfirmation: Boolean,
+    onTopologyModeChange: (TopologyMode) -> Unit,
+    onPauseForBankingAppsChange: (Boolean) -> Unit,
+    onAllowReceiverStudioBroadcastChange: (Boolean) -> Unit,
+    onRequireFileAcceptConfirmationChange: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_subpage_pro_security"),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val effectiveRole = if (topologyMode == TopologyMode.SIMULTANEOUS) TopologyMode.HOST else topologyMode
+            SettingsPopupMenuRow(
+                title = "Default Operating Role",
+                selectedValue = effectiveRole,
+                selectedLabel = effectiveRole.label,
+                options = listOf(
+                    TopologyMode.HOST to "Host",
+                    TopologyMode.RECEIVER to "Receiver"
+                ),
+                onOptionSelected = onTopologyModeChange,
+                rowTestTag = "settings_popup_device_role",
+                optionTagPrefix = "topology_mode"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.Shield,
+                title = "Pause Capture in Banking Apps",
+                checked = pauseForBankingAppsEnabled,
+                onCheckedChange = onPauseForBankingAppsChange,
+                switchTestTag = "pause_for_banking_apps_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.GraphicEq,
+                title = "Allow Receivers to Start Broadcasts",
+                checked = allowReceiverStudioBroadcast,
+                onCheckedChange = onAllowReceiverStudioBroadcastChange,
+                switchTestTag = "allow_receiver_studio_broadcast_switch"
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.Folder,
+                title = "Confirm Before Saving Files",
+                checked = requireFileAcceptConfirmation,
+                onCheckedChange = onRequireFileAcceptConfirmationChange,
+                switchTestTag = "require_file_accept_confirmation_switch"
+            )
+        }
+    }
+}
+

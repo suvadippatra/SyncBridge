@@ -40,7 +40,8 @@ class TransportWatchdogHealer(
     private val meshPeersProvider: () -> List<PeerDeviceState> = { emptyList() },
     private val heartbeatIntervalProvider: () -> Long = { HEARTBEAT_INTERVAL_MS },
     private val wifiThrottledProvider: () -> Boolean = { false },
-    private val isIdleEcoProvider: () -> Boolean = { false }
+    private val isIdleEcoProvider: () -> Boolean = { false },
+    private val onHealEvent: (title: String, detail: String, isError: Boolean) -> Unit = { _, _, _ -> }
 ) {
     companion object {
         const val HEARTBEAT_INTERVAL_MS = 5_000L
@@ -99,48 +100,76 @@ class TransportWatchdogHealer(
         watchdogJob = scope.launch {
             var backoffIdx = 0
             while (isActive && healthStateReader().isStarted) {
-                val autoHealEnabled = backpackManager.state.value.modules.isHeartbeatAutoHealEnabled &&
-                    settingsStore.powerModules.value.isHeartbeatAutoHealEnabled
-                if (!autoHealEnabled) {
-                    backoffIdx = 0
-                    healthStateUpdater { copy(watchdogBackoffStepSec = 0, lastWatchdogNote = "Heartbeat auto-heal paused in Settings") }
-                    delay(maxOf(HEARTBEAT_INTERVAL_MS, heartbeatIntervalProvider()))
-                    continue
-                }
                 val isBackpackMode = healthStateReader().isBackpackMode
+                val backgroundAutoHealDefault = settingsStore.backgroundAutoReconnectDefault.value &&
+                    settingsStore.savedPeers.value.isNotEmpty()
+                val hasQueuedCommands = healthStateReader().pendingWakeCommandCount > 0 &&
+                    settingsStore.savedPeers.value.isNotEmpty()
+                val shouldHealLinks = isBackpackMode || backgroundAutoHealDefault || hasQueuedCommands
                 val wifiAllowed = settingsStore.connectionPriority.value != ConnectionPriority.BLUETOOTH_LOW_POWER &&
                     !wifiThrottledProvider()
                 val hasSavedBtTarget = settingsStore.savedPeers.value.any { it.btMac.isNotBlank() }
-                // Only heal LAN server if it unexpectedly stopped; do not spin backoff when intentionally idling over BT
-                val wifiNeedsHeal = isBackpackMode && wifiAllowed && !lanTransport.isRunning
-                val btNeedsHeal = isBackpackMode &&
+                val hasSavedIpTarget = settingsStore.savedPeers.value.any { !it.lastIp.isNullOrBlank() }
+                val noActiveLink = bluetoothTransport.connectedControlPeers().isEmpty() &&
+                    lanTransport.connectedPeerIds().isEmpty()
+                val wifiNeedsHeal = shouldHealLinks && wifiAllowed && (!lanTransport.isRunning || (noActiveLink && hasSavedIpTarget))
+                val btNeedsHeal = shouldHealLinks &&
                     hasSavedBtTarget &&
                     !healthStateReader().isBluetoothPausedOnHotspot &&
                     bluetoothTransport.isBluetoothEnabled() &&
-                    bluetoothTransport.connectedControlPeers().isEmpty() &&
-                    lanTransport.connectedPeerIds().isEmpty()
+                    noActiveLink
 
                 if (btNeedsHeal || wifiNeedsHeal) {
                     val delayMs = BACKOFF_STEPS_MS[backoffIdx.coerceAtMost(BACKOFF_STEPS_MS.lastIndex)]
+                    val healReason = buildString {
+                        append("Waking saved link in ${delayMs / 1000L}s (")
+                        val parts = mutableListOf<String>()
+                        if (btNeedsHeal) parts.add("BT")
+                        if (wifiNeedsHeal) parts.add("Wi-Fi")
+                        append(parts.joinToString(" + "))
+                        append(")")
+                    }
                     healthStateUpdater {
                         copy(
                             watchdogBackoffStepSec = (delayMs / 1000L).toInt(),
+                            isAutoHealing = true,
+                            autoHealReason = healReason,
                             lastWatchdogNote = "Backoff heal in ${delayMs / 1000L}s (BT=$btNeedsHeal, WiFi=$wifiNeedsHeal)"
                         )
                     }
+                    onHealEvent("Auto-Heal scheduled", healReason, false)
                     delay(delayMs)
                     if (!isActive || !healthStateReader().isStarted) break
                     if (btNeedsHeal) {
                         reconnectSavedBtPeers()
                     }
-                    if (wifiAllowed && wifiNeedsHeal && !lanTransport.isRunning) {
-                        lanTransport.start(healthStateReader().isHubRole, settingsStore.topologyMode.value)
+                    if (wifiAllowed && wifiNeedsHeal) {
+                        if (!lanTransport.isRunning) {
+                            lanTransport.start(healthStateReader().isHubRole, settingsStore.topologyMode.value)
+                        }
+                        val defaultPeer = settingsStore.resolveDefaultSavedPeer()
+                        val savedIp = defaultPeer?.lastIp
+                        if (!savedIp.isNullOrBlank() && lanTransport.connectedPeerIds().isEmpty()) {
+                            lanTransport.connectToHost(
+                                host = savedIp,
+                                port = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+                                expectedPeerId = defaultPeer.deviceId
+                            )
+                        }
                     }
                     if (backoffIdx < BACKOFF_STEPS_MS.lastIndex) backoffIdx++
                 } else {
-                    if (backoffIdx != 0) {
+                    if (backoffIdx != 0 || healthStateReader().isAutoHealing) {
                         backoffIdx = 0
-                        healthStateUpdater { copy(watchdogBackoffStepSec = 0, lastWatchdogNote = "Links healthy") }
+                        healthStateUpdater {
+                            copy(
+                                watchdogBackoffStepSec = 0,
+                                isAutoHealing = false,
+                                autoHealReason = "",
+                                lastWatchdogNote = "Links healthy"
+                            )
+                        }
+                        onHealEvent("Auto-Heal complete", "Saved device link restored cleanly", false)
                     }
                     delay(maxOf(HEARTBEAT_INTERVAL_MS, heartbeatIntervalProvider()))
                 }
@@ -150,15 +179,19 @@ class TransportWatchdogHealer(
 
     fun triggerSelfHealNow(reason: String) {
         scope.launch {
+            healthStateUpdater { copy(isAutoHealing = true, autoHealReason = reason) }
             if (settingsStore.connectionPriority.value != ConnectionPriority.BLUETOOTH_LOW_POWER && !lanTransport.isRunning) {
                 lanTransport.start(healthStateReader().isHubRole, settingsStore.topologyMode.value)
             }
             refreshHealthAction("Self-healed: $reason")
+            onHealEvent("Auto-Heal triggered", reason, false)
         }
     }
 
     fun scheduleBackoffHeal(reason: String) {
+        healthStateUpdater { copy(isAutoHealing = true, autoHealReason = reason) }
         refreshHealthAction(reason)
+        onHealEvent("Link drop detected", reason, false)
         if (watchdogJob?.isActive != true && healthStateReader().isStarted) {
             startWatchdogLoop()
         }

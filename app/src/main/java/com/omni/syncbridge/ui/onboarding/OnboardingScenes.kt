@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -56,12 +57,13 @@ fun OnboardingScene(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = modifier
             .fillMaxWidth()
-            .height(108.dp)
+            .height(126.dp)
+            .clip(RoundedCornerShape(22.dp))
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 18.dp, vertical = 12.dp),
             contentAlignment = Alignment.Center
         ) {
             when (stepId) {
@@ -94,57 +96,118 @@ private fun DiscoverySonarScene(
     )
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val leftX = size.width * 0.18f
-        val rightX = size.width * 0.82f
+        val safePadX = 24.dp.toPx()
+        val safePadY = 8.dp.toPx()
+        val leftX = safePadX + (size.width - safePadX * 2f) * 0.12f
+        val rightX = safePadX + (size.width - safePadX * 2f) * 0.88f
+        val midX = (leftX + rightX) / 2f
         val cy = size.height / 2f
+        val maxHalfHeight = (size.height / 2f - safePadY).coerceAtLeast(16.dp.toPx())
 
-        // Left Phone silhouette
+        val phoneHalfH = minOf(20.dp.toPx(), maxHalfHeight - 4.dp.toPx())
+        val phoneHalfW = 12.dp.toPx()
+        val tabletHalfH = minOf(23.dp.toPx(), maxHalfHeight - 2.dp.toPx())
+        val tabletHalfW = 17.dp.toPx()
+
+        // Bounded soft halo around Left Host Phone (never exceeds vertical canvas bounds)
+        val haloPulse = 0.85f + 0.15f * sin(phase * 2 * Math.PI).toFloat()
+        val maxHaloR = minOf(26.dp.toPx(), maxHalfHeight - 2.dp.toPx())
+        drawCircle(
+            color = primary.copy(alpha = 0.12f),
+            radius = maxHaloR * haloPulse,
+            center = Offset(leftX, cy)
+        )
+
+        // Left Host Phone silhouette
         drawRoundRect(
             color = primary.copy(alpha = 0.22f),
-            topLeft = Offset(leftX - 14.dp.toPx(), cy - 24.dp.toPx()),
-            size = Size(28.dp.toPx(), 48.dp.toPx()),
-            cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx())
+            topLeft = Offset(leftX - phoneHalfW, cy - phoneHalfH),
+            size = Size(phoneHalfW * 2f, phoneHalfH * 2f),
+            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
         )
         drawRoundRect(
             color = primary,
-            topLeft = Offset(leftX - 14.dp.toPx(), cy - 24.dp.toPx()),
-            size = Size(28.dp.toPx(), 48.dp.toPx()),
-            cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
+            topLeft = Offset(leftX - phoneHalfW, cy - phoneHalfH),
+            size = Size(phoneHalfW * 2f, phoneHalfH * 2f),
+            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
             style = Stroke(width = 2.2.dp.toPx())
         )
+        drawCircle(
+            color = primary,
+            radius = 2.2.dp.toPx(),
+            center = Offset(leftX, cy - phoneHalfH + 5.dp.toPx())
+        )
 
-        // 3 Staggered Expanding Sonar Rings
-        val maxSpan = (rightX - leftX) * 0.88f
+        // 3 Directional Sonar Arcs radiating from Phone toward Tablet
+        // Clamped so vertical height `arcRadius * sin(28 deg)` never exceeds `maxHalfHeight`
+        val beamStartX = leftX + phoneHalfW + 4.dp.toPx()
+        val beamEndX = rightX - tabletHalfW - 6.dp.toPx()
+        val spanW = (beamEndX - beamStartX).coerceAtLeast(24.dp.toPx())
+        val maxSafeArcRadius = minOf(spanW * 0.92f, (maxHalfHeight - 3.dp.toPx()) / 0.48f)
+
         for (i in 0..2) {
             val p = (phase + i * 0.33f) % 1f
-            val r = 16.dp.toPx() + maxSpan * p
-            drawCircle(
-                color = primary.copy(alpha = (1f - p) * 0.65f),
-                radius = r,
-                center = Offset(leftX, cy),
-                style = Stroke(width = 2.dp.toPx())
+            val r = (10.dp.toPx() + (maxSafeArcRadius - 10.dp.toPx()) * p).coerceAtLeast(8.dp.toPx())
+            drawArc(
+                color = primary.copy(alpha = (1f - p) * 0.72f),
+                startAngle = -26f,
+                sweepAngle = 52f,
+                useCenter = false,
+                topLeft = Offset(beamStartX - r * 0.35f, cy - r),
+                size = Size(r * 2f, r * 2f),
+                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round)
             )
         }
 
-        // Right Tablet silhouette that glows when wave hits
-        val glow = (0.35f + 0.65f * sin(phase * 2 * Math.PI).toFloat()).coerceIn(0.25f, 1f)
+        // Subtle guide line + traveling handshake packet between Phone and Tablet
+        drawLine(
+            color = outline.copy(alpha = 0.25f),
+            start = Offset(beamStartX, cy),
+            end = Offset(beamEndX, cy),
+            strokeWidth = 1.6.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        val packetX = beamStartX + spanW * phase
+        drawCircle(
+            color = Color(0xFF00E676).copy(alpha = 0.28f),
+            radius = 8.dp.toPx(),
+            center = Offset(packetX, cy)
+        )
+        drawCircle(
+            color = Color(0xFF00E676),
+            radius = 4.dp.toPx(),
+            center = Offset(packetX, cy)
+        )
+
+        // Center Verified Link Pill Badge
+        val pillW = 34.dp.toPx()
+        val pillH = 16.dp.toPx()
+        drawRoundRect(
+            color = primary.copy(alpha = 0.16f),
+            topLeft = Offset(midX - pillW / 2f, cy - pillH / 2f),
+            size = Size(pillW, pillH),
+            cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+        )
+
+        // Right Receiver Tablet silhouette that glows when wave locks on
+        val glow = (0.45f + 0.55f * sin(phase * 2 * Math.PI).toFloat()).coerceIn(0.35f, 1f)
         drawRoundRect(
             color = tertiary.copy(alpha = 0.20f * glow),
-            topLeft = Offset(rightX - 20.dp.toPx(), cy - 28.dp.toPx()),
-            size = Size(40.dp.toPx(), 56.dp.toPx()),
-            cornerRadius = CornerRadius(9.dp.toPx(), 9.dp.toPx())
+            topLeft = Offset(rightX - tabletHalfW, cy - tabletHalfH),
+            size = Size(tabletHalfW * 2f, tabletHalfH * 2f),
+            cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx())
         )
         drawRoundRect(
             color = tertiary.copy(alpha = glow),
-            topLeft = Offset(rightX - 20.dp.toPx(), cy - 28.dp.toPx()),
-            size = Size(40.dp.toPx(), 56.dp.toPx()),
-            cornerRadius = CornerRadius(9.dp.toPx(), 9.dp.toPx()),
-            style = Stroke(width = 2.5.dp.toPx())
+            topLeft = Offset(rightX - tabletHalfW, cy - tabletHalfH),
+            size = Size(tabletHalfW * 2f, tabletHalfH * 2f),
+            cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
+            style = Stroke(width = 2.4.dp.toPx())
         )
         drawCircle(
-            color = outline.copy(alpha = 0.4f),
-            radius = 3.dp.toPx(),
-            center = Offset(rightX, cy + 20.dp.toPx())
+            color = outline.copy(alpha = 0.45f),
+            radius = 2.5.dp.toPx(),
+            center = Offset(rightX, cy + tabletHalfH - 5.dp.toPx())
         )
     }
 }
@@ -311,6 +374,7 @@ private fun CurvedFileStreamScene(
         val startX = size.width * 0.16f
         val endX = size.width * 0.84f
         val cy = size.height * 0.62f
+        val arcPeakY = (cy - 32.dp.toPx()).coerceAtLeast(14.dp.toPx())
 
         // Left Folder icon shape
         drawRoundRect(
@@ -332,7 +396,7 @@ private fun CurvedFileStreamScene(
             moveTo(startX + 20.dp.toPx(), cy)
             quadraticTo(
                 size.width * 0.5f,
-                cy - 38.dp.toPx(),
+                arcPeakY,
                 endX - 22.dp.toPx(),
                 cy
             )
@@ -351,7 +415,7 @@ private fun CurvedFileStreamScene(
             val p1x = size.width * 0.5f
             val p2x = endX - 22.dp.toPx()
             val px = oneMinusT * oneMinusT * p0x + 2 * oneMinusT * t * p1x + t * t * p2x
-            val py = oneMinusT * oneMinusT * cy + 2 * oneMinusT * t * (cy - 38.dp.toPx()) + t * t * cy
+            val py = oneMinusT * oneMinusT * cy + 2 * oneMinusT * t * arcPeakY + t * t * cy
 
             drawRoundRect(
                 color = if (idx % 2 == 0) primary else tertiary,
