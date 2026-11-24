@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,8 +67,8 @@ import java.util.Locale
 
 @Composable
 fun BackpackLockOverlay(
-    batteryPercent: Int,
-    temperatureCelsius: Float,
+    batteryPercent: Int? = null,
+    temperatureCelsius: Float? = null,
     peerName: String?,
     onExitBackpackMode: () -> Unit
 ) {
@@ -127,7 +129,7 @@ fun BackpackLockOverlay(
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(currentTimeMillis))
     }
 
-    val tempFormatted = String.format(Locale.US, "%.1f°C", temperatureCelsius)
+    val tempFormatted = temperatureCelsius?.let { String.format(Locale.US, "%.1f°C", it) }
     val accentCyan = Color(0xFF38BDF8)
     val accentEmerald = Color(0xFF34D399)
 
@@ -144,8 +146,10 @@ fun BackpackLockOverlay(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .widthIn(max = 460.dp)
-                .padding(horizontal = 28.dp, vertical = 40.dp),
+                .padding(horizontal = 28.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -163,47 +167,56 @@ fun BackpackLockOverlay(
                     ),
                     color = Color.White.copy(alpha = 0.85f)
                 )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                if (batteryPercent != null || tempFormatted != null) {
                     Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        modifier = Modifier.testTag("backpack_telemetry_row")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.BatteryChargingFull,
-                            contentDescription = "Battery",
-                            tint = accentEmerald.copy(alpha = 0.85f),
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "$batteryPercent%",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                    Text(
-                        text = "·",
-                        color = Color.White.copy(alpha = 0.4f)
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Thermostat,
-                            contentDescription = "Bag Temperature",
-                            tint = if (temperatureCelsius >= 40f) Color(0xFFF87171) else accentCyan.copy(alpha = 0.85f),
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = tempFormatted,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontFamily = FontFamily.Monospace
-                        )
+                        if (batteryPercent != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.BatteryChargingFull,
+                                    contentDescription = "Battery",
+                                    tint = accentEmerald.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "$batteryPercent%",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                        if (batteryPercent != null && tempFormatted != null) {
+                            Text(
+                                text = "·",
+                                color = Color.White.copy(alpha = 0.4f)
+                            )
+                        }
+                        if (tempFormatted != null && temperatureCelsius != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Thermostat,
+                                    contentDescription = "Bag Temperature",
+                                    tint = if (temperatureCelsius >= 40f) Color(0xFFF87171) else accentCyan.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = tempFormatted,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
                     }
                 }
             }

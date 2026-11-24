@@ -3,12 +3,14 @@ package com.omni.syncbridge
 import android.bluetooth.BluetoothClass
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.omni.syncbridge.transport.BleRoleBeaconAndHandoverManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -117,7 +119,7 @@ class TransportRouterTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val router = TransportRouter(ctx)
 
-        // 1. Peer 1 arrives over Bluetooth RFCOMM
+        // 1. Peer 1 arrives over Bluetooth RFCOMM -> unverified until PairConfirmPacket(accepted = true)
         router.processIncomingPacketForTest(
             peerKey = "bt-AA:BB:CC:DD:EE:01",
             btAddress = "AA:BB:CC:DD:EE:01",
@@ -126,6 +128,24 @@ class TransportRouterTest {
                 deviceId = "node-tab01",
                 deviceName = "Galaxy Tab S9",
                 isTablet = true
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
+        // Unsaved peer stays hidden in VERIFYING until mutual pairing confirms
+        assertEquals(0, router.peers.value.size)
+
+        router.processIncomingPacketForTest(
+            peerKey = "node-tab01",
+            btAddress = "AA:BB:CC:DD:EE:01",
+            fallbackName = "Galaxy Tab S9",
+            rawPacket = ControlPacket.PairConfirmPacket(
+                sessionId = "pair-1",
+                senderDeviceId = "node-tab01",
+                senderDeviceName = "Galaxy Tab S9",
+                senderRole = TopologyMode.RECEIVER,
+                accepted = true,
+                verificationCode = "123456",
+                sessionAuthToken = "tok-tab01"
             ),
             transport = TransportType.BLUETOOTH_RFCOMM
         )
@@ -153,7 +173,7 @@ class TransportRouterTest {
         assertEquals(1, currentPeers.size)
         assertEquals(TransportType.HOTSPOT_AP, currentPeers.first().activeTransport)
 
-        // 3. Peer 2 connects -> accepted (2 peers total)
+        // 3. Peer 2 connects & confirms -> accepted (2 peers total)
         router.processIncomingPacketForTest(
             peerKey = "bt-AA:BB:CC:DD:EE:02",
             btAddress = "AA:BB:CC:DD:EE:02",
@@ -165,9 +185,24 @@ class TransportRouterTest {
             ),
             transport = TransportType.BLUETOOTH_RFCOMM
         )
+        router.processIncomingPacketForTest(
+            peerKey = "node-phone02",
+            btAddress = "AA:BB:CC:DD:EE:02",
+            fallbackName = "Pixel 9 Pro",
+            rawPacket = ControlPacket.PairConfirmPacket(
+                sessionId = "pair-2",
+                senderDeviceId = "node-phone02",
+                senderDeviceName = "Pixel 9 Pro",
+                senderRole = TopologyMode.HOST,
+                accepted = true,
+                verificationCode = "234567",
+                sessionAuthToken = "tok-phone02"
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
         assertEquals(2, router.peers.value.size)
 
-        // 4. Peer 3 connects -> accepted (no 2-device limit!)
+        // 4. Peer 3 connects & confirms -> accepted (no 2-device limit!)
         router.processIncomingPacketForTest(
             peerKey = "bt-AA:BB:CC:DD:EE:03",
             btAddress = "AA:BB:CC:DD:EE:03",
@@ -179,9 +214,27 @@ class TransportRouterTest {
             ),
             transport = TransportType.BLUETOOTH_RFCOMM
         )
+        router.processIncomingPacketForTest(
+            peerKey = "node-extra03",
+            btAddress = "AA:BB:CC:DD:EE:03",
+            fallbackName = "Extra Device",
+            rawPacket = ControlPacket.PairConfirmPacket(
+                sessionId = "pair-3",
+                senderDeviceId = "node-extra03",
+                senderDeviceName = "Extra Device",
+                senderRole = TopologyMode.RECEIVER,
+                accepted = true,
+                verificationCode = "345678",
+                sessionAuthToken = "tok-extra03"
+            ),
+            transport = TransportType.BLUETOOTH_RFCOMM
+        )
         assertEquals(3, router.peers.value.size)
         assertTrue(router.peers.value.any { it.deviceId == "node-extra03" })
 
+        router.settingsStore.removeSavedPeer("node-tab01")
+        router.settingsStore.removeSavedPeer("node-phone02")
+        router.settingsStore.removeSavedPeer("node-extra03")
         router.destroy()
     }
 
@@ -392,6 +445,114 @@ class TransportRouterTest {
         assertEquals(0, router.pendingWakeCommandCountForTest())
 
         router.settingsStore.removeSavedPeer("node-sleephost")
+        router.destroy()
+    }
+
+    @Test
+    fun `BleRoleBeacon payload fits strictly within 19 bytes and resolves friendly names without raw MAC`() {
+        val encoded = BleRoleBeaconAndHandoverManager.encodeServiceData(
+            deviceId = "node-abcdef1234",
+            deviceName = "Samsung Galaxy S24 Ultra",
+            role = TopologyMode.HOST,
+            isTablet = false
+        )
+        assertTrue("BLE service data must be <= 19 bytes to stay inside 31B AD packet", encoded.size <= 19)
+
+        // When scan response provides full friendly name extending short 10B prefix, prefer full friendly name
+        val decodedWithScanResp = BleRoleBeaconAndHandoverManager.decodeServiceData(
+            raw = encoded,
+            macAddress = "AA:BB:CC:DD:EE:10",
+            fallbackName = "Samsung Galaxy S24 Ultra",
+            rssi = -52
+        )
+        assertNotNull(decodedWithScanResp)
+        assertEquals("Samsung Galaxy S24 Ultra", decodedWithScanResp?.deviceName)
+        assertEquals(TopologyMode.HOST, decodedWithScanResp?.role)
+
+        // When fallback is a raw MAC, never display raw MAC as device name
+        val decodedWithRawMac = BleRoleBeaconAndHandoverManager.decodeServiceData(
+            raw = encoded,
+            macAddress = "AA:BB:CC:DD:EE:10",
+            fallbackName = "AA:BB:CC:DD:EE:10",
+            rssi = -60
+        )
+        assertNotNull(decodedWithRawMac)
+        assertFalse(BleRoleBeaconAndHandoverManager.isRawMacAddress(decodedWithRawMac!!.deviceName))
+        assertEquals("Samsung Ga", decodedWithRawMac.deviceName)
+    }
+
+    @Test
+    fun `initiatePairingWithPeer waits for live socket before PIN and promotes verified peer while rejecting declined peer`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+
+        // 1. Initiate pairing -> sets connectingPeerId, does NOT show fake local PIN before live socket!
+        router.initiatePairingWithPeer(
+            peerDeviceId = "node-livepeer",
+            peerDeviceName = "OnePlus 13",
+            peerRole = TopologyMode.HOST,
+            transport = TransportType.LAN_MDNS,
+            ipAddress = ""
+        )
+        assertEquals("node-livepeer", router.connectingPeerId.value)
+        assertNull(router.health.value.pendingPairingSession)
+        assertTrue(router.peers.value.isEmpty())
+
+        // 2. PairChallengeResponsePacket(autoAcceptedSavedPeer = true) immediately promotes peer and clears connectingPeerId
+        router.processIncomingPacketForTest(
+            peerKey = "node-livepeer",
+            rawPacket = ControlPacket.PairChallengeResponsePacket(
+                sessionId = "pair-auto",
+                responderDeviceId = "node-livepeer",
+                responderDeviceName = "OnePlus 13",
+                responderRole = TopologyMode.HOST,
+                initiatorNonce = "1111",
+                responderNonce = "2222",
+                verificationCode = "654321",
+                autoAcceptedSavedPeer = true,
+                sessionAuthToken = "tok-oneplus"
+            ),
+            transport = TransportType.LAN_MDNS
+        )
+        assertNull(router.connectingPeerId.value)
+        assertNull(router.health.value.pendingPairingSession)
+        assertEquals(1, router.peers.value.size)
+        assertEquals("node-livepeer", router.peers.value.first().deviceId)
+        assertNotNull(router.settingsStore.getSavedPeer("node-livepeer"))
+
+        // 3. Declined PairConfirmPacket does NOT leak into connectedPeers
+        router.processIncomingPacketForTest(
+            peerKey = "node-declined",
+            rawPacket = ControlPacket.PairConfirmPacket(
+                sessionId = "pair-decline",
+                senderDeviceId = "node-declined",
+                senderDeviceName = "Stranger Phone",
+                senderRole = TopologyMode.RECEIVER,
+                accepted = false,
+                verificationCode = "000000"
+            ),
+            transport = TransportType.LAN_MDNS
+        )
+        assertTrue(router.peers.value.none { it.deviceId == "node-declined" })
+
+        // 4. LanDiscoveryAndTcpTransport allows pairing control packets pre-auth
+        assertTrue(
+            LanDiscoveryAndTcpTransport.isPairingControlPacket(
+                ControlPacket.PairRequestPacket("s1", "a", "A", TopologyMode.HOST, "n1", TransportType.LAN_MDNS)
+            )
+        )
+        assertTrue(
+            LanDiscoveryAndTcpTransport.isPairingControlPacket(
+                ControlPacket.PairChallengeResponsePacket("s1", "b", "B", TopologyMode.RECEIVER, "n1", "n2", "123456")
+            )
+        )
+        assertTrue(
+            LanDiscoveryAndTcpTransport.isPairingControlPacket(
+                ControlPacket.PairConfirmPacket("s1", "b", "B", TopologyMode.RECEIVER, true, "123456")
+            )
+        )
+
+        router.settingsStore.removeSavedPeer("node-livepeer")
         router.destroy()
     }
 }

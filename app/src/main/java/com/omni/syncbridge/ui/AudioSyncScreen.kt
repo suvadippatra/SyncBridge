@@ -50,19 +50,20 @@ import androidx.compose.material.icons.filled.SurroundSound
 import androidx.compose.material.icons.filled.TabletMac
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -71,14 +72,15 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -89,6 +91,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.media3.exoplayer.ExoPlayer
 import com.omni.syncbridge.AudioEngineState
 import com.omni.syncbridge.AudioEqPreset
@@ -101,6 +105,7 @@ import com.omni.syncbridge.SpeakerPosition
 import com.omni.syncbridge.StudioGroupSummary
 import com.omni.syncbridge.StudioStreamType
 import com.omni.syncbridge.TopologyMode
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -113,7 +118,6 @@ private fun defaultGroupName12Hr(): String {
     return "Group ${fmt.format(Date())}"
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AudioSyncScreen(
     audioState: AudioEngineState,
@@ -178,13 +182,36 @@ fun AudioSyncScreen(
     onSetAutoPlayOpenGroupAudio: (Boolean) -> Unit = {},
     castState: com.omni.syncbridge.cast.UniversalCastUiState = com.omni.syncbridge.cast.UniversalCastUiState(),
     onSelectCastProtocol: (com.omni.syncbridge.cast.CastProtocolType) -> Unit = {},
+    onSelectCastContentMode: (com.omni.syncbridge.cast.CastContentMode) -> Unit = {},
     onToggleCastReceiverMode: (Boolean) -> Unit = {},
+    onOpenCastReceiverFullScreen: () -> Unit = { onToggleCastReceiverMode(true) },
     onAttachCastReceiverSurface: (android.view.Surface?) -> Unit = {},
     onStartCastDiscovery: () -> Unit = {},
     onStartCastSender: (String, Boolean) -> Unit = { _, _ -> },
-    onStopCastSender: () -> Unit = {}
+    onStartAudioCast: () -> Unit = {},
+    onStartCameraMicCast: (String) -> Unit = {},
+    onStopCastSender: () -> Unit = {},
+    onOpenRemoteScreenDialog: () -> Unit = {},
+    onOpenPxsDesktopStudio: () -> Unit = {},
+    onShowOfflineToast: (String) -> Unit = {}
 ) {
     var dismissedStatusMessage by remember(audioState.statusMessage) { mutableStateOf(false) }
+    val isOffline = peers.isEmpty()
+    var localOfflineToast by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(localOfflineToast) {
+        if (localOfflineToast != null) {
+            delay(2200L)
+            localOfflineToast = null
+        }
+    }
+    fun guardOnline(action: () -> Unit) {
+        if (isOffline) {
+            localOfflineToast = "Connect a device first"
+            onShowOfflineToast("Connect a device first")
+        } else {
+            action()
+        }
+    }
 
     // Unified Create/Start Group Popup state
     var showCreateGroupDialog by remember { mutableStateOf(false) }
@@ -316,43 +343,266 @@ fun AudioSyncScreen(
         }
     }
 
-    if (isExpanded) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("tablet_studio_split_pane")
-        ) {
+    val deckAlpha = if (isOffline) 0.45f else 1f
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (isExpanded) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("tablet_studio_split_pane")
+            ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(0.52f)
+                        .fillMaxSize()
+                        .alpha(deckAlpha)
+                        .testTag("audio_sync_screen_list"),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item {
+                        StudioMinimalTopStatusStrip(
+                            summaryText = statusStripSummary,
+                            showSpeakersControl = true,
+                            is8dActive = audioState.is8dOrbitEnabled,
+                            onOpenSpeakersSheet = { guardOnline { showSpeakersBottomSheet = true } },
+                            onOpenCastSheet = { guardOnline { showCastBottomSheet = true } },
+                            onOpenTuneSheet = { guardOnline { showTuneBottomSheet = true } }
+                        )
+                    }
+                    item {
+                        if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
+                            StudioTop2x2ActionGrid(
+                                audioState = audioState,
+                                onLivePlayClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) } },
+                                onLiveMicClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) } },
+                                onSystemAudioClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) } },
+                                onCreateGroupClick = {
+                                    guardOnline {
+                                        pendingStreamAction = null
+                                        groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                        usePasswordInDialog = audioState.isGroupPasswordProtected
+                                        passwordDraftInDialog = ""
+                                        showCreateGroupDialog = true
+                                    }
+                                }
+                            )
+                        } else {
+                            ReceiverListenerModeCard(
+                                isReceiving = audioState.isReceiving,
+                                autoPlayOpenGroupAudio = autoPlayOpenGroupAudio,
+                                syncedClockOffsetMs = audioState.syncedClockOffsetMs,
+                                onToggleAutoPlayOpenAudio = onSetAutoPlayOpenGroupAudio,
+                                onRunClockSync = onRunNtpClockSync
+                            )
+                        }
+                    }
+                    if (audioState.hasActiveMediaOrStream) {
+                        item {
+                            SynchronizedTopMediaPlayerDeck(
+                                audioState = audioState,
+                                exoPlayer = exoPlayer,
+                                onDispatchMediaAction = onDispatchMediaAction,
+                                onSeekToPositionMs = onSeekToPositionMs,
+                                onSeekDeltaMs = onSeekDeltaMs,
+                                onToggleAudioTrack = onToggleAudioTrack,
+                                onToggleSubtitles = onToggleSubtitles,
+                                onStopAndClose = {
+                                    when {
+                                        audioState.isLiveMicCapturing -> onToggleLiveMic()
+                                        audioState.isCapturing -> onStopCapture()
+                                        audioState.isReceiving -> onToggleReceiver()
+                                        else -> onCloseMediaPlayer()
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    if (ongoingGroupsList.isNotEmpty()) {
+                        item {
+                            OngoingGroupsSearchResultsSection(
+                                groups = ongoingGroupsList,
+                                activeGroupId = audioState.activeGroupId,
+                                localDeviceId = localDeviceId,
+                                isReceiving = audioState.isReceiving,
+                                isListenerOnlyMode = !hostPermitsReceiverBroadcast,
+                                onJoinGroupClick = { group ->
+                                    if (group.isPasswordProtected) {
+                                        joinPasswordInput = ""
+                                        joinDialogTargetGroup = group
+                                    } else {
+                                        onRespondToGroupInviteWithPassword(true, "")
+                                    }
+                                },
+                                onRenameGroupClick = { group ->
+                                    renameGroupDraft = group.groupName
+                                    showRenameDialog = true
+                                },
+                                onLeaveOrCloseGroupClick = {
+                                    onLeaveOrCloseGroup()
+                                }
+                            )
+                        }
+                    }
+                }
+
+                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(0.48f)
+                        .fillMaxSize()
+                        .alpha(deckAlpha)
+                        .testTag("tablet_studio_right_pane"),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (hasPeersOrActiveStream) {
+                        item {
+                            StudioSpeakerAndSpatialAudioCard(
+                                localDeviceId = localDeviceId,
+                                localDeviceName = localDeviceName,
+                                peers = peers,
+                                audioState = audioState,
+                                onToggleSpeaker = onToggleSpeakerMember,
+                                onSetSpeakerVolume = onSetSpeakerVolume,
+                                onSetSpeakerPosition = onSetSpeakerPosition,
+                                onApplyAutoSurround = onApplyAutoSurround,
+                                onUpdateSpatialStagePosition = onUpdateSpatialStagePosition,
+                                onToggle8dOrbit = onToggle8dOrbit
+                            )
+                        }
+                    }
+                    item {
+                        com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
+                            castState = castState,
+                            connectedPeers = peers,
+                            onSelectProtocol = { guardOnline { onSelectCastProtocol(it) } },
+                            onSelectContentMode = { guardOnline { onSelectCastContentMode(it) } },
+                            onToggleReceiverMode = { guardOnline { onToggleCastReceiverMode(it) } },
+                            onOpenCastReceiverFullScreen = { guardOnline { onOpenCastReceiverFullScreen() } },
+                            onAttachReceiverSurface = onAttachCastReceiverSurface,
+                            onStartDiscovery = { guardOnline { onStartCastDiscovery() } },
+                            onStartCastSender = { ip, desktop -> guardOnline { onStartCastSender(ip, desktop) } },
+                            onStartAudioCast = { guardOnline { onStartAudioCast() } },
+                            onStartCameraMicCast = { ip -> guardOnline { onStartCameraMicCast(ip) } },
+                            onStopCastSender = onStopCastSender,
+                            onOpenRemoteScreenDialog = onOpenRemoteScreenDialog,
+                            onOpenPxsDesktopStudio = onOpenPxsDesktopStudio
+                        )
+                    }
+                    item {
+                        StudioParametersControlCard(
+                            audioState = audioState,
+                            topologyMode = topologyMode,
+                            localSpeakerMonitorEnabled = localSpeakerMonitorEnabled,
+                            allowReceiverStudioBroadcast = allowReceiverStudioBroadcast,
+                            onSetLocalSpeakerMonitor = { guardOnline { onSetLocalSpeakerMonitor(it) } },
+                            onSetAudioQualityPreset = { guardOnline { onSetAudioQualityPreset(it) } },
+                            onSetAudioEqPreset = { guardOnline { onSetAudioEqPreset(it) } },
+                            onSetMicGainBoostDb = { guardOnline { onSetMicGainBoostDb(it) } },
+                            onSetAllowReceiverBroadcast = { guardOnline { onSetAllowReceiverBroadcast(it) } },
+                            onRunNtpClockSync = { guardOnline { onRunNtpClockSync() } }
+                        )
+                    }
+                }
+            }
+        } else {
             LazyColumn(
                 modifier = Modifier
-                    .weight(0.52f)
                     .fillMaxSize()
+                    .alpha(deckAlpha)
                     .testTag("audio_sync_screen_list"),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // 0. Minimalist Top Action Strip (Speakers, Cast, Tune)
                 item {
                     StudioMinimalTopStatusStrip(
                         summaryText = statusStripSummary,
                         showSpeakersControl = true,
                         is8dActive = audioState.is8dOrbitEnabled,
-                        onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
-                        onOpenCastSheet = { showCastBottomSheet = true },
-                        onOpenTuneSheet = { showTuneBottomSheet = true }
+                        onOpenSpeakersSheet = { guardOnline { showSpeakersBottomSheet = true } },
+                        onOpenCastSheet = { guardOnline { showCastBottomSheet = true } },
+                        onOpenTuneSheet = { guardOnline { showTuneBottomSheet = true } }
                     )
                 }
+
+                // Optional Status Banner
+                val statusMsg = audioState.statusMessage
+                val isRoutineReady = statusMsg.equals("Ready", ignoreCase = true) ||
+                    statusMsg.equals("Audio Engine ready", ignoreCase = true)
+                if (!statusMsg.isNullOrBlank() && !isRoutineReady && !dismissedStatusMessage) {
+                    val isError = statusMsg.contains("expired", ignoreCase = true) ||
+                        statusMsg.contains("incorrect", ignoreCase = true) ||
+                        statusMsg.contains("rejected", ignoreCase = true) ||
+                        statusMsg.contains("required", ignoreCase = true)
+                    val isBankingPause = audioState.isPausedByBankingGuard
+                    item {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("audio_status_message_banner"),
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = when {
+                                    isError -> MaterialTheme.colorScheme.errorContainer
+                                    isBankingPause -> MaterialTheme.colorScheme.tertiaryContainer
+                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                }
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isError) Icons.Default.Warning else Icons.Default.Info,
+                                    contentDescription = "Status",
+                                    tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = statusMsg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { dismissedStatusMessage = true },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1. Top Section: 2x2 Minimal Hero Source Deck OR Receiver Listener-Only Mode Pill
                 item {
                     if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
                         StudioTop2x2ActionGrid(
                             audioState = audioState,
-                            onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
-                            onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
-                            onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
+                            onLivePlayClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) } },
+                            onLiveMicClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) } },
+                            onSystemAudioClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) } },
                             onCreateGroupClick = {
-                                pendingStreamAction = null
-                                groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
-                                usePasswordInDialog = audioState.isGroupPasswordProtected
-                                passwordDraftInDialog = ""
-                                showCreateGroupDialog = true
+                                guardOnline {
+                                    pendingStreamAction = null
+                                    groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                    usePasswordInDialog = audioState.isGroupPasswordProtected
+                                    passwordDraftInDialog = ""
+                                    showCreateGroupDialog = true
+                                }
                             }
                         )
                     } else {
@@ -365,6 +615,8 @@ fun AudioSyncScreen(
                         )
                     }
                 }
+
+                // 2. Contextual Active Media Player Deck
                 if (audioState.hasActiveMediaOrStream) {
                     item {
                         SynchronizedTopMediaPlayerDeck(
@@ -386,6 +638,8 @@ fun AudioSyncScreen(
                         )
                     }
                 }
+
+                // 3. Ongoing & Active Groups Section
                 if (ongoingGroupsList.isNotEmpty()) {
                     item {
                         OngoingGroupsSearchResultsSection(
@@ -413,46 +667,202 @@ fun AudioSyncScreen(
                     }
                 }
             }
+        }
 
-            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            LazyColumn(
+        // Auto-arising / auto-closing Offline Toast inside Studio
+        localOfflineToast?.let { toastText ->
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.inverseSurface,
+                tonalElevation = 6.dp,
+                shadowElevation = 6.dp,
                 modifier = Modifier
-                    .weight(0.48f)
-                    .fillMaxSize()
-                    .testTag("tablet_studio_right_pane"),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 20.dp, start = 24.dp, end = 24.dp)
+                    .testTag("studio_offline_toast")
             ) {
-                if (hasPeersOrActiveStream) {
-                    item {
-                        StudioSpeakerAndSpatialAudioCard(
-                            localDeviceId = localDeviceId,
-                            localDeviceName = localDeviceName,
-                            peers = peers,
-                            audioState = audioState,
-                            onToggleSpeaker = onToggleSpeakerMember,
-                            onSetSpeakerVolume = onSetSpeakerVolume,
-                            onSetSpeakerPosition = onSetSpeakerPosition,
-                            onApplyAutoSurround = onApplyAutoSurround,
-                            onUpdateSpatialStagePosition = onUpdateSpatialStagePosition,
-                            onToggle8dOrbit = onToggle8dOrbit
+                Text(
+                    text = toastText,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                )
+            }
+        }
+    }
+
+    if (showSpeakersBottomSheet) {
+        Dialog(
+            onDismissRequest = { showSpeakersBottomSheet = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                tonalElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .padding(16.dp)
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp)
+                    .heightIn(max = 640.dp)
+                    .testTag("studio_speakers_bottom_sheet")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Speakers & 8D Mixer",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 4.dp)
                         )
+                        IconButton(
+                            onClick = { showSpeakersBottomSheet = false },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close Speakers")
+                        }
                     }
+                    StudioSpeakerAndSpatialAudioCard(
+                        localDeviceId = localDeviceId,
+                        localDeviceName = localDeviceName,
+                        peers = peers,
+                        audioState = audioState,
+                        onToggleSpeaker = onToggleSpeakerMember,
+                        onSetSpeakerVolume = onSetSpeakerVolume,
+                        onSetSpeakerPosition = onSetSpeakerPosition,
+                        onApplyAutoSurround = onApplyAutoSurround,
+                        onUpdateSpatialStagePosition = onUpdateSpatialStagePosition,
+                        onToggle8dOrbit = onToggle8dOrbit
+                    )
                 }
-                item {
+            }
+        }
+    }
+
+    if (showCastBottomSheet) {
+        Dialog(
+            onDismissRequest = { showCastBottomSheet = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                tonalElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .padding(16.dp)
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp)
+                    .heightIn(max = 640.dp)
+                    .testTag("studio_cast_bottom_sheet")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Universal Cast",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 4.dp)
+                        )
+                        IconButton(
+                            onClick = { showCastBottomSheet = false },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close Cast")
+                        }
+                    }
                     com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
                         castState = castState,
                         connectedPeers = peers,
                         onSelectProtocol = onSelectCastProtocol,
+                        onSelectContentMode = onSelectCastContentMode,
                         onToggleReceiverMode = onToggleCastReceiverMode,
+                        onOpenCastReceiverFullScreen = {
+                            showCastBottomSheet = false
+                            onOpenCastReceiverFullScreen()
+                        },
                         onAttachReceiverSurface = onAttachCastReceiverSurface,
                         onStartDiscovery = onStartCastDiscovery,
                         onStartCastSender = onStartCastSender,
-                        onStopCastSender = onStopCastSender
+                        onStartAudioCast = onStartAudioCast,
+                        onStartCameraMicCast = onStartCameraMicCast,
+                        onStopCastSender = onStopCastSender,
+                        onOpenRemoteScreenDialog = {
+                            showCastBottomSheet = false
+                            onOpenRemoteScreenDialog()
+                        },
+                        onOpenPxsDesktopStudio = {
+                            showCastBottomSheet = false
+                            onOpenPxsDesktopStudio()
+                        }
                     )
                 }
-                item {
+            }
+        }
+    }
+
+    if (showTuneBottomSheet) {
+        Dialog(
+            onDismissRequest = { showTuneBottomSheet = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                tonalElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .padding(16.dp)
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp)
+                    .heightIn(max = 640.dp)
+                    .testTag("studio_tune_bottom_sheet")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Audio Tuning",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 4.dp)
+                        )
+                        IconButton(
+                            onClick = { showTuneBottomSheet = false },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close Tuning")
+                        }
+                    }
                     StudioParametersControlCard(
                         audioState = audioState,
                         topologyMode = topologyMode,
@@ -468,233 +878,9 @@ fun AudioSyncScreen(
                 }
             }
         }
-    } else {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("audio_sync_screen_list"),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // 0. Minimalist Top Action Strip (Speakers, Cast, Tune always accessible)
-            item {
-                StudioMinimalTopStatusStrip(
-                    summaryText = statusStripSummary,
-                    showSpeakersControl = true,
-                    is8dActive = audioState.is8dOrbitEnabled,
-                    onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
-                    onOpenCastSheet = { showCastBottomSheet = true },
-                    onOpenTuneSheet = { showTuneBottomSheet = true }
-                )
-            }
-
-            // Optional Status Banner (only shown for actionable warnings/errors, never for idle "Audio Engine ready")
-            val statusMsg = audioState.statusMessage
-            val isRoutineReady = statusMsg.equals("Ready", ignoreCase = true) ||
-                statusMsg.equals("Audio Engine ready", ignoreCase = true)
-            if (!statusMsg.isNullOrBlank() && !isRoutineReady && !dismissedStatusMessage) {
-                val isError = statusMsg.contains("expired", ignoreCase = true) ||
-                    statusMsg.contains("incorrect", ignoreCase = true) ||
-                    statusMsg.contains("rejected", ignoreCase = true) ||
-                    statusMsg.contains("required", ignoreCase = true)
-                val isBankingPause = audioState.isPausedByBankingGuard
-                item {
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("audio_status_message_banner"),
-                        shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = when {
-                                isError -> MaterialTheme.colorScheme.errorContainer
-                                isBankingPause -> MaterialTheme.colorScheme.tertiaryContainer
-                                else -> MaterialTheme.colorScheme.surfaceVariant
-                            }
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isError) Icons.Default.Warning else Icons.Default.Info,
-                                contentDescription = "Status",
-                                tint = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = statusMsg,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = { dismissedStatusMessage = true },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Dismiss",
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 1. Top Section: Either 2x2 Minimal Hero Source Deck (Zero Subtitles)
-            //    OR Receiver Listener-Only Mode Pill
-            item {
-                if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
-                    StudioTop2x2ActionGrid(
-                        audioState = audioState,
-                        onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
-                        onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
-                        onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
-                        onCreateGroupClick = {
-                            pendingStreamAction = null
-                            groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
-                            usePasswordInDialog = audioState.isGroupPasswordProtected
-                            passwordDraftInDialog = ""
-                            showCreateGroupDialog = true
-                        }
-                    )
-                } else {
-                    ReceiverListenerModeCard(
-                        isReceiving = audioState.isReceiving,
-                        autoPlayOpenGroupAudio = autoPlayOpenGroupAudio,
-                        syncedClockOffsetMs = audioState.syncedClockOffsetMs,
-                        onToggleAutoPlayOpenAudio = onSetAutoPlayOpenGroupAudio,
-                        onRunClockSync = onRunNtpClockSync
-                    )
-                }
-            }
-
-            // 2. Contextual Active Media Player Deck (Shown when media or live broadcast is active)
-            if (audioState.hasActiveMediaOrStream) {
-                item {
-                    SynchronizedTopMediaPlayerDeck(
-                        audioState = audioState,
-                        exoPlayer = exoPlayer,
-                        onDispatchMediaAction = onDispatchMediaAction,
-                        onSeekToPositionMs = onSeekToPositionMs,
-                        onSeekDeltaMs = onSeekDeltaMs,
-                        onToggleAudioTrack = onToggleAudioTrack,
-                        onToggleSubtitles = onToggleSubtitles,
-                        onStopAndClose = {
-                            when {
-                                audioState.isLiveMicCapturing -> onToggleLiveMic()
-                                audioState.isCapturing -> onStopCapture()
-                                audioState.isReceiving -> onToggleReceiver()
-                                else -> onCloseMediaPlayer()
-                            }
-                        }
-                    )
-                }
-            }
-
-            // 3. Ongoing & Active Groups Section (Only shown when at least 1 group is active)
-            if (ongoingGroupsList.isNotEmpty()) {
-                item {
-                    OngoingGroupsSearchResultsSection(
-                        groups = ongoingGroupsList,
-                        activeGroupId = audioState.activeGroupId,
-                        localDeviceId = localDeviceId,
-                        isReceiving = audioState.isReceiving,
-                        isListenerOnlyMode = !hostPermitsReceiverBroadcast,
-                        onJoinGroupClick = { group ->
-                            if (group.isPasswordProtected) {
-                                joinPasswordInput = ""
-                                joinDialogTargetGroup = group
-                            } else {
-                                onRespondToGroupInviteWithPassword(true, "")
-                            }
-                        },
-                        onRenameGroupClick = { group ->
-                            renameGroupDraft = group.groupName
-                            showRenameDialog = true
-                        },
-                        onLeaveOrCloseGroupClick = {
-                            onLeaveOrCloseGroup()
-                        }
-                    )
-                }
-            }
-        }
     }
 
-    if (showSpeakersBottomSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showSpeakersBottomSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            modifier = Modifier.testTag("studio_speakers_bottom_sheet")
-        ) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                StudioSpeakerAndSpatialAudioCard(
-                    localDeviceId = localDeviceId,
-                    localDeviceName = localDeviceName,
-                    peers = peers,
-                    audioState = audioState,
-                    onToggleSpeaker = onToggleSpeakerMember,
-                    onSetSpeakerVolume = onSetSpeakerVolume,
-                    onSetSpeakerPosition = onSetSpeakerPosition,
-                    onApplyAutoSurround = onApplyAutoSurround,
-                    onUpdateSpatialStagePosition = onUpdateSpatialStagePosition,
-                    onToggle8dOrbit = onToggle8dOrbit
-                )
-            }
-        }
-    }
-
-    if (showCastBottomSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showCastBottomSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            modifier = Modifier.testTag("studio_cast_bottom_sheet")
-        ) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
-                    castState = castState,
-                    connectedPeers = peers,
-                    onSelectProtocol = onSelectCastProtocol,
-                    onToggleReceiverMode = onToggleCastReceiverMode,
-                    onAttachReceiverSurface = onAttachCastReceiverSurface,
-                    onStartDiscovery = onStartCastDiscovery,
-                    onStartCastSender = onStartCastSender,
-                    onStopCastSender = onStopCastSender
-                )
-            }
-        }
-    }
-
-    if (showTuneBottomSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showTuneBottomSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            modifier = Modifier.testTag("studio_tune_bottom_sheet")
-        ) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                StudioParametersControlCard(
-                    audioState = audioState,
-                    topologyMode = topologyMode,
-                    localSpeakerMonitorEnabled = localSpeakerMonitorEnabled,
-                    allowReceiverStudioBroadcast = allowReceiverStudioBroadcast,
-                    onSetLocalSpeakerMonitor = onSetLocalSpeakerMonitor,
-                    onSetAudioQualityPreset = onSetAudioQualityPreset,
-                    onSetAudioEqPreset = onSetAudioEqPreset,
-                    onSetMicGainBoostDb = onSetMicGainBoostDb,
-                    onSetAllowReceiverBroadcast = onSetAllowReceiverBroadcast,
-                    onRunNtpClockSync = onRunNtpClockSync
-                )
-            }
-        }
-    }
-
-    // Unified Create / Start Broadcast Group Popup Dialog (asks Open vs Password + 12hr Group Name)
+    // Unified Create / Start Broadcast Group Centered Dialog
     if (showCreateGroupDialog) {
         AlertDialog(
             onDismissRequest = {
@@ -704,13 +890,15 @@ fun AudioSyncScreen(
             title = {
                 Text(
                     text = when (pendingStreamAction) {
-                        StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> "Start Live Play Group"
-                        StudioStreamType.LIVE_MIC -> "Start Live Mic Group"
-                        StudioStreamType.SYSTEM_AUDIO -> "Start System Audio Group"
-                        null -> "Create Broadcast Group"
+                        StudioStreamType.LOCAL_AUDIO, StudioStreamType.LOCAL_VIDEO -> "Live Play Group"
+                        StudioStreamType.LIVE_MIC -> "Live Mic Group"
+                        StudioStreamType.SYSTEM_AUDIO -> "System Audio Group"
+                        null -> "Create Group"
                     },
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             },
             text = {
@@ -724,22 +912,17 @@ fun AudioSyncScreen(
                         value = groupNameDraft,
                         onValueChange = { groupNameDraft = it },
                         singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        label = { Text("Group Name (12-hr default)") },
+                        shape = RoundedCornerShape(14.dp),
+                        label = { Text("Group Name") },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("studio_group_name_input")
                     )
 
-                    Text(
-                        text = "Group Access Mode",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         FilterChip(
                             selected = !usePasswordInDialog,
@@ -747,7 +930,14 @@ fun AudioSyncScreen(
                             leadingIcon = {
                                 Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
-                            label = { Text("Open Group") },
+                            label = {
+                                Text(
+                                    text = "Open Group",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             shape = RoundedCornerShape(999.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -759,7 +949,14 @@ fun AudioSyncScreen(
                             leadingIcon = {
                                 Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
-                            label = { Text("Password") },
+                            label = {
+                                Text(
+                                    text = "Password",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             shape = RoundedCornerShape(999.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -767,23 +964,13 @@ fun AudioSyncScreen(
                         )
                     }
 
-                    Text(
-                        text = if (usePasswordInDialog) {
-                            "Secondary devices stay silent until they join with the password."
-                        } else {
-                            "Audio broadcasts automatically on connected secondary devices (video requires opening the app)."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
                     AnimatedVisibility(visible = usePasswordInDialog) {
                         OutlinedTextField(
                             value = passwordDraftInDialog,
                             onValueChange = { passwordDraftInDialog = it },
                             singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                            label = { Text("Set Group Password") },
+                            shape = RoundedCornerShape(14.dp),
+                            label = { Text("Group Password") },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("studio_group_password_input")
@@ -817,7 +1004,11 @@ fun AudioSyncScreen(
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.testTag("confirm_create_group_button")
                 ) {
-                    Text(if (pendingStreamAction != null) "Start Broadcast" else "Create Group")
+                    Text(
+                        text = if (pendingStreamAction != null) "Start" else "Create",
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             },
             dismissButton = {
@@ -827,7 +1018,7 @@ fun AudioSyncScreen(
                         pendingStreamAction = null
                     }
                 ) {
-                    Text("Cancel")
+                    Text("Cancel", maxLines = 1, softWrap = false)
                 }
             }
         )

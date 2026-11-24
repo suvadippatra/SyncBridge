@@ -163,6 +163,18 @@ dependencies {
   // Offline QR Code Generation & Barcode Decoding (ZXing Core)
   implementation(libs.zxing.core)
 
+  // Low-Latency WebSocket Server & Client (AnyScreen WebClient & Native Remote Viewer)
+  implementation(libs.java.websocket)
+
+  // Modern Zero-Trust Cryptography (X25519, Ed25519, HKDF, ChaCha20-Poly1305)
+  implementation(libs.tink.android)
+
+  // CameraX for Smart Webcam Auto-Framing & Face Tracking
+  implementation(libs.androidx.camera.core)
+  implementation(libs.androidx.camera.camera2)
+  implementation(libs.androidx.camera.lifecycle)
+  implementation(libs.androidx.camera.view)
+
   // Unit & Robolectric Testing
   testImplementation(libs.junit)
   testImplementation(libs.androidx.core)

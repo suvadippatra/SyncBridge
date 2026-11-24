@@ -92,6 +92,7 @@ class TransportPacketCoordinator(
         peerMap[peerId] = updated
         if (isSaved) {
             autoPersistConnectedPeer(updated, btAddress = null)
+            router.clearConnectingPeerIfMatches(peerId, host)
         }
         router.publishPeersInternal()
         router.flushPendingWakeCommands(peerId)
@@ -137,14 +138,15 @@ class TransportPacketCoordinator(
                 val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
                 val initialSnap = rawPacket.initialTelemetry
                 val isAlreadySaved = router.settingsStore.getSavedPeer(canonicalId) != null ||
-                    rawPacket.capabilities.sessionAuthToken.isNotBlank()
+                    (btAddress != null && router.settingsStore.savedPeers.value.any { it.btMac.equals(btAddress, ignoreCase = true) })
 
                 router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
+                val lifecycle = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else ConnectionLifecycleState.VERIFYING
                 val base = (mergedExisting ?: PeerDeviceState(
                     deviceId = canonicalId,
                     deviceName = rawPacket.deviceName.ifBlank { fallbackName ?: canonicalId },
-                    batteryPct = initialSnap?.batteryPct ?: 100,
-                    tempCelsius = initialSnap?.tempCelsius ?: 28.0f,
+                    batteryPct = initialSnap?.batteryPct ?: 0,
+                    tempCelsius = initialSnap?.tempCelsius ?: 0f,
                     isCharging = initialSnap?.isCharging ?: false,
                     isBackpackMode = initialSnap?.isBackpackMode ?: false,
                     activeTransport = transport,
@@ -156,7 +158,7 @@ class TransportPacketCoordinator(
                     topologyMode = rawPacket.topologyMode,
                     capabilities = rawPacket.capabilities,
                     hasLiveTelemetry = initialSnap != null,
-                    connectionLifecycleState = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else ConnectionLifecycleState.VERIFYING
+                    connectionLifecycleState = lifecycle
                 )).copy(
                     deviceId = canonicalId,
                     deviceName = rawPacket.deviceName.ifBlank {
@@ -173,22 +175,30 @@ class TransportPacketCoordinator(
                     activeTransport = pickHigherTransport(mergedExisting?.activeTransport, transport),
                     lastSeenEpochMs = now,
                     hasLiveTelemetry = (initialSnap != null) || (mergedExisting?.hasLiveTelemetry == true),
-                    connectionLifecycleState = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else (mergedExisting?.connectionLifecycleState ?: ConnectionLifecycleState.CONNECTED)
+                    connectionLifecycleState = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else (mergedExisting?.connectionLifecycleState ?: ConnectionLifecycleState.VERIFYING)
                 )
                 val updated = enrichPeerWithSavedRecord(base, btAddress)
                 peerMap[canonicalId] = updated
-                autoPersistConnectedPeer(updated, btAddress, rawPacket.capabilities.sessionAuthToken)
+                if (rawPacket.deviceName.isNotBlank()) {
+                    router.bluetoothTransport.updatePeerFriendlyName(btAddress, canonicalId, rawPacket.deviceName)
+                }
+                router.dispatchPairRequestOnLiveSocket(canonicalId, btAddress, transport)
+                if (isAlreadySaved) {
+                    autoPersistConnectedPeer(updated, btAddress, rawPacket.capabilities.sessionAuthToken)
+                    router.clearConnectingPeerIfMatches(canonicalId, btAddress, updated.ipAddress)
+                }
                 router.publishPeersInternal()
-                router.flushPendingWakeCommands(canonicalId)
-                router.replayActiveNotificationsToPeer(canonicalId)
-                router.activityLogStore.log(
-                    ActivityLogCategory.HEALS,
-                    "Connected via ${transport.name.replace('_', ' ')}",
-                    updated.customAliasName ?: updated.deviceName
-                )
-                // Drain any deferred/offline queued file transfers for this saved peer!
-                router.fileAndStreamServer.drainOfflineQueueForPeer(updated) { pkt ->
-                    router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
+                if (isAlreadySaved) {
+                    router.flushPendingWakeCommands(canonicalId)
+                    router.replayActiveNotificationsToPeer(canonicalId)
+                    router.activityLogStore.log(
+                        ActivityLogCategory.HEALS,
+                        "Connected via ${transport.name.replace('_', ' ')}",
+                        updated.customAliasName ?: updated.deviceName
+                    )
+                    router.fileAndStreamServer.drainOfflineQueueForPeer(updated) { pkt ->
+                        router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
+                    }
                 }
             }
 
@@ -257,6 +267,10 @@ class TransportPacketCoordinator(
                     }
                 }
                 autoPersistConnectedPeer(state, btAddress, rawPacket.state.capabilities.sessionAuthToken)
+                if (state.deviceName.isNotBlank()) {
+                    router.bluetoothTransport.updatePeerFriendlyName(btAddress, canonicalId, state.deviceName)
+                }
+                router.clearConnectingPeerIfMatches(canonicalId, btAddress, state.ipAddress)
                 router.publishPeersInternal()
                 router.flushPendingWakeCommands(canonicalId)
                 router.fileAndStreamServer.drainOfflineQueueForPeer(state) { pkt ->
@@ -450,17 +464,21 @@ class TransportPacketCoordinator(
             canAcceptPeer(peerKey) &&
             rawPacket !is ControlPacket.HeartbeatPacket &&
             rawPacket !is ControlPacket.HandshakeHelloPacket &&
-            rawPacket !is ControlPacket.HeartbeatBurstPing
+            rawPacket !is ControlPacket.HeartbeatBurstPing &&
+            rawPacket !is ControlPacket.PairRequestPacket &&
+            rawPacket !is ControlPacket.PairChallengeResponsePacket &&
+            rawPacket !is ControlPacket.PairConfirmPacket
         ) {
             val base = PeerDeviceState(
                 deviceId = peerKey,
                 deviceName = fallbackName ?: peerKey,
-                batteryPct = 100,
-                tempCelsius = 28.0f,
+                batteryPct = 0,
+                tempCelsius = 0f,
                 isCharging = false,
                 isBackpackMode = false,
                 activeTransport = transport,
-                lastSeenEpochMs = now
+                lastSeenEpochMs = now,
+                hasLiveTelemetry = false
             )
             peerMap[peerKey] = enrichPeerWithSavedRecord(base, btAddress)
             router.publishPeersInternal()

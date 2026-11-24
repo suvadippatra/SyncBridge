@@ -28,22 +28,27 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backpack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
@@ -65,7 +70,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -77,7 +81,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
@@ -100,6 +103,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.omni.syncbridge.AudioEngineState
 import com.omni.syncbridge.CallActionType
@@ -114,9 +119,11 @@ import com.omni.syncbridge.TransportType
 import com.omni.syncbridge.network.CompanionInternetVpnService
 import com.omni.syncbridge.security.BankingAppPauseGuard
 import com.omni.syncbridge.service.AudioCaptureForegroundService
+import com.omni.syncbridge.ui.cast.CastReceiverFullScreen
 import com.omni.syncbridge.ui.onboarding.PermissionOnboardingScreen
 import com.omni.syncbridge.ui.onboarding.PreConnectPermissionSheet
 import com.omni.syncbridge.ui.onboarding.PreConnectScope
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 enum class PrimaryTab(val titleRes: Int, val tag: String) {
@@ -141,12 +148,20 @@ fun OmniSyncAppUI(
     val isLocalDefaultDialerOrSms by viewModel.isLocalDefaultDialerOrSms.collectAsStateWithLifecycle()
     val activeCommsSource by viewModel.activeCommsSource.collectAsStateWithLifecycle()
     var currentTab by remember {
-        mutableStateOf(if (viewModel.isLocalDefaultDialerOrSms.value) PrimaryTab.COMMS else PrimaryTab.DEVICES)
+        mutableStateOf(PrimaryTab.DEVICES)
     }
     var showPeerQuickSheet by remember { mutableStateOf(false) }
     var showQrPairingModal by remember { mutableStateOf(false) }
     var qrModalTransportMode by remember { mutableStateOf(com.omni.syncbridge.QrTransportMode.WIFI) }
     var previousConnectedCount by remember { mutableIntStateOf(connectedPeers.size) }
+    var offlineToastMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(offlineToastMessage) {
+        if (offlineToastMessage != null) {
+            delay(2200L)
+            offlineToastMessage = null
+        }
+    }
 
     // Auto-dismiss QR pairing modal when a new peer connects
     LaunchedEffect(connectedPeers.size) {
@@ -174,32 +189,21 @@ fun OmniSyncAppUI(
 
     val activeTargetPeer: PeerDeviceState? = connectedPeers.singleOrNull()
         ?: connectedPeers.find { it.deviceId == uiState.defaultPeerId || it.isDefaultPeer }
-    val hasDefaultSavedPeer = uiState.savedPeers.any {
-        it.isDefault || (uiState.defaultPeerId.isNotBlank() && it.deviceId == uiState.defaultPeerId)
-    }
-    val hasLinkedPeerOrDefault = activeTargetPeer != null ||
-        (connectedPeers.isEmpty() && hasDefaultSavedPeer) ||
-        isLocalDefaultDialerOrSms ||
-        uiState.fileExplorer.transferRecords.isNotEmpty()
+        ?: connectedPeers.firstOrNull()
 
-    val peerHasSim = activeTargetPeer?.capabilities?.hasSimCard
-        ?: uiState.savedPeers.firstOrNull { it.isDefault }?.capabilities?.hasSimCard
-        ?: true
-    val visibleTabs = remember(hasLinkedPeerOrDefault, uiState.topologyMode, peerHasSim, isLocalDefaultDialerOrSms) {
-        if (hasLinkedPeerOrDefault) {
-            buildList {
-                add(PrimaryTab.DEVICES)
-                add(PrimaryTab.STUDIO)
-                if (peerHasSim || isLocalDefaultDialerOrSms || uiState.topologyMode != TopologyMode.RECEIVER) {
-                    add(PrimaryTab.COMMS)
-                }
-                add(PrimaryTab.FILES)
-                add(PrimaryTab.SETTINGS)
-            }
-        } else {
+    val hasConnectedPeers = connectedPeers.isNotEmpty()
+    val visibleTabs = remember(hasConnectedPeers) {
+        if (hasConnectedPeers) {
             listOf(
                 PrimaryTab.DEVICES,
                 PrimaryTab.STUDIO,
+                PrimaryTab.COMMS,
+                PrimaryTab.FILES,
+                PrimaryTab.SETTINGS
+            )
+        } else {
+            listOf(
+                PrimaryTab.DEVICES,
                 PrimaryTab.SETTINGS
             )
         }
@@ -238,6 +242,19 @@ fun OmniSyncAppUI(
                 enableDesktopMode = false,
                 mediaProjection = projection
             )
+        }
+    }
+
+    val remoteHostMediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            AudioCaptureForegroundService.start(context)
+            val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            val projection = mgr?.getMediaProjection(result.resultCode, result.data!!)
+            viewModel.startRemoteScreenHost(projection)
+        } else {
+            viewModel.startRemoteScreenHost(null)
         }
     }
 
@@ -311,15 +328,20 @@ fun OmniSyncAppUI(
         val isExpanded = isTablet && (windowSizeClass?.widthSizeClass == WindowWidthSizeClass.Expanded || maxWidth >= 720.dp)
         val isCompact = !isExpanded && (windowSizeClass?.widthSizeClass == WindowWidthSizeClass.Compact || maxWidth < 600.dp)
         val selectedWorkspacePeerId = uiState.selectedWorkspacePeerId
+        val selectedAudioAccessoryMac = uiState.audioAccessoryHub.selectedAccessoryMac
         val isPhoneWorkspaceOpen = !isExpanded &&
             currentTab == PrimaryTab.DEVICES &&
-            selectedWorkspacePeerId != null
+            (selectedWorkspacePeerId != null || selectedAudioAccessoryMac != null)
+
+        val hideTopBar = currentTab == PrimaryTab.SETTINGS ||
+            isPhoneWorkspaceOpen ||
+            uiState.isCastReceiverFullScreenOpen
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
             topBar = {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    if (!isPhoneWorkspaceOpen) {
+                    if (!hideTopBar) {
                         UltraSlimTopAppBar(
                             currentTabTitle = stringResource(currentTab.titleRes),
                             activeTransport = activeTransport,
@@ -407,7 +429,7 @@ fun OmniSyncAppUI(
             bottomBar = {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     AnimatedVisibility(
-                        visible = isMediaActive && !isPhoneWorkspaceOpen,
+                        visible = isMediaActive && !isPhoneWorkspaceOpen && !uiState.isCastReceiverFullScreenOpen,
                         enter = expandVertically() + fadeIn(),
                         exit = shrinkVertically() + fadeOut()
                     ) {
@@ -433,7 +455,7 @@ fun OmniSyncAppUI(
                         )
                     }
 
-                    if (!isExpanded && !isPhoneWorkspaceOpen) {
+                    if (!isExpanded && !isPhoneWorkspaceOpen && !uiState.isCastReceiverFullScreenOpen) {
                         NavigationBar(
                             modifier = Modifier.testTag("bottom_navigation_bar")
                         ) {
@@ -444,6 +466,7 @@ fun OmniSyncAppUI(
                                         when (tab) {
                                             PrimaryTab.DEVICES -> {
                                                 viewModel.closeDeviceWorkspace()
+                                                viewModel.closeAudioAccessoryWorkspace()
                                                 currentTab = tab
                                             }
                                             PrimaryTab.COMMS -> viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
@@ -598,47 +621,90 @@ fun OmniSyncAppUI(
                                                 uiState = uiState,
                                                 connectedPeers = connectedPeers,
                                                 onTriggerPeerScan = {
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) { openScan() }
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                        viewModel.startBluetoothDiscoveryScan()
+                                                    }
+                                                },
+                                                onTriggerWifiScan = {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                        viewModel.startWifiDiscoveryScan()
+                                                    }
                                                 },
                                                 onConnectBluetoothDevice = { mac ->
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
                                                         viewModel.connectBluetoothDevice(mac)
                                                     }
                                                 },
                                                 onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
-                                                onConnectLanPeer = { viewModel.connectLanPeer(it) },
+                                                onConnectLanPeer = { lanPeer ->
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                        viewModel.connectLanPeer(lanPeer)
+                                                    }
+                                                },
                                                 onTriggerHotspotWake = { viewModel.openQuickShareSheet() },
                                                 onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
                                                 onOpenBatteryOptimizationSettings = openBattery,
                                                 onOpenHotspotSettings = openHotspot,
                                                 onSetTopologyMode = { viewModel.setTopologyMode(it) },
                                                 onOpenQrPairing = openQr,
-                                                onOpenDeviceWorkspace = { viewModel.openDeviceWorkspace(it) },
+                                                onOpenDeviceWorkspace = {
+                                                    viewModel.closeAudioAccessoryWorkspace()
+                                                    viewModel.openDeviceWorkspace(it)
+                                                },
                                                 onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
                                                 onRenamePeer = { id, name -> viewModel.renameSavedPeer(id, name) },
                                                 onDisconnectPeerKeepSaved = { viewModel.disconnectPeerKeepSaved(it) },
                                                 onRemoveSavedPeer = { viewModel.removeSavedPeer(it) },
                                                 onReconnectSavedPeer = { id ->
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                    val saved = uiState.savedPeers.firstOrNull { it.deviceId == id }
+                                                    val scope = if (saved?.btMac.isNullOrBlank() && !saved?.lastIp.isNullOrBlank()) {
+                                                        PreConnectScope.CONNECT_WIFI
+                                                    } else {
+                                                        PreConnectScope.CONNECT_BLUETOOTH
+                                                    }
+                                                    viewModel.checkPermissionsOrRun(scope) {
                                                         viewModel.connectSavedOrScannedPeer(id)
                                                     }
                                                 },
                                                 onInitiateBtPairing = { btDev ->
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
                                                         viewModel.initiatePairingWithBtPeer(btDev)
                                                     }
                                                 },
                                                 onInitiateLanPairing = { lanPeer ->
-                                                    viewModel.initiatePairingWithLanPeer(lanPeer)
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                        viewModel.initiatePairingWithLanPeer(lanPeer)
+                                                    }
                                                 },
                                                 onAcceptPairing = { viewModel.acceptIncomingPairing() },
                                                 onDeclinePairing = { viewModel.declineIncomingPairing() },
                                                 onOpenQrWithMode = { mode ->
-                                                    qrModalTransportMode = mode
-                                                    openQr()
+                                                    val scope = if (mode == com.omni.syncbridge.QrTransportMode.BLUETOOTH) {
+                                                        PreConnectScope.CONNECT_BLUETOOTH
+                                                    } else {
+                                                        PreConnectScope.CONNECT_WIFI
+                                                    }
+                                                    viewModel.checkPermissionsOrRun(scope) {
+                                                        qrModalTransportMode = mode
+                                                        openQr()
+                                                    }
                                                 },
                                                 activityLogEntries = uiState.activityLogEntries,
-                                                onClearActivityLog = { viewModel.clearActivityLog() }
+                                                onClearActivityLog = { viewModel.clearActivityLog() },
+                                                onStartAudioAccessoryScan = {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                        viewModel.startBluetoothAudioAccessoryScan()
+                                                    }
+                                                },
+                                                onAddAudioAccessory = { candidate ->
+                                                    viewModel.addBluetoothAudioAccessory(candidate)
+                                                },
+                                                onOpenAudioAccessoryWorkspace = { mac ->
+                                                    viewModel.openAudioAccessoryWorkspace(mac)
+                                                },
+                                                onRemoveAudioAccessory = { mac ->
+                                                    viewModel.removeAudioAccessory(mac)
+                                                }
                                             )
                                         }
                                         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -647,7 +713,43 @@ fun OmniSyncAppUI(
                                                 .weight(0.62f)
                                                 .fillMaxHeight()
                                         ) {
-                                            if (detailPeerId != null) {
+                                            val activeAudioLive = selectedAudioAccessoryMac?.let { mac ->
+                                                uiState.audioAccessoryHub.liveStatesByMac[mac.uppercase()]
+                                            }
+                                            if (activeAudioLive != null) {
+                                                com.omni.syncbridge.ui.audioaccessory.AudioAccessoryWorkspaceScreen(
+                                                    liveState = activeAudioLive,
+                                                    showBackButton = false,
+                                                    onBack = { viewModel.closeAudioAccessoryWorkspace() },
+                                                    onConnect = { viewModel.connectAudioAccessory(activeAudioLive.macAddress) },
+                                                    onDisconnect = { viewModel.disconnectAudioAccessory(activeAudioLive.macAddress) },
+                                                    onRefresh = { viewModel.refreshAudioAccessory(activeAudioLive.macAddress) },
+                                                    onSetAncMode = { viewModel.setAccessoryAncMode(activeAudioLive.macAddress, it) },
+                                                    onToggleWindNoise = { viewModel.setAccessoryWindNoise(activeAudioLive.macAddress, it) },
+                                                    onToggleVocalBoost = { viewModel.setAccessoryVocalBoost(activeAudioLive.macAddress, it) },
+                                                    onSelectEqPreset = { viewModel.setAccessoryEqPreset(activeAudioLive.macAddress, it) },
+                                                    onApplyCustom10BandEq = { viewModel.setAccessoryCustom10BandEq(activeAudioLive.macAddress, it) },
+                                                    onToggleSpatialAudio = { viewModel.setAccessorySpatialAudio(activeAudioLive.macAddress, it) },
+                                                    onSetDynamicBass = { en, lv -> viewModel.setAccessoryDynamicBass(activeAudioLive.macAddress, en, lv) },
+                                                    onToggleVolumeEnhancer = { viewModel.setAccessoryVolumeEnhancer(activeAudioLive.macAddress, it) },
+                                                    onToggleDualConnection = { viewModel.setAccessoryDualConnection(activeAudioLive.macAddress, it) },
+                                                    onRefreshPairedHosts = { viewModel.refreshAccessoryPairedHosts(activeAudioLive.macAddress) },
+                                                    onConnectSecondaryHost = { viewModel.connectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
+                                                    onDisconnectSecondaryHost = { viewModel.disconnectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
+                                                    onSwapSecondaryHost = { cur, tgt -> viewModel.swapAccessorySecondaryHost(activeAudioLive.macAddress, cur, tgt) },
+                                                    onUpdateControlMapping = { viewModel.setAccessoryControlMapping(activeAudioLive.macAddress, it) },
+                                                    onToggleDualTouchGameMode = { viewModel.setAccessoryDualTouchGameMode(activeAudioLive.macAddress, it) },
+                                                    onToggleGameMode = { viewModel.setAccessoryGameMode(activeAudioLive.macAddress, it) },
+                                                    onToggleAutoAnswer = { viewModel.setAccessoryAutoAnswer(activeAudioLive.macAddress, it) },
+                                                    onToggleFindMyPhone = { viewModel.setAccessoryFindMyPhone(activeAudioLive.macAddress, it) },
+                                                    onToggleInEarDetection = { viewModel.setAccessoryInEarDetection(activeAudioLive.macAddress, it) },
+                                                    onStartFitTest = { viewModel.startAccessoryFitTest(activeAudioLive.macAddress) },
+                                                    onToggleFindEarbuds = { viewModel.setAccessoryFindEarbuds(activeAudioLive.macAddress, it) },
+                                                    onDismissFindMyPhone = { viewModel.dismissAccessoryFindMyPhone() },
+                                                    onOpenSystemMediaOutput = { viewModel.openSystemMediaOutputSwitcher() },
+                                                    onRenameAccessory = { newName -> viewModel.renameAudioAccessory(activeAudioLive.macAddress, newName) }
+                                                )
+                                            } else if (detailPeerId != null) {
                                                 WorkspacePaneForPeer(
                                                     peerId = detailPeerId,
                                                     uiState = uiState,
@@ -668,6 +770,44 @@ fun OmniSyncAppUI(
                                                 EmptyWorkspaceDetailPane(onOpenQrPairing = openQr)
                                             }
                                         }
+                                    }
+                                } else if (selectedAudioAccessoryMac != null) {
+                                    val activeAudioLive = uiState.audioAccessoryHub.liveStatesByMac[selectedAudioAccessoryMac.uppercase()]
+                                    if (activeAudioLive != null) {
+                                        com.omni.syncbridge.ui.audioaccessory.AudioAccessoryWorkspaceScreen(
+                                            liveState = activeAudioLive,
+                                            showBackButton = true,
+                                            onBack = { viewModel.closeAudioAccessoryWorkspace() },
+                                            onConnect = { viewModel.connectAudioAccessory(activeAudioLive.macAddress) },
+                                            onDisconnect = { viewModel.disconnectAudioAccessory(activeAudioLive.macAddress) },
+                                            onRefresh = { viewModel.refreshAudioAccessory(activeAudioLive.macAddress) },
+                                            onSetAncMode = { viewModel.setAccessoryAncMode(activeAudioLive.macAddress, it) },
+                                            onToggleWindNoise = { viewModel.setAccessoryWindNoise(activeAudioLive.macAddress, it) },
+                                            onToggleVocalBoost = { viewModel.setAccessoryVocalBoost(activeAudioLive.macAddress, it) },
+                                            onSelectEqPreset = { viewModel.setAccessoryEqPreset(activeAudioLive.macAddress, it) },
+                                            onApplyCustom10BandEq = { viewModel.setAccessoryCustom10BandEq(activeAudioLive.macAddress, it) },
+                                            onToggleSpatialAudio = { viewModel.setAccessorySpatialAudio(activeAudioLive.macAddress, it) },
+                                            onSetDynamicBass = { en, lv -> viewModel.setAccessoryDynamicBass(activeAudioLive.macAddress, en, lv) },
+                                            onToggleVolumeEnhancer = { viewModel.setAccessoryVolumeEnhancer(activeAudioLive.macAddress, it) },
+                                            onToggleDualConnection = { viewModel.setAccessoryDualConnection(activeAudioLive.macAddress, it) },
+                                            onRefreshPairedHosts = { viewModel.refreshAccessoryPairedHosts(activeAudioLive.macAddress) },
+                                            onConnectSecondaryHost = { viewModel.connectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
+                                            onDisconnectSecondaryHost = { viewModel.disconnectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
+                                            onSwapSecondaryHost = { cur, tgt -> viewModel.swapAccessorySecondaryHost(activeAudioLive.macAddress, cur, tgt) },
+                                            onUpdateControlMapping = { viewModel.setAccessoryControlMapping(activeAudioLive.macAddress, it) },
+                                            onToggleDualTouchGameMode = { viewModel.setAccessoryDualTouchGameMode(activeAudioLive.macAddress, it) },
+                                            onToggleGameMode = { viewModel.setAccessoryGameMode(activeAudioLive.macAddress, it) },
+                                            onToggleAutoAnswer = { viewModel.setAccessoryAutoAnswer(activeAudioLive.macAddress, it) },
+                                            onToggleFindMyPhone = { viewModel.setAccessoryFindMyPhone(activeAudioLive.macAddress, it) },
+                                            onToggleInEarDetection = { viewModel.setAccessoryInEarDetection(activeAudioLive.macAddress, it) },
+                                            onStartFitTest = { viewModel.startAccessoryFitTest(activeAudioLive.macAddress) },
+                                            onToggleFindEarbuds = { viewModel.setAccessoryFindEarbuds(activeAudioLive.macAddress, it) },
+                                            onDismissFindMyPhone = { viewModel.dismissAccessoryFindMyPhone() },
+                                            onOpenSystemMediaOutput = { viewModel.openSystemMediaOutputSwitcher() },
+                                            onRenameAccessory = { newName -> viewModel.renameAudioAccessory(activeAudioLive.macAddress, newName) }
+                                        )
+                                    } else {
+                                        viewModel.closeAudioAccessoryWorkspace()
                                     }
                                 } else if (selectedWorkspacePeerId != null) {
                                     WorkspacePaneForPeer(
@@ -692,15 +832,26 @@ fun OmniSyncAppUI(
                                         uiState = uiState,
                                         connectedPeers = connectedPeers,
                                         onTriggerPeerScan = {
-                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) { openScan() }
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                viewModel.startBluetoothDiscoveryScan()
+                                            }
+                                        },
+                                        onTriggerWifiScan = {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                viewModel.startWifiDiscoveryScan()
+                                            }
                                         },
                                         onConnectBluetoothDevice = { mac ->
-                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
                                                 viewModel.connectBluetoothDevice(mac)
                                             }
                                         },
                                         onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
-                                        onConnectLanPeer = { viewModel.connectLanPeer(it) },
+                                        onConnectLanPeer = { lanPeer ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                viewModel.connectLanPeer(lanPeer)
+                                            }
+                                        },
                                         onTriggerHotspotWake = { viewModel.openQuickShareSheet() },
                                         onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
                                         onOpenBatteryOptimizationSettings = openBattery,
@@ -713,26 +864,55 @@ fun OmniSyncAppUI(
                                         onDisconnectPeerKeepSaved = { viewModel.disconnectPeerKeepSaved(it) },
                                         onRemoveSavedPeer = { viewModel.removeSavedPeer(it) },
                                         onReconnectSavedPeer = { id ->
-                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                            val saved = uiState.savedPeers.firstOrNull { it.deviceId == id }
+                                            val scope = if (saved?.btMac.isNullOrBlank() && !saved?.lastIp.isNullOrBlank()) {
+                                                PreConnectScope.CONNECT_WIFI
+                                            } else {
+                                                PreConnectScope.CONNECT_BLUETOOTH
+                                            }
+                                            viewModel.checkPermissionsOrRun(scope) {
                                                 viewModel.connectSavedOrScannedPeer(id)
                                             }
                                         },
                                         onInitiateBtPairing = { btDev ->
-                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
                                                 viewModel.initiatePairingWithBtPeer(btDev)
                                             }
                                         },
                                         onInitiateLanPairing = { lanPeer ->
-                                            viewModel.initiatePairingWithLanPeer(lanPeer)
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                viewModel.initiatePairingWithLanPeer(lanPeer)
+                                            }
                                         },
                                         onAcceptPairing = { viewModel.acceptIncomingPairing() },
                                         onDeclinePairing = { viewModel.declineIncomingPairing() },
                                         onOpenQrWithMode = { mode ->
-                                            qrModalTransportMode = mode
-                                            openQr()
+                                            val scope = if (mode == com.omni.syncbridge.QrTransportMode.BLUETOOTH) {
+                                                PreConnectScope.CONNECT_BLUETOOTH
+                                            } else {
+                                                PreConnectScope.CONNECT_WIFI
+                                            }
+                                            viewModel.checkPermissionsOrRun(scope) {
+                                                qrModalTransportMode = mode
+                                                openQr()
+                                            }
                                         },
                                         activityLogEntries = uiState.activityLogEntries,
-                                        onClearActivityLog = { viewModel.clearActivityLog() }
+                                        onClearActivityLog = { viewModel.clearActivityLog() },
+                                        onStartAudioAccessoryScan = {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                viewModel.startBluetoothAudioAccessoryScan()
+                                            }
+                                        },
+                                        onAddAudioAccessory = { candidate ->
+                                            viewModel.addBluetoothAudioAccessory(candidate)
+                                        },
+                                        onOpenAudioAccessoryWorkspace = { mac ->
+                                            viewModel.openAudioAccessoryWorkspace(mac)
+                                        },
+                                        onRemoveAudioAccessory = { mac ->
+                                            viewModel.removeAudioAccessory(mac)
+                                        }
                                     )
                                 }
                             }
@@ -860,7 +1040,9 @@ fun OmniSyncAppUI(
                                 onSetAutoPlayOpenGroupAudio = { viewModel.setAutoPlayOpenGroupAudio(it) },
                                 castState = uiState.universalCast,
                                 onSelectCastProtocol = { viewModel.setCastProtocol(it) },
-                                onToggleCastReceiverMode = { viewModel.setCastReceiverEnabled(it) },
+                                onSelectCastContentMode = { viewModel.setCastContentMode(it) },
+                                onToggleCastReceiverMode = { enabled -> viewModel.setCastReceiverEnabled(enabled) },
+                                onOpenCastReceiverFullScreen = { viewModel.openCastReceiverFullScreen(true) },
                                 onAttachCastReceiverSurface = { viewModel.attachCastReceiverSurface(it) },
                                 onStartCastDiscovery = { viewModel.startCastDiscovery() },
                                 onStartCastSender = { ip, desktop ->
@@ -877,7 +1059,14 @@ fun OmniSyncAppUI(
                                         }
                                     }
                                 },
-                                onStopCastSender = { viewModel.stopCastSenderSession() }
+                                onStartAudioCast = { viewModel.startAudioCastToPeers() },
+                                onStartCameraMicCast = { ip ->
+                                    viewModel.startCameraAndMicCast(ip, enableLocalMonitor = uiState.localSpeakerMonitorEnabled)
+                                },
+                                onStopCastSender = { viewModel.stopCastSenderSession() },
+                                onOpenRemoteScreenDialog = { viewModel.setRemoteHostDialogVisible(true) },
+                                onOpenPxsDesktopStudio = { viewModel.setPxsDesktopStudioVisible(true) },
+                                onShowOfflineToast = { msg -> offlineToastMessage = msg }
                             )
 
                             PrimaryTab.COMMS -> {
@@ -900,14 +1089,10 @@ fun OmniSyncAppUI(
                                     isExpanded = isExpanded,
                                     dismissedCapabilityNotice = uiState.dismissedCommsCapabilityNotice,
                                     onDismissCapabilityNotice = { viewModel.dismissCommsCapabilityNotice() },
-                                    onDialNumber = { viewModel.dialFromCompanion(it, uiState.preferredOutgoingSimSlot) },
-                                    onSendSms = { addr, body, threadId ->
-                                        viewModel.sendSmsReply(addr, body, threadId, uiState.preferredOutgoingSimSlot)
+                                    onDialNumber = { number, simSlot ->
+                                        viewModel.dialNumberWithSim(number, simSlot)
                                     },
-                                    onDialNumberWithSim = { number, simSlot ->
-                                        viewModel.dialFromCompanion(number, simSlot)
-                                    },
-                                    onSendSmsWithSim = { addr, body, threadId, simSlot ->
+                                    onSendSms = { addr, body, threadId, simSlot ->
                                         viewModel.sendSmsReply(addr, body, threadId, simSlot)
                                     },
                                     onSelectSmsThread = { threadId, address ->
@@ -924,7 +1109,12 @@ fun OmniSyncAppUI(
                                     onSelectCommsSource = { viewModel.setActiveCommsSource(it) },
                                     simSlotLabels = simSlotLabels,
                                     preferredSimSlot = uiState.preferredOutgoingSimSlot,
-                                    onSelectPreferredSimSlot = { viewModel.setPreferredOutgoingSimSlot(it) }
+                                    onSelectPreferredSimSlot = { viewModel.setPreferredOutgoingSimSlot(it) },
+                                    meshState = uiState.offlineMesh,
+                                    onSendMeshMessage = { text, target -> viewModel.sendOfflineMeshMessage(text, target) },
+                                    onMeshTypingChanged = { viewModel.sendOfflineMeshTyping(it) },
+                                    onSendMeshVoiceMarker = { target -> viewModel.sendOfflineMeshVoiceMarker(target) },
+                                    onPlayMeshVoiceClip = { b64 -> viewModel.playOfflineMeshVoiceClip(b64) }
                                 )
                             }
 
@@ -1069,66 +1259,97 @@ fun OmniSyncAppUI(
                 localPayload = uiState.localQrPairingPayload ?: viewModel.buildLocalQrPairingPayload(qrModalTransportMode),
                 isScanningCamera = uiState.isQrCameraScanning,
                 scanStatus = uiState.qrScanStatus,
-                onStartCameraScan = { viewModel.startCameraQrScanner() },
+                onStartCameraScan = {
+                    viewModel.startCameraQrScanner { payload ->
+                        viewModel.stopCameraQrScanner()
+                        viewModel.connectFromQrPayload(payload)
+                        showQrPairingModal = false
+                    }
+                },
                 onStopCameraScan = { viewModel.stopCameraQrScanner() },
                 onConnectFromQrPayload = { payload ->
+                    viewModel.stopCameraQrScanner()
                     viewModel.connectFromQrPayload(payload)
                     showQrPairingModal = false
                 },
                 onDismiss = { showQrPairingModal = false },
                 onPrepareWifiDirectQrGroup = { viewModel.prepareWifiDirectQrGroup() },
                 onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) },
-                initialTransportMode = qrModalTransportMode
+                initialTransportMode = qrModalTransportMode,
+                selectedRole = uiState.topologyMode
             )
         }
 
         if (showPeerQuickSheet) {
-            ModalBottomSheet(
+            Dialog(
                 onDismissRequest = { showPeerQuickSheet = false },
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                properties = DialogProperties(usePlatformDefaultWidth = false)
             ) {
-                PeerAndBackpackQuickSheet(
-                    localNode = uiState.localNode,
-                    peers = connectedPeers,
-                    savedPeers = uiState.savedPeers,
-                    defaultPeerId = uiState.defaultPeerId,
-                    activeTransport = activeTransport,
-                    backpackScopeMode = uiState.backpackScopeMode,
-                    selectedHotspotBand = uiState.selectedHotspotBand,
-                    onSelectDefaultPeer = { peerId ->
-                        viewModel.setDefaultSavedPeer(peerId)
-                    },
-                    onWakeOrReconnectPeer = { peerId ->
-                        viewModel.wakeDefaultPeerNow(peerId)
-                        showPeerQuickSheet = false
-                    },
-                    onOpenQuickShare = {
-                        showPeerQuickSheet = false
-                        viewModel.openQuickShareSheet()
-                    },
-                    onSelectHotspotBand = { viewModel.setHotspotBand(it) },
-                    onSelectBackpackScope = { mode ->
-                        viewModel.setBackpackScopeMode(mode)
-                        showPeerQuickSheet = false
-                    },
-                    onWakeHotspot = {
-                        val wokeViaBt = viewModel.controlRemoteHotspotViaBluetooth(
-                            enable = true,
-                            band = uiState.selectedHotspotBand
-                        )
-                        if (!wokeViaBt) {
-                            viewModel.requestHighBandwidthP2p()
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 6.dp,
+                    modifier = Modifier
+                        .padding(16.dp)
+                        .fillMaxWidth()
+                        .widthIn(max = 440.dp)
+                ) {
+                    PeerAndBackpackQuickSheet(
+                        localNode = uiState.localNode,
+                        peers = connectedPeers,
+                        savedPeers = uiState.savedPeers,
+                        defaultPeerId = uiState.defaultPeerId,
+                        activeTransport = activeTransport,
+                        backpackScopeMode = uiState.backpackScopeMode,
+                        selectedHotspotBand = uiState.selectedHotspotBand,
+                        onClose = { showPeerQuickSheet = false },
+                        onSelectDefaultPeer = { peerId ->
+                            viewModel.setDefaultSavedPeer(peerId)
+                        },
+                        onWakeOrReconnectPeer = { peerId ->
+                            viewModel.wakeDefaultPeerNow(peerId)
+                            showPeerQuickSheet = false
+                        },
+                        onOpenQuickShare = {
+                            showPeerQuickSheet = false
+                            viewModel.openQuickShareSheet()
+                        },
+                        onSelectHotspotBand = { viewModel.setHotspotBand(it) },
+                        onSelectBackpackScope = { mode ->
+                            if (mode == BackpackScopeMode.REMOTE && connectedPeers.isEmpty()) {
+                                offlineToastMessage = "Connect a device first"
+                            } else {
+                                viewModel.setBackpackScopeMode(mode)
+                                showPeerQuickSheet = false
+                            }
+                        },
+                        onWakeHotspot = {
+                            if (connectedPeers.isEmpty()) {
+                                offlineToastMessage = "Connect a device first"
+                            } else {
+                                val wokeViaBt = viewModel.controlRemoteHotspotViaBluetooth(
+                                    enable = true,
+                                    band = uiState.selectedHotspotBand
+                                )
+                                if (!wokeViaBt) {
+                                    viewModel.requestHighBandwidthP2p()
+                                }
+                                showPeerQuickSheet = false
+                            }
+                        },
+                        onStopHotspot = {
+                            if (connectedPeers.isEmpty()) {
+                                offlineToastMessage = "Connect a device first"
+                            } else {
+                                viewModel.controlRemoteHotspotViaBluetooth(
+                                    enable = false,
+                                    band = uiState.selectedHotspotBand
+                                )
+                                showPeerQuickSheet = false
+                            }
                         }
-                        showPeerQuickSheet = false
-                    },
-                    onStopHotspot = {
-                        viewModel.controlRemoteHotspotViaBluetooth(
-                            enable = false,
-                            band = uiState.selectedHotspotBand
-                        )
-                        showPeerQuickSheet = false
-                    }
-                )
+                    )
+                }
             }
         }
 
@@ -1169,14 +1390,166 @@ fun OmniSyncAppUI(
         }
 
         if (uiState.backpackScopeMode == BackpackScopeMode.LOCAL || uiState.localNode.isBackpackMode) {
+            val liveTelemetryPeer = activeTargetPeer?.takeIf { it.hasLiveTelemetry }
             BackpackLockOverlay(
-                batteryPercent = uiState.localNode.batteryPct,
-                temperatureCelsius = uiState.localNode.tempCelsius,
-                peerName = connectedPeers.firstOrNull()?.deviceName,
+                batteryPercent = liveTelemetryPeer?.batteryPct,
+                temperatureCelsius = liveTelemetryPeer?.tempCelsius,
+                peerName = activeTargetPeer?.customAliasName?.takeIf { it.isNotBlank() }
+                    ?: activeTargetPeer?.deviceName,
                 onExitBackpackMode = {
                     viewModel.setBackpackScopeMode(BackpackScopeMode.OFF)
                 }
             )
+        }
+
+        if (uiState.isCastReceiverFullScreenOpen) {
+            CastReceiverFullScreen(
+                castState = uiState.universalCast,
+                onAttachReceiverSurface = { surface ->
+                    viewModel.attachCastReceiverSurface(surface)
+                },
+                onClose = {
+                    viewModel.openCastReceiverFullScreen(false)
+                }
+            )
+        }
+
+        if (uiState.showRemoteHostDialog) {
+            val defaultPeerIp = activeTargetPeer?.ipAddress
+                ?: connectedPeers.firstOrNull { !it.ipAddress.isNullOrBlank() }?.ipAddress
+                ?: uiState.savedPeers.firstOrNull { !it.lastIp.isNullOrBlank() }?.lastIp
+                ?: ""
+            com.omni.syncbridge.ui.remote.RemoteHostAndConnectDialog(
+                hostState = uiState.remoteScreenHost,
+                defaultPeerIp = defaultPeerIp,
+                onStartHost = {
+                    val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                    if (mgr != null) {
+                        runCatching { remoteHostMediaProjectionLauncher.launch(mgr.createScreenCaptureIntent()) }
+                            .onFailure { viewModel.startRemoteScreenHost(null) }
+                    } else {
+                        viewModel.startRemoteScreenHost(null)
+                    }
+                },
+                onStopHost = { viewModel.stopRemoteScreenHost() },
+                onConnectToPeer = { ip, code ->
+                    viewModel.connectNativeRemoteViewer(ip, code, activeTargetPeer?.deviceName ?: ip)
+                },
+                onDismiss = { viewModel.setRemoteHostDialogVisible(false) }
+            )
+        }
+
+        if (uiState.remoteScreenViewer.isOpen) {
+            com.omni.syncbridge.ui.remote.RemoteScreenViewerScreen(
+                viewerState = uiState.remoteScreenViewer,
+                onAttachSurface = { viewModel.attachRemoteViewerSurface(it) },
+                onTap = { x, y -> viewModel.sendRemoteViewerTap(x, y) },
+                onTouch = { act, x, y -> viewModel.sendRemoteViewerTouch(act, x, y) },
+                onKey = { viewModel.sendRemoteViewerKey(it) },
+                onSendText = { viewModel.sendRemoteViewerText(it) },
+                onRequestKeyframe = { viewModel.requestRemoteViewerKeyframe() },
+                onToggleMute = { viewModel.toggleRemoteViewerMute(it) },
+                onClose = { viewModel.closeNativeRemoteViewer() }
+            )
+        }
+
+        if (uiState.showPxsDesktopStudio) {
+            com.omni.syncbridge.ui.desktop.PxsDesktopStudioScreen(
+                selectedModality = uiState.selectedPxsModality,
+                presentationState = uiState.desktopPresentation,
+                workspace = uiState.desktopWorkspace,
+                arGlassesState = uiState.arGlasses,
+                remoteHostState = uiState.remoteScreenHost,
+                onSelectModality = { viewModel.selectPxsModality(it) },
+                onWorkspaceChange = { viewModel.updateDesktopWorkspace(it) },
+                onStartCablePresentation = { viewModel.startCableDesktopPresentation(context) },
+                onStopCablePresentation = { viewModel.stopCableDesktopPresentation() },
+                onRefreshDisplays = { viewModel.refreshExternalDisplays() },
+                onOpenAnyScreenDialog = { viewModel.setRemoteHostDialogVisible(true) },
+                onScanArGlasses = { viewModel.scanArGlasses() },
+                onStartArTracking = { viewModel.startArGlassesTracking() },
+                onStopArTracking = { viewModel.stopArGlassesTracking() },
+                onRecenterAr = { viewModel.recenterArGlasses() },
+                onOpenDeveloperOptions = { viewModel.openDeveloperOptionsForDesktop(context) },
+                onRemoteTrackpadDelta = { dx, dy -> viewModel.moveDesktopTrackpadCursor(dx, dy) },
+                onRemoteTrackpadTap = { viewModel.sendDesktopTrackpadTap() },
+                onRemoteTrackpadSecondaryTap = { viewModel.sendDesktopTrackpadSecondaryTap() },
+                onRemoteTrackpadScroll = { dx, dy -> viewModel.sendDesktopTrackpadScroll(dx, dy) },
+                onRemoteTrackpadPinchZoom = { scale -> viewModel.handleDesktopTrackpadPinchZoom(scale) },
+                onRemoteTrackpadThreeFingerAction = { act -> viewModel.sendDesktopTrackpadThreeFingerAction(act) },
+                onBack = { viewModel.setPxsDesktopStudioVisible(false) }
+            )
+        }
+
+        val securityTargetPeerId = uiState.securityTrust.mitmAlertPeerId ?: uiState.securityDialogPeerId
+        if (securityTargetPeerId != null) {
+            val pinnedRec = uiState.securityTrust.pinnedPeers[securityTargetPeerId]
+            val peerDisplay = uiState.securityTrust.mitmAlertPeerName
+                ?: connectedPeers.firstOrNull { it.deviceId == securityTargetPeerId }?.deviceName
+                ?: uiState.savedPeers.firstOrNull { it.deviceId == securityTargetPeerId }?.customName
+                ?: pinnedRec?.peerName
+                ?: securityTargetPeerId
+            val mitmObserved = uiState.securityTrust.mitmAlertObservedFp.takeIf {
+                uiState.securityTrust.mitmAlertPeerId != null && it.isNotBlank()
+            }
+            com.omni.syncbridge.ui.modals.SecurityVerificationDialog(
+                peerName = peerDisplay,
+                localCertFingerprint = uiState.securityTrust.localCertFingerprintSha256,
+                peerRecord = pinnedRec,
+                isHardwareBacked = uiState.securityTrust.isHardwareKeystoreBacked,
+                mitmObservedFingerprint = mitmObserved,
+                onToggleVerified = { verified ->
+                    viewModel.togglePeerManuallyVerified(securityTargetPeerId, verified)
+                },
+                onAcceptNewKey = if (mitmObserved != null) {
+                    {
+                        viewModel.acceptChangedPeerCertificate(
+                            peerId = securityTargetPeerId,
+                            peerName = peerDisplay,
+                            newFingerprint = mitmObserved
+                        )
+                    }
+                } else null,
+                onDismiss = { viewModel.dismissMitmSecurityAlert() }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = offlineToastMessage != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 88.dp, start = 20.dp, end = 20.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.inverseSurface,
+                tonalElevation = 6.dp,
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("offline_toast_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Info,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.inverseOnSurface,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = offlineToastMessage.orEmpty(),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.inverseOnSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
@@ -1218,8 +1591,8 @@ private fun UltraSlimTopAppBar(
     TopAppBar(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
             .testTag("persistent_status_bar"),
+        windowInsets = TopAppBarDefaults.windowInsets,
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = MaterialTheme.colorScheme.surface
         ),
@@ -1240,6 +1613,7 @@ private fun UltraSlimTopAppBar(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -1249,17 +1623,12 @@ private fun UltraSlimTopAppBar(
                 val isTablet = singleOrDefaultPeer.isTablet
                 val displayName = singleOrDefaultPeer.customAliasName?.takeIf { it.isNotBlank() }
                     ?: singleOrDefaultPeer.deviceName
-                val signalPct = when {
-                    singleOrDefaultPeer.wifiSignalPercent > 0 -> singleOrDefaultPeer.wifiSignalPercent
-                    singleOrDefaultPeer.btSignalPercent > 0 -> singleOrDefaultPeer.btSignalPercent
-                    else -> 0
-                }
-                val signalSuffix = if (signalPct > 0) " · 📶$signalPct%" else ""
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier
                         .padding(end = 4.dp)
+                        .widthIn(max = 148.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .clickable { onOpenPeerQuickSheet() }
                         .testTag("connected_peer_chip")
@@ -1276,11 +1645,12 @@ private fun UltraSlimTopAppBar(
                             tint = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                         Text(
-                            text = "$displayName · ${singleOrDefaultPeer.batteryPct}% · ${String.format(Locale.US, "%.0f°C", singleOrDefaultPeer.tempCelsius)}$signalSuffix",
+                            text = displayName,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -1291,6 +1661,7 @@ private fun UltraSlimTopAppBar(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier
                         .padding(end = 4.dp)
+                        .widthIn(max = 148.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .clickable { onOpenPeerQuickSheet() }
                         .testTag("connected_peer_chip")
@@ -1307,11 +1678,13 @@ private fun UltraSlimTopAppBar(
                             tint = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                         Text(
-                            text = "${peers.size} Devices Linked",
+                            text = "${peers.size} Linked",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -1321,6 +1694,7 @@ private fun UltraSlimTopAppBar(
                     color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
                     modifier = Modifier
                         .padding(end = 4.dp)
+                        .widthIn(max = 148.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .clickable { onOpenPeerQuickSheet() }
                         .testTag("standby_peer_chip")
@@ -1339,11 +1713,12 @@ private fun UltraSlimTopAppBar(
                         val defaultPeerLabel = savedDefaultPeer.customName?.takeIf { it.isNotBlank() }
                             ?: savedDefaultPeer.deviceId
                         Text(
-                            text = "$defaultPeerLabel · Wake",
+                            text = defaultPeerLabel,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -1354,6 +1729,7 @@ private fun UltraSlimTopAppBar(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                     modifier = Modifier
                         .padding(end = 4.dp)
+                        .widthIn(max = 148.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .clickable { onOpenPeerQuickSheet() }
                         .testTag("standby_peer_chip")
@@ -1373,7 +1749,9 @@ private fun UltraSlimTopAppBar(
                             text = "Standby",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -1512,6 +1890,7 @@ private fun PeerAndBackpackQuickSheet(
     activeTransport: TransportType,
     backpackScopeMode: BackpackScopeMode,
     selectedHotspotBand: HotspotBand,
+    onClose: () -> Unit,
     onSelectDefaultPeer: (String) -> Unit,
     onWakeOrReconnectPeer: (String?) -> Unit,
     onOpenQuickShare: () -> Unit,
@@ -1526,7 +1905,8 @@ private fun PeerAndBackpackQuickSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 16.dp)
             .testTag("peer_and_backpack_quick_sheet"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -1537,59 +1917,76 @@ private fun PeerAndBackpackQuickSheet(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = primaryPeer?.deviceName
+                    text = primaryPeer?.customAliasName?.takeIf { it.isNotBlank() }
+                        ?: primaryPeer?.deviceName
                         ?: savedDefaultPeer?.customName?.takeIf { it.isNotBlank() }
                         ?: savedDefaultPeer?.deviceId
                         ?: localNode.deviceName,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = when {
-                        primaryPeer != null -> "Connected via ${transportLabel(activeTransport)}"
-                        savedDefaultPeer != null -> "Default Device Idle · Tap Wake to Reconnect"
-                        else -> "Local Device · Standby"
+                        primaryPeer != null -> "Connected · ${transportLabel(activeTransport)}"
+                        savedDefaultPeer != null -> "Offline · Saved Default"
+                        else -> "Standby"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            if (primaryPeer != null && primaryPeer.hasLiveTelemetry) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.testTag("quick_sheet_live_telemetry")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.BatteryChargingFull,
+                            contentDescription = "Peer Battery",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "${primaryPeer.batteryPct}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Thermostat,
+                            contentDescription = "Peer Temperature",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.1f°C", primaryPeer.tempCelsius),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.testTag("quick_sheet_close_button")
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.BatteryChargingFull,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "${(primaryPeer ?: localNode).batteryPct}%",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Thermostat,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.secondary
-                    )
-                    Text(
-                        text = String.format(Locale.US, "%.1f°C", (primaryPeer ?: localNode).tempCelsius),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close"
+                )
             }
         }
 
@@ -1902,8 +2299,8 @@ private fun WorkspacePaneForPeer(
         showBackButton = showBackButton,
         onBack = onBack,
         onDismissCommsNotice = { viewModel.dismissCommsCapabilityNotice() },
-        onDialNumber = { num -> viewModel.dialNumberForPeer(peerId, num, uiState.preferredOutgoingSimSlot) },
-        onSendSms = { addr, body, threadId -> viewModel.sendSmsForPeer(peerId, addr, body, threadId, uiState.preferredOutgoingSimSlot) },
+        onDialNumber = { num, simSlot -> viewModel.dialNumberForPeer(peerId, num, simSlot) },
+        onSendSms = { addr, body, threadId, simSlot -> viewModel.sendSmsForPeer(peerId, addr, body, threadId, simSlot) },
         onSelectSmsThread = { threadId, addr -> viewModel.selectSmsThreadForPeer(peerId, threadId, addr) },
         onSyncContacts = { viewModel.syncContactsForPeer(peerId) },
         onSyncCallHistory = { viewModel.syncCallHistoryForPeer(peerId) },
@@ -1944,7 +2341,7 @@ private fun WorkspacePaneForPeer(
             viewModel.clearMirroredNotificationsForPeer(peerId)
         },
         onConnectBluetooth = {
-            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT) {
+            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
                 viewModel.connectSavedOrScannedPeer(peerId)
             }
         },
@@ -1988,7 +2385,11 @@ private fun WorkspacePaneForPeer(
                     walkieMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             }
-        }
+        },
+        isPeerSecurityVerified = uiState.securityTrust.pinnedPeers[peerId]?.isManuallyVerified == true,
+        onOpenSecurityVerification = { viewModel.openSecurityVerificationDialog(peerId) },
+        onOpenRemoteScreenDialog = { viewModel.setRemoteHostDialogVisible(true) },
+        onOpenPxsDesktopStudio = { viewModel.setPxsDesktopStudioVisible(true) }
     )
 }
 

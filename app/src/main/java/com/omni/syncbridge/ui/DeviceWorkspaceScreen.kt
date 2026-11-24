@@ -54,8 +54,8 @@ fun DeviceWorkspaceScreen(
     showBackButton: Boolean = true,
     onBack: () -> Unit,
     onDismissCommsNotice: () -> Unit,
-    onDialNumber: (String) -> Unit,
-    onSendSms: (String, String, Long?) -> Unit,
+    onDialNumber: (String, Int) -> Unit,
+    onSendSms: (String, String, Long?, Int) -> Unit,
     onSelectSmsThread: (Long, String?) -> Unit,
     onSyncContacts: () -> Unit,
     onSyncCallHistory: () -> Unit,
@@ -95,16 +95,18 @@ fun DeviceWorkspaceScreen(
     onOpenSettingsForNotifApps: () -> Unit,
     onCheckScopePermissions: (PreConnectScope, () -> Unit) -> Unit = { _, action -> action() },
     walkieTalkieState: com.omni.syncbridge.audio.WalkieTalkieUiState = com.omni.syncbridge.audio.WalkieTalkieUiState(),
-    onToggleWalkieTalkie: () -> Unit = {}
+    onToggleWalkieTalkie: () -> Unit = {},
+    isPeerSecurityVerified: Boolean = false,
+    onOpenSecurityVerification: () -> Unit = {},
+    onOpenRemoteScreenDialog: () -> Unit = {},
+    onOpenPxsDesktopStudio: () -> Unit = {}
 ) {
     // 0 = Notifications, 1 = Calls, 2 = SMS, 3 = Files
     var selectedSubTab by remember { mutableIntStateOf(0) }
     var showDeviceSettings by remember { mutableStateOf(false) }
 
     val hasSimCard = peer?.hasSimCard ?: savedPeer?.hasSimCard ?: true
-    val peerSdkVersion = peer?.capabilities?.androidSdkVersion
-        ?: savedPeer?.androidSdkVersion
-        ?: 26
+    val peerSdkVersion: Int? = peer?.takeIf { it.hasLiveTelemetry }?.capabilities?.androidSdkVersion?.takeIf { it > 0 }
     val simSlotLabels = peer?.capabilities?.simSlotLabels?.ifEmpty { savedPeer?.simSlotLabels.orEmpty() }.orEmpty()
     val displayName = peer?.customAliasName?.takeIf { it.isNotBlank() }
         ?: savedPeer?.customName?.takeIf { it.isNotBlank() }
@@ -154,13 +156,20 @@ fun DeviceWorkspaceScreen(
                 onToggleSettingsClick = { showDeviceSettings = !showDeviceSettings },
                 peerId = peerId,
                 walkieTalkieState = walkieTalkieState,
-                onToggleWalkieTalkie = onToggleWalkieTalkie
+                onToggleWalkieTalkie = onToggleWalkieTalkie,
+                isPeerSecurityVerified = isPeerSecurityVerified,
+                onOpenSecurityVerification = onOpenSecurityVerification,
+                onOpenRemoteScreenDialog = onOpenRemoteScreenDialog,
+                onOpenPxsDesktopStudio = onOpenPxsDesktopStudio
             )
         },
         bottomBar = {
             if (!showDeviceSettings) {
                 NavigationBar(
-                    modifier = Modifier.testTag("workspace_subtab_bar"),
+                    modifier = Modifier
+                        .navigationBarsPadding()
+                        .testTag("workspace_subtab_bar"),
+                    windowInsets = WindowInsets(0, 0, 0, 0),
                     tonalElevation = 4.dp
                 ) {
                     NavigationBarItem(
@@ -345,7 +354,7 @@ private fun PersistentDeviceTopHeader(
     peer: PeerDeviceState?,
     savedPeer: SavedPeerRecord? = null,
     hasSimCard: Boolean,
-    peerSdkVersion: Int,
+    peerSdkVersion: Int?,
     isHotspotActive: Boolean = false,
     showBackButton: Boolean,
     showDeviceSettings: Boolean,
@@ -354,18 +363,18 @@ private fun PersistentDeviceTopHeader(
     onToggleSettingsClick: () -> Unit,
     peerId: String = "",
     walkieTalkieState: com.omni.syncbridge.audio.WalkieTalkieUiState = com.omni.syncbridge.audio.WalkieTalkieUiState(),
-    onToggleWalkieTalkie: () -> Unit = {}
+    onToggleWalkieTalkie: () -> Unit = {},
+    isPeerSecurityVerified: Boolean = false,
+    onOpenSecurityVerification: () -> Unit = {},
+    onOpenRemoteScreenDialog: () -> Unit = {},
+    onOpenPxsDesktopStudio: () -> Unit = {}
 ) {
     val isWalkieActiveHere = walkieTalkieState.isActive &&
         (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
     val isPeerTalkingHere = walkieTalkieState.isPeerTransmitting &&
         (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
     val activeTransport = peer?.activeTransport ?: TransportType.NONE
-    val wifiPct = peer?.wifiSignalPercent ?: 0
-    val cellBars = peer?.cellularSignalBars ?: 0
-    val btPct = peer?.btSignalPercent ?: 0
-    val batteryPct = peer?.batteryPct ?: 100
-    val isLegacyAndroid8Or9 = peerSdkVersion in 24..28
+    val isLegacyAndroid8Or9 = peerSdkVersion != null && peerSdkVersion in 24..28
     val peerRole = peer?.topologyMode ?: savedPeer?.topologyMode ?: if (hasSimCard) TopologyMode.HOST else TopologyMode.RECEIVER
     val peerRoleLabel = if (peerRole == TopologyMode.RECEIVER) "Receiver" else "Host"
 
@@ -376,7 +385,11 @@ private fun PersistentDeviceTopHeader(
             .fillMaxWidth()
             .testTag("workspace_persistent_header")
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -432,7 +445,7 @@ private fun PersistentDeviceTopHeader(
 
                     Spacer(modifier = Modifier.height(4.dp))
 
-                    // Responsive FlowRow so tablet split-pane and phone headers never clip!
+                    // Responsive FlowRow: strict zero fake telemetry when offline or before live heartbeat
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -440,39 +453,45 @@ private fun PersistentDeviceTopHeader(
                     ) {
                         TelemetryBadge(peerRoleLabel)
 
-                        val linkLabel = when (activeTransport) {
-                            TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
-                            TransportType.HOTSPOT_AP -> "Hotspot AP"
-                            TransportType.LAN_MDNS -> "Wi-Fi $wifiPct%"
-                            TransportType.BLUETOOTH_RFCOMM -> "BT $btPct%"
-                            else -> "Saved Offline"
-                        }
-                        TelemetryBadge(linkLabel)
-
-                        if (hasSimCard) {
-                            TelemetryBadge("SIM ${cellBars}/4")
+                        if (peer == null) {
+                            TelemetryBadge("Saved Offline")
                         } else {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier.testTag("no_sim_device_badge")
-                            ) {
-                                Text(
-                                    text = "Wi-Fi Only",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
+                            val linkLabel = when (activeTransport) {
+                                TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
+                                TransportType.HOTSPOT_AP -> "Hotspot AP"
+                                TransportType.LAN_MDNS -> if (peer.hasLiveTelemetry) "Wi-Fi ${peer.wifiSignalPercent}%" else "Wi-Fi"
+                                TransportType.BLUETOOTH_RFCOMM -> if (peer.hasLiveTelemetry) "BT ${peer.btSignalPercent}%" else "Bluetooth"
+                                else -> "Connected"
                             }
-                        }
+                            TelemetryBadge(linkLabel)
 
-                        TelemetryBadge("🔋 $batteryPct%")
-                        if (peer != null && peer.tempCelsius > 0f) {
-                            TelemetryBadge(String.format(Locale.US, "🌡 %.0f°C", peer.tempCelsius))
-                        }
+                            if (peer.hasLiveTelemetry) {
+                                if (hasSimCard) {
+                                    TelemetryBadge("SIM ${peer.cellularSignalBars}/4")
+                                } else {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.testTag("no_sim_device_badge")
+                                    ) {
+                                        Text(
+                                            text = "Wi-Fi Only",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
 
-                        if (isLegacyAndroid8Or9) {
-                            TelemetryBadge("Android ${if (peerSdkVersion <= 27) "8" else "9"}")
+                                TelemetryBadge("🔋 ${peer.batteryPct}%")
+                                if (peer.tempCelsius > 0f) {
+                                    TelemetryBadge(String.format(Locale.US, "🌡 %.0f°C", peer.tempCelsius))
+                                }
+
+                                if (isLegacyAndroid8Or9 && peerSdkVersion != null) {
+                                    TelemetryBadge("Android ${if (peerSdkVersion <= 27) "8" else "9"}")
+                                }
+                            }
                         }
                     }
                 }
@@ -500,6 +519,39 @@ private fun PersistentDeviceTopHeader(
                         imageVector = Icons.Default.WifiTethering,
                         contentDescription = "Remote Hotspot & Internet Share",
                         tint = if (isHotspotActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenRemoteScreenDialog,
+                    modifier = Modifier.testTag("workspace_remote_screen_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CastConnected,
+                        contentDescription = "Remote Screen Control",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenPxsDesktopStudio,
+                    modifier = Modifier.testTag("workspace_pxs_desktop_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DesktopWindows,
+                        contentDescription = "PXS Desktop",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenSecurityVerification,
+                    modifier = Modifier.testTag("workspace_verify_security_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.VerifiedUser,
+                        contentDescription = "Verify Safety Number",
+                        tint = if (isPeerSecurityVerified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -826,7 +878,7 @@ private fun PerDeviceSettingsPage(
     savedPeer: SavedPeerRecord?,
     isHubRole: Boolean,
     topologyMode: TopologyMode,
-    peerSdkVersion: Int,
+    peerSdkVersion: Int?,
     health: TransportHealthState,
     hotspotState: HotspotWakeState,
     allowHotspotPasswordSharing: Boolean,
@@ -852,11 +904,11 @@ private fun PerDeviceSettingsPage(
     var renameText by remember(displayName) { mutableStateOf(displayName) }
     var showRenameInput by remember { mutableStateOf(false) }
 
-    val activeTransport = peer?.activeTransport ?: TransportType.BLUETOOTH_RFCOMM
+    val activeTransport = peer?.activeTransport ?: TransportType.NONE
     val supports5Ghz = peer?.capabilities?.supports5Ghz ?: true
-    val isAndroid8Or9 = peerSdkVersion in 24..28
+    val isAndroid8Or9 = peerSdkVersion != null && peerSdkVersion in 24..28
     val peerRole = peer?.topologyMode ?: savedPeer?.topologyMode ?: if (peer?.hasSimCard != false) TopologyMode.HOST else TopologyMode.RECEIVER
-    val peerRoleText = if (peerRole == TopologyMode.RECEIVER) "Receiver (Companion)" else "Host (Shares SIM & Files)"
+    val peerRoleText = if (peerRole == TopologyMode.RECEIVER) "Receiver" else "Host"
     val localEffectiveRole = if (topologyMode == TopologyMode.SIMULTANEOUS) {
         if (isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
     } else {
@@ -870,11 +922,12 @@ private fun PerDeviceSettingsPage(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
             .padding(16.dp)
             .testTag("per_device_settings_screen"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Card 1: Connection Speed, Role & Link Mode (With Keep-BT-Standby Switch Integrated!)
+        // Connection & Link Mode
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp)
@@ -884,21 +937,20 @@ private fun PerDeviceSettingsPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "1. Connection Speed, Role & Link Mode",
+                    text = "Connection & Link Mode",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Active Link: ${activeTransport.name} · Connected Device Role: $peerRoleText",
+                    text = if (peer == null) {
+                        "Status: Offline · Role: $peerRoleText"
+                    } else {
+                        "Active Link: ${activeTransport.name} · Role: $peerRoleText"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )
 
-                Text(
-                    text = "This Device Role Configuration",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -906,7 +958,7 @@ private fun PerDeviceSettingsPage(
                     FilterChip(
                         selected = localEffectiveRole == TopologyMode.HOST,
                         onClick = { onSetTopologyMode(TopologyMode.HOST) },
-                        label = { Text("Host (SIM & Files)", maxLines = 1) },
+                        label = { Text("Host", maxLines = 1, softWrap = false) },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("workspace_role_host_chip")
@@ -914,7 +966,7 @@ private fun PerDeviceSettingsPage(
                     FilterChip(
                         selected = localEffectiveRole == TopologyMode.RECEIVER,
                         onClick = { onSetTopologyMode(TopologyMode.RECEIVER) },
-                        label = { Text("Receiver (Companion)", maxLines = 1) },
+                        label = { Text("Receiver", maxLines = 1, softWrap = false) },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("workspace_role_receiver_chip")
@@ -930,7 +982,7 @@ private fun PerDeviceSettingsPage(
                     FilterChip(
                         selected = activeTransport == TransportType.BLUETOOTH_RFCOMM,
                         onClick = onConnectBluetooth,
-                        label = { Text("Bluetooth", maxLines = 1) },
+                        label = { Text("Bluetooth", maxLines = 1, softWrap = false) },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("tier_bt_button")
@@ -938,7 +990,7 @@ private fun PerDeviceSettingsPage(
                     FilterChip(
                         selected = activeTransport == TransportType.WIFI_DIRECT,
                         onClick = onEscalateWifiDirect,
-                        label = { Text("Wi-Fi Direct", maxLines = 1) },
+                        label = { Text("Wi-Fi Direct", maxLines = 1, softWrap = false) },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("tier_wifidirect_button")
@@ -948,7 +1000,7 @@ private fun PerDeviceSettingsPage(
                         onClick = {
                             onEscalateHotspot(if (supports5Ghz) HotspotBand.BAND_5GHZ else HotspotBand.BAND_2_4GHZ)
                         },
-                        label = { Text("Hotspot AP", maxLines = 1) },
+                        label = { Text("Hotspot AP", maxLines = 1, softWrap = false) },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("tier_hotspot_button")
@@ -962,18 +1014,12 @@ private fun PerDeviceSettingsPage(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Keep Bluetooth Standby Link Active on Wi-Fi",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Instant fallback if Wi-Fi Direct or Hotspot disconnects",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "Keep Bluetooth Standby on Wi-Fi",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
                     Switch(
                         checked = btEnabledWhileWifi,
                         onCheckedChange = { enabled ->
@@ -986,7 +1032,7 @@ private fun PerDeviceSettingsPage(
             }
         }
 
-        // Card 2: Remote Hotspot & Internet Sharing
+        // Remote Hotspot & Internet Sharing
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp)
@@ -1004,17 +1050,11 @@ private fun PerDeviceSettingsPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "2. Remote Hotspot & Internet Sharing",
+                    text = "Remote Hotspot & Internet",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                Text(
-                    text = "Wakes hotspot and activates SyncBridge Internet Proxy (:45458) so this device shares mobile data or Wi-Fi.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
 
-                // Only show band selector if the peer supports 5 GHz (Per-device capability gating!)
                 if (supports5Ghz) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1022,7 +1062,7 @@ private fun PerDeviceSettingsPage(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Hotspot Frequency Band",
+                            text = "Hotspot Band",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1032,7 +1072,7 @@ private fun PerDeviceSettingsPage(
                                 shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier.testTag("hotspot_band_popup_button")
                             ) {
-                                Text(chosenBand.label, fontWeight = FontWeight.Bold)
+                                Text(chosenBand.label, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Icon(Icons.Default.ArrowDropDown, contentDescription = null)
                             }
@@ -1052,23 +1092,19 @@ private fun PerDeviceSettingsPage(
                             }
                         }
                     }
-                } else {
-                    Text(
-                        text = "Band auto-locked to 2.4 GHz for compatibility with this device's Wi-Fi radio.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
                 }
 
                 Button(
                     onClick = { onEscalateHotspot(chosenBand) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("turn_on_host_hotspot_button")
+                        .height(48.dp)
+                        .testTag("turn_on_host_hotspot_button"),
+                    shape = RoundedCornerShape(999.dp)
                 ) {
-                    Icon(Icons.Default.WifiTethering, contentDescription = null)
+                    Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Turn On Remote Hotspot & Share Internet")
+                    Text("Turn On Hotspot", maxLines = 1, softWrap = false)
                 }
 
                 if (missingSavedPassword) {
@@ -1076,11 +1112,13 @@ private fun PerDeviceSettingsPage(
                         onClick = onAskHostHotspotPassword,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("ask_hotspot_password_button")
+                            .height(48.dp)
+                            .testTag("ask_hotspot_password_button"),
+                        shape = RoundedCornerShape(999.dp)
                     ) {
-                        Icon(Icons.Default.Key, contentDescription = null)
+                        Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Ask Host for Hotspot Password & Auto-Connect")
+                        Text("Request Password", maxLines = 1, softWrap = false)
                     }
                 }
 
@@ -1090,13 +1128,12 @@ private fun PerDeviceSettingsPage(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Allow Hotspot Password Sharing with Connected Devices",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                        Text(
+                            text = "Share Hotspot Password",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
                         Switch(
                             checked = allowHotspotPasswordSharing,
                             onCheckedChange = onSetAllowHotspotPasswordSharing,
@@ -1107,7 +1144,7 @@ private fun PerDeviceSettingsPage(
             }
         }
 
-        // Card 3: Per-Device OS Compatibility & Feature Controls (Android 8 vs Android 10+ Gating + Answer 1 Studio Control)
+        // Feature Controls
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp)
@@ -1122,53 +1159,38 @@ private fun PerDeviceSettingsPage(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "3. OS Compatibility & Feature Controls",
+                        text = "Feature Controls",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (isAndroid8Or9) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer
-                    ) {
-                        Text(
-                            text = if (isAndroid8Or9) "Android 8/9 Mode" else "Android 10+ Full",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isAndroid8Or9) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
+                    if (peer != null && peerSdkVersion != null) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isAndroid8Or9) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = if (isAndroid8Or9) "Android 8/9" else "Android 10+",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isAndroid8Or9) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
 
-                Text(
-                    text = if (isAndroid8Or9) {
-                        "Non-root Android 8/9 mode active for $displayName: Silent Wi-Fi auto-join, Notification Call Answer/Hangup, Live Mic, File Server & receiving Studio streams are all supported. (System Audio capture from this device is hidden because Android 8/9 requires Android 10+)."
-                    } else {
-                        "All Android 10+ features (including System Audio Capture, Fast QR Wi-Fi Direct, Calls, SMS/OTP, and File Streaming) are supported for this connection."
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                // Answer 1: Host tracks whether Secondary Receiver devices are allowed to start broadcasts in Studio
                 if (topologyMode == TopologyMode.HOST || isHubRole) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Allow Receiver Devices to Start Studio Broadcasts",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "When OFF, Receiver devices stay in Listener-Only speaker mode",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = "Allow Receiver Broadcasts",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
                         Switch(
                             checked = allowReceiverStudioBroadcast,
                             onCheckedChange = onSetAllowReceiverStudioBroadcast,
@@ -1182,18 +1204,12 @@ private fun PerDeviceSettingsPage(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Backpack Silent Lock on This Device",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Silences ringtones and locks touchscreen with OLED wake guard",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "Backpack Silent Lock",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
                     Switch(
                         checked = remoteBackpackLocked,
                         onCheckedChange = { enabled ->
@@ -1206,7 +1222,7 @@ private fun PerDeviceSettingsPage(
             }
         }
 
-        // Card 4: Device Identity & Saved Memory Actions
+        // Device Identity & Actions
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp)
@@ -1216,7 +1232,7 @@ private fun PerDeviceSettingsPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "4. Device Identity & Memory Actions",
+                    text = "Device Identity",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -1227,24 +1243,32 @@ private fun PerDeviceSettingsPage(
                 ) {
                     FilledTonalButton(
                         onClick = onMakeDefaultPeer,
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .height(48.dp)
                             .testTag("device_action_make_default")
                     ) {
-                        Icon(Icons.Default.Star, contentDescription = null)
+                        Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (peer?.isDefaultPeer == true) "Default Device" else "Make Default")
+                        Text(
+                            text = if (peer?.isDefaultPeer == true) "Default" else "Make Default",
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
 
                     OutlinedButton(
                         onClick = { showRenameInput = !showRenameInput },
+                        shape = RoundedCornerShape(999.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .height(48.dp)
                             .testTag("device_action_rename")
                     ) {
-                        Icon(Icons.Default.Edit, contentDescription = null)
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Rename")
+                        Text("Rename", maxLines = 1, softWrap = false)
                     }
                 }
 
@@ -1259,7 +1283,7 @@ private fun PerDeviceSettingsPage(
                             onValueChange = { renameText = it },
                             label = { Text("Device Alias") },
                             singleLine = true,
-                            shape = RoundedCornerShape(20.dp),
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("device_rename_input")
@@ -1271,34 +1295,44 @@ private fun PerDeviceSettingsPage(
                                     showRenameInput = false
                                 }
                             },
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.testTag("device_rename_save_button")
                         ) {
-                            Text("Save")
+                            Text("Save", maxLines = 1, softWrap = false)
                         }
                     }
                 }
 
-                OutlinedButton(
-                    onClick = onDisconnectKeepSaved,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("device_action_disconnect_keep_saved")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.LinkOff, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Disconnect (Keep Saved for Offline Queue)")
-                }
+                    OutlinedButton(
+                        onClick = onDisconnectKeepSaved,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("device_action_disconnect_keep_saved")
+                    ) {
+                        Icon(Icons.Default.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Disconnect", maxLines = 1, softWrap = false)
+                    }
 
-                Button(
-                    onClick = onRemovePeerPermanently,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("device_action_remove_permanently")
-                ) {
-                    Icon(Icons.Default.DeleteForever, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Remove Device Permanently")
+                    Button(
+                        onClick = onRemovePeerPermanently,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("device_action_remove_permanently")
+                    ) {
+                        Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Remove", maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }

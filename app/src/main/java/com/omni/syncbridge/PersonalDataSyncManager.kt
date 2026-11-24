@@ -1551,6 +1551,9 @@ class PersonalDataSyncManager(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val localOnlyExtras = android.os.Bundle().apply {
+            putBoolean("syncbridge_mirrored_local_only", true)
+        }
         val notification = NotificationCompat.Builder(context, OTP_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentTitle("OTP ${otp.code} • ${otp.sender}")
@@ -1558,6 +1561,8 @@ class PersonalDataSyncManager(
             .setStyle(NotificationCompat.BigTextStyle().bigText(otp.rawMessage))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setLocalOnly(true)
+            .addExtras(localOnlyExtras)
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
             .addAction(

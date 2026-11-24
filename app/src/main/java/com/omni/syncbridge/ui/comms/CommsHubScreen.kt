@@ -2,9 +2,7 @@ package com.omni.syncbridge.ui.comms
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Message
@@ -44,8 +42,8 @@ fun CommsHubScreen(
     workspaceMode: CommsWorkspaceMode = CommsWorkspaceMode.ALL,
     dismissedCapabilityNotice: Boolean = true,
     onDismissCapabilityNotice: () -> Unit = {},
-    onDialNumber: (String) -> Unit,
-    onSendSms: (String, String, Long?) -> Unit,
+    onDialNumber: (number: String, simSlotIndex: Int) -> Unit,
+    onSendSms: (address: String, body: String, threadId: Long?, simSlotIndex: Int) -> Unit,
     onSelectSmsThread: (Long, String?) -> Unit = { _, _ -> },
     onSyncContacts: () -> Unit,
     onSyncCallHistory: () -> Unit,
@@ -59,7 +57,12 @@ fun CommsHubScreen(
     simSlotLabels: List<String> = emptyList(),
     selectedSimSlotIndex: Int = -1,
     onSelectSimSlotIndex: (Int) -> Unit = {},
-    onSelectCommsSource: (CommsSourceTarget) -> Unit = {}
+    onSelectCommsSource: (CommsSourceTarget) -> Unit = {},
+    meshState: com.omni.syncbridge.mesh.OfflineMeshUiState = com.omni.syncbridge.mesh.OfflineMeshUiState(),
+    onSendMeshMessage: (String, String) -> Unit = { _, _ -> },
+    onMeshTypingChanged: (Boolean) -> Unit = {},
+    onSendMeshVoiceMarker: (String) -> Unit = {},
+    onPlayMeshVoiceClip: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val config = LocalConfiguration.current
@@ -94,7 +97,7 @@ fun CommsHubScreen(
         if (selectedSimSlotIndex == -1 && simSlotLabels.size >= 2) {
             pendingSimPromptDialNumber = clean
         } else {
-            onDialNumber(clean)
+            onDialNumber(clean, selectedSimSlotIndex)
         }
     }
 
@@ -103,7 +106,7 @@ fun CommsHubScreen(
         if (selectedSimSlotIndex == -1 && simSlotLabels.size >= 2) {
             pendingSimPromptSms = Triple(addr, body, tid)
         } else {
-            onSendSms(addr, body, tid)
+            onSendSms(addr, body, tid, selectedSimSlotIndex)
         }
     }
 
@@ -147,54 +150,6 @@ fun CommsHubScreen(
                             Text("🔗 $peerName", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 6.dp))
                         }
                     }
-                }
-            }
-
-            // Dual-SIM Selector Pill Bar ([Ask SIM] [SIM 1] [SIM 2])
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .testTag("dual_sim_selector_row"),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SimCard,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "Outgoing SIM:",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = selectedSimSlotIndex == -1,
-                        onClick = { onSelectSimSlotIndex(-1) },
-                        label = { Text("Ask / Auto", style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.height(28.dp).testTag("sim_slot_ask_chip")
-                    )
-                    FilterChip(
-                        selected = selectedSimSlotIndex == 0,
-                        onClick = { onSelectSimSlotIndex(0) },
-                        label = { Text(effectiveSimLabels.getOrElse(0) { "SIM 1" }, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
-                        modifier = Modifier.height(28.dp).testTag("sim_slot_0_chip")
-                    )
-                    FilterChip(
-                        selected = selectedSimSlotIndex == 1,
-                        onClick = { onSelectSimSlotIndex(1) },
-                        label = { Text(effectiveSimLabels.getOrElse(1) { "SIM 2" }, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
-                        modifier = Modifier.height(28.dp).testTag("sim_slot_1_chip")
-                    )
                 }
             }
 
@@ -242,41 +197,118 @@ fun CommsHubScreen(
                 }
             }
 
-            // Filter Pills Row
+            // Equal-Weight Segmented Navigation Row ([Recents] [Contacts] [Messages])
             if (isTabletLayout || activeChatAddress == null || selectedSection != 2) {
-                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Row(modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (workspaceMode != CommsWorkspaceMode.SMS_ONLY) {
-                            FilterChip(selected = selectedSection == 0, onClick = { selectedSection = 0 }, label = { Text("Recents") }, leadingIcon = { Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp)) }, modifier = Modifier.testTag("comms_subtab_0"))
-                            FilterChip(selected = selectedSection == 1, onClick = { selectedSection = 1 }, label = { Text("Contacts") }, leadingIcon = { Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp)) }, modifier = Modifier.testTag("comms_subtab_1"))
-                        }
-                        if (workspaceMode != CommsWorkspaceMode.CALLS_ONLY) {
-                            FilterChip(selected = selectedSection == 2, onClick = { selectedSection = 2 }, label = { Text(if (workspaceMode == CommsWorkspaceMode.SMS_ONLY) "2-Way SMS & OTP Threads" else "Messages") }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.Message, contentDescription = null, modifier = Modifier.size(16.dp)) }, modifier = Modifier.testTag("comms_subtab_2"))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (workspaceMode != CommsWorkspaceMode.SMS_ONLY) {
+                                CommsSegmentButton(
+                                    label = "Recents",
+                                    icon = Icons.Default.History,
+                                    selected = selectedSection == 0,
+                                    onClick = { selectedSection = 0 },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("comms_subtab_0")
+                                )
+                                CommsSegmentButton(
+                                    label = "Contacts",
+                                    icon = Icons.Default.Person,
+                                    selected = selectedSection == 1,
+                                    onClick = { selectedSection = 1 },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("comms_subtab_1")
+                                )
+                            }
+                            if (workspaceMode != CommsWorkspaceMode.CALLS_ONLY) {
+                                CommsSegmentButton(
+                                    label = if (workspaceMode == CommsWorkspaceMode.SMS_ONLY) "SMS & OTP" else "Messages",
+                                    icon = Icons.AutoMirrored.Filled.Message,
+                                    selected = selectedSection == 2,
+                                    onClick = { selectedSection = 2 },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("comms_subtab_2")
+                                )
+                                CommsSegmentButton(
+                                    label = "Mesh",
+                                    icon = Icons.Default.Lock,
+                                    selected = selectedSection == 3,
+                                    onClick = { selectedSection = 3 },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("comms_subtab_3")
+                                )
+                            }
                         }
                     }
-                    IconButton(onClick = { when (selectedSection) { 0 -> onSyncCallHistory(); 1 -> onSyncContacts(); 2 -> onSyncSmsThreads() } }, modifier = Modifier.testTag("comms_sync_refresh_button")) {
-                        Icon(Icons.Default.Sync, contentDescription = "Sync Now", tint = MaterialTheme.colorScheme.primary)
+                    IconButton(
+                        onClick = {
+                            when (selectedSection) {
+                                0 -> onSyncCallHistory()
+                                1 -> onSyncContacts()
+                                2 -> onSyncSmsThreads()
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("comms_sync_refresh_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = "Sync Now",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }
 
             // Main Content
             if (isTabletLayout) {
-                Row(modifier = Modifier.fillMaxSize().testTag("tablet_comms_split_pane")) {
-                    Box(modifier = Modifier.fillMaxHeight().weight(0.42f)) {
-                        when (selectedSection) {
-                            0 -> RecentsListView(callLogs = personalData.callHistory, hasMore = personalData.hasMoreCallHistory, expandedCallLogId = expandedCallLogId, onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> if (workspaceMode == CommsWorkspaceMode.CALLS_ONLY && onSwitchToSmsTab != null) { onSwitchToSmsTab() } else { selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name ?: t?.contactName; onSelectSmsThread(activeChatThreadId ?: 0L, num) } }, onCopyNumber = { copyToClipboard(context, "Phone Number", it) }, onSyncCallHistory = onSyncCallHistory, onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) })
-                            1 -> ContactsListView(contacts = personalData.contacts, hasMore = personalData.hasMoreContacts, peerName = peerName, searchQuery = contactSearchQuery, onSearchQueryChange = { contactSearchQuery = it }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name; onSelectSmsThread(activeChatThreadId ?: 0L, num) }, onSyncContacts = onSyncContacts, onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) })
-                            2 -> SmsThreadsListView(smsThreads = personalData.smsThreads, hasMore = personalData.hasMoreSmsThreads, activeChatAddress = activeChatAddress, onSelectThread = { t -> activeChatThreadId = t.threadId; activeChatAddress = t.address; activeChatName = t.contactName; onSelectSmsThread(t.threadId, t.address) }, onSyncSmsThreads = onSyncSmsThreads, onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) })
+                if (selectedSection == 3) {
+                    OfflineMeshChatView(
+                        meshState = meshState,
+                        onSendMessage = onSendMeshMessage,
+                        onTypingChanged = onMeshTypingChanged,
+                        onSendVoiceNoteMarker = onSendMeshVoiceMarker,
+                        onPlayVoiceClip = onPlayMeshVoiceClip,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Row(modifier = Modifier.fillMaxSize().testTag("tablet_comms_split_pane")) {
+                        Box(modifier = Modifier.fillMaxHeight().weight(0.42f)) {
+                            when (selectedSection) {
+                                0 -> RecentsListView(callLogs = personalData.callHistory, hasMore = personalData.hasMoreCallHistory, expandedCallLogId = expandedCallLogId, onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> if (workspaceMode == CommsWorkspaceMode.CALLS_ONLY && onSwitchToSmsTab != null) { onSwitchToSmsTab() } else { selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name ?: t?.contactName; onSelectSmsThread(activeChatThreadId ?: 0L, num) } }, onCopyNumber = { copyToClipboard(context, "Phone Number", it) }, onSyncCallHistory = onSyncCallHistory, onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) })
+                                1 -> ContactsListView(contacts = personalData.contacts, hasMore = personalData.hasMoreContacts, peerName = peerName, searchQuery = contactSearchQuery, onSearchQueryChange = { contactSearchQuery = it }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name; onSelectSmsThread(activeChatThreadId ?: 0L, num) }, onSyncContacts = onSyncContacts, onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) })
+                                2 -> SmsThreadsListView(smsThreads = personalData.smsThreads, hasMore = personalData.hasMoreSmsThreads, activeChatAddress = activeChatAddress, onSelectThread = { t -> activeChatThreadId = t.threadId; activeChatAddress = t.address; activeChatName = t.contactName; onSelectSmsThread(t.threadId, t.address) }, onSyncSmsThreads = onSyncSmsThreads, onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) })
+                            }
                         }
-                    }
-                    VerticalDivider()
-                    Box(modifier = Modifier.fillMaxHeight().weight(0.58f)) {
-                        if (selectedSection == 2 && activeChatAddress != null) {
-                            val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
-                            DrillDownSmsChatThreadView(address = activeChatAddress!!, senderName = activeChatName, messages = messages, draftBody = smsDraftBody, onDraftChange = { smsDraftBody = it }, onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } }, onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) }, onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null }, showBackButton = false, onCopyOtp = onCopyOtp)
-                        } else {
-                            NativeT9DialpadView(dialInput = dialInput, contacts = personalData.contacts, peerName = peerName, onDialInputChange = { dialInput = it }, onCallPressed = { if (dialInput.isNotBlank()) triggerDialWithSimCheck(dialInput) })
+                        VerticalDivider()
+                        Box(modifier = Modifier.fillMaxHeight().weight(0.58f)) {
+                            if (selectedSection == 2 && activeChatAddress != null) {
+                                val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
+                                DrillDownSmsChatThreadView(address = activeChatAddress!!, senderName = activeChatName, messages = messages, draftBody = smsDraftBody, onDraftChange = { smsDraftBody = it }, onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } }, onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) }, onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null }, showBackButton = false, onCopyOtp = onCopyOtp)
+                            } else {
+                                NativeT9DialpadView(dialInput = dialInput, contacts = personalData.contacts, peerName = peerName, onDialInputChange = { dialInput = it }, onCallPressed = { if (dialInput.isNotBlank()) triggerDialWithSimCheck(dialInput) })
+                            }
                         }
                     }
                 }
@@ -291,6 +323,16 @@ fun CommsHubScreen(
                         } else {
                             SmsThreadsListView(smsThreads = personalData.smsThreads, hasMore = personalData.hasMoreSmsThreads, activeChatAddress = null, onSelectThread = { t -> activeChatThreadId = t.threadId; activeChatAddress = t.address; activeChatName = t.contactName; onSelectSmsThread(t.threadId, t.address) }, onSyncSmsThreads = onSyncSmsThreads, onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) })
                         }
+                    }
+                    3 -> {
+                        OfflineMeshChatView(
+                            meshState = meshState,
+                            onSendMessage = onSendMeshMessage,
+                            onTypingChanged = onMeshTypingChanged,
+                            onSendVoiceNoteMarker = onSendMeshVoiceMarker,
+                            onPlayVoiceClip = onPlayMeshVoiceClip,
+                            modifier = Modifier.fillMaxSize()
+                        )
                     }
                 }
             }
@@ -362,8 +404,8 @@ fun CommsHubScreen(
                         Button(
                             onClick = {
                                 onSelectSimSlotIndex(0)
-                                pendingSimPromptDialNumber?.let { onDialNumber(it) }
-                                pendingSimPromptSms?.let { (addr, body, tid) -> onSendSms(addr, body, tid) }
+                                pendingSimPromptDialNumber?.let { onDialNumber(it, 0) }
+                                pendingSimPromptSms?.let { (addr, body, tid) -> onSendSms(addr, body, tid, 0) }
                                 pendingSimPromptDialNumber = null
                                 pendingSimPromptSms = null
                             },
@@ -371,13 +413,13 @@ fun CommsHubScreen(
                         ) {
                             Icon(Icons.Default.SimCard, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(effectiveSimLabels.getOrElse(0) { "SIM 1" })
+                            Text(effectiveSimLabels.getOrElse(0) { "SIM 1" }, maxLines = 1, softWrap = false)
                         }
                         FilledTonalButton(
                             onClick = {
                                 onSelectSimSlotIndex(1)
-                                pendingSimPromptDialNumber?.let { onDialNumber(it) }
-                                pendingSimPromptSms?.let { (addr, body, tid) -> onSendSms(addr, body, tid) }
+                                pendingSimPromptDialNumber?.let { onDialNumber(it, 1) }
+                                pendingSimPromptSms?.let { (addr, body, tid) -> onSendSms(addr, body, tid, 1) }
                                 pendingSimPromptDialNumber = null
                                 pendingSimPromptSms = null
                             },
@@ -385,7 +427,7 @@ fun CommsHubScreen(
                         ) {
                             Icon(Icons.Default.SimCard, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(effectiveSimLabels.getOrElse(1) { "SIM 2" })
+                            Text(effectiveSimLabels.getOrElse(1) { "SIM 2" }, maxLines = 1, softWrap = false)
                         }
                     }
                 },
@@ -400,6 +442,46 @@ fun CommsHubScreen(
                         Text("Cancel")
                     }
                 }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CommsSegmentButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(9.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.heightIn(min = 38.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

@@ -1,6 +1,7 @@
 package com.omni.syncbridge.ui
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,8 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
@@ -35,14 +34,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -55,6 +51,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -63,14 +60,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.PacketCodec
 import com.omni.syncbridge.QrTransportMode
+import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.WifiDirectQrPairingManager
 
 /**
- * Minimalist QR Pairing Modal scoped to the transport (`Bluetooth` or `Wi-Fi`) already selected
- * inside the guided Add a Device flow.
+ * Strict role-based minimalist QR Pairing Modal:
+ * - HOST / SIMULTANEOUS: directly shows the Host's Bluetooth or Wi-Fi QR code (no tab switcher).
+ * - RECEIVER: directly opens the live camera QR scanner automatically (no tab switcher, no Start button).
  */
 @Composable
 fun QrPairingModal(
@@ -83,12 +83,15 @@ fun QrPairingModal(
     onDismiss: () -> Unit,
     onPrepareWifiDirectQrGroup: () -> Unit = {},
     onBindPreviewTextureView: (TextureView) -> Unit = {},
-    initialTransportMode: QrTransportMode = localPayload.qrTransportMode
+    initialTransportMode: QrTransportMode = localPayload.qrTransportMode,
+    selectedRole: TopologyMode = localPayload.topologyMode
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) }
+    val context = LocalContext.current
+    val isReceiverScannerMode = selectedRole == TopologyMode.RECEIVER
+    var permissionDenied by remember { mutableStateOf(false) }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
 
-    val effectivePayload = remember(localPayload, initialTransportMode) {
+    val effectivePayload = remember(localPayload, initialTransportMode, selectedRole) {
         val code6 = localPayload.verificationCode6Digit.ifBlank {
             PacketCodec.computeSixDigitVerificationCode(
                 deviceIdA = localPayload.deviceId,
@@ -98,6 +101,7 @@ fun QrPairingModal(
             )
         }
         localPayload.copy(
+            topologyMode = selectedRole,
             qrTransportMode = initialTransportMode,
             btMac = if (initialTransportMode == QrTransportMode.BLUETOOTH) localPayload.btMac else "",
             verificationCode6Digit = code6
@@ -112,15 +116,31 @@ fun QrPairingModal(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
+            permissionDenied = false
+            feedbackMessage = null
             onStartCameraScan()
         } else {
-            feedbackMessage = "Camera permission required to scan QR code."
+            permissionDenied = true
+            feedbackMessage = "Camera permission required to scan QR."
         }
     }
 
-    LaunchedEffect(selectedTab, initialTransportMode) {
-        if (selectedTab == 0 && initialTransportMode == QrTransportMode.WIFI) {
-            onPrepareWifiDirectQrGroup()
+    LaunchedEffect(isReceiverScannerMode, initialTransportMode) {
+        if (!isReceiverScannerMode) {
+            if (initialTransportMode == QrTransportMode.WIFI) {
+                onPrepareWifiDirectQrGroup()
+            }
+        } else {
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasCameraPerm) {
+                permissionDenied = false
+                onStartCameraScan()
+            } else {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
         }
     }
 
@@ -143,7 +163,7 @@ fun QrPairingModal(
                 .padding(horizontal = 20.dp, vertical = 20.dp)
                 .widthIn(max = 420.dp)
                 .testTag("qr_pairing_modal"),
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp
         ) {
@@ -160,7 +180,8 @@ fun QrPairingModal(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Icon(
                             imageVector = if (initialTransportMode == QrTransportMode.BLUETOOTH) {
@@ -171,14 +192,14 @@ fun QrPairingModal(
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
+                        val titlePrefix = if (isReceiverScannerMode) "Scan" else "Host"
+                        val transportTitle = if (initialTransportMode == QrTransportMode.BLUETOOTH) "Bluetooth QR" else "Wi-Fi QR"
                         Text(
-                            text = if (initialTransportMode == QrTransportMode.BLUETOOTH) {
-                                "Bluetooth QR"
-                            } else {
-                                "Wi-Fi QR"
-                            },
+                            text = "$titlePrefix $transportTitle",
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     IconButton(
@@ -197,27 +218,7 @@ fun QrPairingModal(
                     }
                 }
 
-                TabRow(selectedTabIndex = selectedTab) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = {
-                            onStopCameraScan()
-                            selectedTab = 0
-                        },
-                        modifier = Modifier.testTag("qr_tab_show_my_code"),
-                        text = { Text("My QR") },
-                        icon = { Icon(Icons.Default.QrCode2, contentDescription = null) }
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        modifier = Modifier.testTag("qr_tab_scan_peer"),
-                        text = { Text("Scan QR") },
-                        icon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) }
-                    )
-                }
-
-                if (selectedTab == 0) {
+                if (!isReceiverScannerMode) {
                     ShowMinimalQrTabContent(
                         localPayload = effectivePayload,
                         qrBitmap = qrBitmap
@@ -226,10 +227,14 @@ fun QrPairingModal(
                     ScanMinimalQrTabContent(
                         isScanningCamera = isScanningCamera,
                         scanStatus = scanStatus,
-                        onRequestCameraScan = {
+                        permissionDenied = permissionDenied,
+                        onRetryCameraPermission = {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         },
-                        onStopCameraScan = onStopCameraScan,
+                        onStopCameraScan = {
+                            onStopCameraScan()
+                            onDismiss()
+                        },
                         onBindPreviewTextureView = onBindPreviewTextureView
                     )
                 }
@@ -238,7 +243,7 @@ fun QrPairingModal(
                     Text(
                         text = msg,
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
             }
@@ -294,7 +299,9 @@ private fun ShowMinimalQrTabContent(
                         text = localPayload.topologyMode.label,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Text(
                         text = "•",
@@ -306,6 +313,8 @@ private fun ShowMinimalQrTabContent(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.ExtraBold,
                         color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.testTag("qr_verification_code_badge")
                     )
                 }
@@ -318,7 +327,8 @@ private fun ShowMinimalQrTabContent(
 private fun ScanMinimalQrTabContent(
     isScanningCamera: Boolean,
     scanStatus: String,
-    onRequestCameraScan: () -> Unit,
+    permissionDenied: Boolean,
+    onRetryCameraPermission: () -> Unit,
     onStopCameraScan: () -> Unit,
     onBindPreviewTextureView: (TextureView) -> Unit
 ) {
@@ -329,7 +339,7 @@ private fun ScanMinimalQrTabContent(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(236.dp)
+                .height(252.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(Color(0xFF10141C))
                 .border(
@@ -362,7 +372,7 @@ private fun ScanMinimalQrTabContent(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = scanStatus,
+                    text = scanStatus.ifBlank { if (isScanningCamera) "Scanning Host QR..." else "Starting camera..." },
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White,
                     maxLines = 1,
@@ -371,20 +381,20 @@ private fun ScanMinimalQrTabContent(
             }
         }
 
-        if (!isScanningCamera) {
+        if (permissionDenied) {
             Button(
-                onClick = onRequestCameraScan,
+                onClick = onRetryCameraPermission,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("qr_start_camera_button"),
+                    .testTag("qr_grant_camera_button"),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Start Camera Scan", fontWeight = FontWeight.Bold)
+                Text("Allow Camera", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
             }
-        } else {
+        } else if (isScanningCamera) {
             FilledTonalButton(
                 onClick = onStopCameraScan,
                 modifier = Modifier
@@ -395,7 +405,7 @@ private fun ScanMinimalQrTabContent(
             ) {
                 Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Stop Camera", fontWeight = FontWeight.Bold)
+                Text("Cancel Scan", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
             }
         }
     }
@@ -404,7 +414,7 @@ private fun ScanMinimalQrTabContent(
 @Composable
 private fun QrReticleOverlay(isActive: Boolean) {
     val frameColor = if (isActive) Color(0xFF4ADE80) else Color.White.copy(alpha = 0.45f)
-    Canvas(modifier = Modifier.size(156.dp)) {
+    Canvas(modifier = Modifier.size(164.dp)) {
         drawRoundRect(
             color = frameColor,
             topLeft = Offset.Zero,

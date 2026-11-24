@@ -87,13 +87,26 @@ class AudioEngineTest {
         val fileServer = RemoteFileAndStreamServer(ctx, port = 0)
         fileServer.startServer("192.168.43.1")
 
-        // Register a connected Secondary peer in router
+        // Register and verify a connected Secondary peer in router
         router.processIncomingPacketForTest(
             peerKey = "node-sec01",
             rawPacket = ControlPacket.HandshakeHelloPacket(
                 deviceId = "node-sec01",
                 deviceName = "Secondary Phone",
                 isTablet = false
+            ),
+            transport = TransportType.HOTSPOT_AP
+        )
+        router.processIncomingPacketForTest(
+            peerKey = "node-sec01",
+            rawPacket = ControlPacket.PairConfirmPacket(
+                sessionId = "pair-audio-1",
+                senderDeviceId = "node-sec01",
+                senderDeviceName = "Secondary Phone",
+                senderRole = TopologyMode.RECEIVER,
+                accepted = true,
+                verificationCode = "123456",
+                sessionAuthToken = "tok-sec01"
             ),
             transport = TransportType.HOTSPOT_AP
         )
@@ -133,6 +146,7 @@ class AudioEngineTest {
 
         engine.release()
         fileServer.destroy()
+        router.settingsStore.removeSavedPeer("node-sec01")
         router.destroy()
     }
 

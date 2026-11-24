@@ -26,6 +26,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Earbuds
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -152,15 +154,23 @@ fun AddDeviceGuidedSheet(
     discoveredBtDevices: List<DiscoveredBtDevice>,
     discoveredLanPeers: List<DiscoveredLanPeer>,
     onSelectTopologyMode: (TopologyMode) -> Unit,
-    onStartScan: () -> Unit,
+    onStartScan: () -> Unit = {},
+    onStartBluetoothScan: () -> Unit = onStartScan,
+    onStartWifiScan: () -> Unit = onStartScan,
+    connectingPeerId: String? = null,
     onConnectBtPeer: (DiscoveredBtDevice) -> Unit,
     onConnectLanPeer: (DiscoveredLanPeer) -> Unit,
     onOpenQrModal: (QrTransportMode) -> Unit,
     onDismiss: () -> Unit,
+    detectedAudioCandidates: List<com.omni.syncbridge.audioaccessory.BluetoothAudioCandidate> = emptyList(),
+    isAudioScanning: Boolean = false,
+    onStartAudioScan: () -> Unit = {},
+    onAddAudioAccessory: (com.omni.syncbridge.audioaccessory.BluetoothAudioCandidate) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    // Progressive step states: Role -> Connection -> Live Scan & QR
+    // Progressive step states: Role (Host / Receiver / Bluetooth Audio) -> Connection -> Live Scan & QR
     var selectedRole by remember { mutableStateOf<TopologyMode?>(null) }
+    var isAudioModeSelected by remember { mutableStateOf(false) }
     var selectedTransport by remember { mutableStateOf<QrTransportMode?>(null) }
 
     val effectiveRole = selectedRole
@@ -217,9 +227,15 @@ fun AddDeviceGuidedSheet(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (selectedTransport != null) {
+                    if (selectedTransport != null || isAudioModeSelected) {
                         IconButton(
-                            onClick = onStartScan,
+                            onClick = {
+                                when {
+                                    isAudioModeSelected -> onStartAudioScan()
+                                    selectedTransport == QrTransportMode.WIFI -> onStartWifiScan()
+                                    else -> onStartBluetoothScan()
+                                }
+                            },
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("guided_sheet_rescan_button")
@@ -261,8 +277,9 @@ fun AddDeviceGuidedSheet(
                         ProgressiveSelectionTile(
                             title = "Host",
                             icon = Icons.Default.PhoneAndroid,
-                            selected = selectedRole == TopologyMode.HOST,
+                            selected = !isAudioModeSelected && selectedRole == TopologyMode.HOST,
                             onClick = {
+                                isAudioModeSelected = false
                                 selectedRole = TopologyMode.HOST
                                 onSelectTopologyMode(TopologyMode.HOST)
                             },
@@ -273,8 +290,9 @@ fun AddDeviceGuidedSheet(
                         ProgressiveSelectionTile(
                             title = "Receiver",
                             icon = Icons.Default.TabletAndroid,
-                            selected = selectedRole == TopologyMode.RECEIVER,
+                            selected = !isAudioModeSelected && selectedRole == TopologyMode.RECEIVER,
                             onClick = {
+                                isAudioModeSelected = false
                                 selectedRole = TopologyMode.RECEIVER
                                 onSelectTopologyMode(TopologyMode.RECEIVER)
                             },
@@ -283,12 +301,184 @@ fun AddDeviceGuidedSheet(
                                 .testTag("guided_role_receiver")
                         )
                     }
+
+                    ProgressiveSelectionTile(
+                        title = "Bluetooth Audio",
+                        icon = Icons.Default.Headphones,
+                        selected = isAudioModeSelected,
+                        onClick = {
+                            isAudioModeSelected = true
+                            selectedRole = null
+                            selectedTransport = null
+                            onStartAudioScan()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("guided_role_bt_audio")
+                    )
+                }
+            }
+
+            // Bluetooth-Only Audio Accessory Detector Panel
+            AnimatedVisibility(
+                visible = isAudioModeSelected,
+                enter = expandVertically(
+                    expandFrom = Alignment.Top,
+                    animationSpec = tween(durationMillis = 260)
+                ) + fadeIn(animationSpec = tween(durationMillis = 220)),
+                exit = shrinkVertically(
+                    shrinkTowards = Alignment.Top,
+                    animationSpec = tween(durationMillis = 200)
+                ) + fadeOut()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (isAudioScanning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Bluetooth,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "Bluetooth Audio (${detectedAudioCandidates.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onStartAudioScan,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .testTag("guided_audio_scan_button")
+                            ) {
+                                Text(if (isAudioScanning) "Scanning..." else "Scan BT", maxLines = 1)
+                            }
+                        }
+
+                        if (detectedAudioCandidates.isEmpty()) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                            ) {
+                                Text(
+                                    text = "No Bluetooth headphones, neckbands, or earbuds detected",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                detectedAudioCandidates.forEach { candidate ->
+                                    ElevatedCard(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("guided_audio_candidate_${candidate.macAddress}"),
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = CardDefaults.elevatedCardColors(
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                        )
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (candidate.formFactor == com.omni.syncbridge.audioaccessory.AudioFormFactor.TWS_EARBUDS) {
+                                                        Icons.Default.Earbuds
+                                                    } else {
+                                                        Icons.Default.Headphones
+                                                    },
+                                                    contentDescription = candidate.formFactor.label,
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = candidate.name,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "${candidate.formFactor.label} · ${candidate.adapterBadgeLabel}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Button(
+                                                onClick = {
+                                                    onAddAudioAccessory(candidate)
+                                                    onDismiss()
+                                                },
+                                                modifier = Modifier
+                                                    .height(44.dp)
+                                                    .testTag("guided_add_audio_${candidate.macAddress}"),
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (candidate.isAlreadyAdded) "Open" else "Add",
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
             // STEP 2: Transport Selection Card (Emerges top-to-bottom after Role is selected)
             AnimatedVisibility(
-                visible = selectedRole != null,
+                visible = !isAudioModeSelected && selectedRole != null,
                 enter = expandVertically(
                     expandFrom = Alignment.Top,
                     animationSpec = tween(durationMillis = 260)
@@ -323,7 +513,7 @@ fun AddDeviceGuidedSheet(
                                 selected = selectedTransport == QrTransportMode.BLUETOOTH,
                                 onClick = {
                                     selectedTransport = QrTransportMode.BLUETOOTH
-                                    onStartScan()
+                                    onStartBluetoothScan()
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -335,7 +525,7 @@ fun AddDeviceGuidedSheet(
                                 selected = selectedTransport == QrTransportMode.WIFI,
                                 onClick = {
                                     selectedTransport = QrTransportMode.WIFI
-                                    onStartScan()
+                                    onStartWifiScan()
                                 },
                                 modifier = Modifier
                                     .weight(1f)
@@ -348,7 +538,7 @@ fun AddDeviceGuidedSheet(
 
             // STEP 3: Live Scanning & QR Card (Emerges top-to-bottom after Transport is selected)
             AnimatedVisibility(
-                visible = selectedRole != null && selectedTransport != null,
+                visible = !isAudioModeSelected && selectedRole != null && selectedTransport != null,
                 enter = expandVertically(
                     expandFrom = Alignment.Top,
                     animationSpec = tween(durationMillis = 280)
@@ -418,9 +608,11 @@ fun AddDeviceGuidedSheet(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "QR Code",
+                                    text = if (effectiveRole == TopologyMode.RECEIVER) "Scan Host QR" else "Show Host QR",
                                     style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -445,6 +637,14 @@ fun AddDeviceGuidedSheet(
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     roleFilteredBtPeers.forEach { btPeer ->
+                                        val isConnecting = btPeer.connectionStatus == com.omni.syncbridge.BtConnectionStatus.CONNECTING ||
+                                            (connectingPeerId != null && (
+                                                connectingPeerId.equals(btPeer.macAddress, ignoreCase = true) ||
+                                                    connectingPeerId == btPeer.peerDeviceId
+                                                ))
+                                        val friendlyName = btPeer.name.trim()
+                                            .takeIf { it.isNotEmpty() && !it.equals(btPeer.macAddress, ignoreCase = true) }
+                                            ?: "Bluetooth Device"
                                         ElevatedCard(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -475,9 +675,9 @@ fun AddDeviceGuidedSheet(
                                                         contentDescription = null,
                                                         tint = MaterialTheme.colorScheme.primary
                                                     )
-                                                    Column {
+                                                    Column(modifier = Modifier.weight(1f)) {
                                                         Text(
-                                                            text = btPeer.name,
+                                                            text = friendlyName,
                                                             style = MaterialTheme.typography.bodyMedium,
                                                             fontWeight = FontWeight.SemiBold,
                                                             maxLines = 1,
@@ -486,18 +686,30 @@ fun AddDeviceGuidedSheet(
                                                         Text(
                                                             text = "Signal ${btPeer.btSignalPercent}%",
                                                             style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.primary
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            maxLines = 1
                                                         )
                                                     }
                                                 }
+                                                Spacer(modifier = Modifier.width(8.dp))
                                                 Button(
                                                     onClick = { onConnectBtPeer(btPeer) },
+                                                    enabled = !isConnecting,
                                                     modifier = Modifier
                                                         .height(40.dp)
                                                         .testTag("guided_connect_bt_${btPeer.macAddress}"),
                                                     shape = RoundedCornerShape(999.dp)
                                                 ) {
-                                                    Text("Connect")
+                                                    if (isConnecting) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(14.dp),
+                                                            strokeWidth = 2.dp
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text("Connecting...", maxLines = 1, softWrap = false)
+                                                    } else {
+                                                        Text("Connect", maxLines = 1, softWrap = false)
+                                                    }
                                                 }
                                             }
                                         }
@@ -525,6 +737,13 @@ fun AddDeviceGuidedSheet(
                                 ) {
                                     roleFilteredWifiPeers.forEach { wifiPeer ->
                                         val isDirect = wifiPeer.host.startsWith("192.168.49.")
+                                        val isConnecting = connectingPeerId != null && (
+                                            connectingPeerId == wifiPeer.deviceId ||
+                                                connectingPeerId == wifiPeer.host
+                                            )
+                                        val friendlyName = wifiPeer.deviceName.trim()
+                                            .takeIf { it.isNotEmpty() && !it.equals(wifiPeer.host, ignoreCase = true) }
+                                            ?: "Wi-Fi Device"
                                         ElevatedCard(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -551,9 +770,9 @@ fun AddDeviceGuidedSheet(
                                                         contentDescription = null,
                                                         tint = MaterialTheme.colorScheme.primary
                                                     )
-                                                    Column {
+                                                    Column(modifier = Modifier.weight(1f)) {
                                                         Text(
-                                                            text = wifiPeer.deviceName,
+                                                            text = friendlyName,
                                                             style = MaterialTheme.typography.bodyMedium,
                                                             fontWeight = FontWeight.SemiBold,
                                                             maxLines = 1,
@@ -562,18 +781,30 @@ fun AddDeviceGuidedSheet(
                                                         Text(
                                                             text = if (isDirect) "Wi-Fi Direct" else "Same Wi-Fi",
                                                             style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.primary
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            maxLines = 1
                                                         )
                                                     }
                                                 }
+                                                Spacer(modifier = Modifier.width(8.dp))
                                                 Button(
                                                     onClick = { onConnectLanPeer(wifiPeer) },
+                                                    enabled = !isConnecting,
                                                     modifier = Modifier
                                                         .height(40.dp)
                                                         .testTag("guided_connect_wifi_${wifiPeer.deviceId}"),
                                                     shape = RoundedCornerShape(999.dp)
                                                 ) {
-                                                    Text("Connect")
+                                                    if (isConnecting) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(14.dp),
+                                                            strokeWidth = 2.dp
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text("Connecting...", maxLines = 1, softWrap = false)
+                                                    } else {
+                                                        Text("Connect", maxLines = 1, softWrap = false)
+                                                    }
                                                 }
                                             }
                                         }

@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import com.omni.syncbridge.cast.CastContentMode
 import com.omni.syncbridge.security.BankingAppPauseGuard
 import com.omni.syncbridge.ui.BackpackScopeMode
 import com.omni.syncbridge.ui.SyncBridgeViewModel
@@ -61,12 +62,20 @@ class OmniSyncAppUITest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("banking_pause_status_pill").assertDoesNotExist()
 
-        // 0 peers & no default peer -> 3 outer tabs only
+        // 0 connected peers -> strictly 2 outer tabs only (Devices & Settings)
         composeRule.onNodeWithTag("nav_connect").assertIsDisplayed()
-        composeRule.onNodeWithTag("nav_studio").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_settings").assertIsDisplayed()
+        composeRule.onNodeWithTag("nav_studio").assertDoesNotExist()
         composeRule.onNodeWithTag("nav_comms").assertDoesNotExist()
         composeRule.onNodeWithTag("nav_files").assertDoesNotExist()
+
+        // Centered Peer Quick Dialog omits own-device battery/temp fallback when offline
+        composeRule.onNodeWithTag("standby_peer_chip").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("peer_and_backpack_quick_sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("quick_sheet_live_telemetry").assertDoesNotExist()
+        composeRule.onNodeWithTag("quick_sheet_close_button").performClick()
+        composeRule.waitForIdle()
 
         // Progressive Add a Device card renders inline (not popup), without numbered labels, showing accurate count
         composeRule.onNodeWithTag("add_a_device_cta_button").assertIsDisplayed().performClick()
@@ -85,38 +94,28 @@ class OmniSyncAppUITest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Nearby Receivers (0 found)").assertIsDisplayed()
         composeRule.onNodeWithTag("guided_bt_qr_button").assertIsDisplayed()
+        composeRule.onNodeWithText("Show Host QR").assertIsDisplayed()
         composeRule.onNodeWithTag("guided_sheet_close_button").performClick()
         composeRule.waitForIdle()
 
-        // Activity Log sub-page opens cleanly from Devices tab and navigates back
-        composeRule.onNodeWithTag("open_activity_log_button").assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("activity_log_subpage").assertIsDisplayed()
-        composeRule.onNodeWithTag("activity_log_clear_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("activity_log_back_button").performClick()
-        composeRule.waitForIdle()
+        // Activity Log button stays hidden before any device has connected in this session
+        composeRule.onNodeWithTag("open_activity_log_button").assertDoesNotExist()
 
-        // Studio tab shows all pills and all 4 action grid buttons even at 0 connected peers & Receiver mode
         val vm = androidx.lifecycle.ViewModelProvider(composeRule.activity)[SyncBridgeViewModel::class.java]
-        composeRule.runOnUiThread<Unit> {
-            vm.setTopologyMode(TopologyMode.RECEIVER)
-        }
-        composeRule.onNodeWithTag("nav_studio").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("studio_speakers_sheet_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("studio_cast_sheet_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("studio_tune_sheet_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("pick_local_media_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("toggle_live_mic_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("start_capture_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("create_sharing_group_button").assertIsDisplayed()
-        composeRule.runOnUiThread<Unit> {
-            vm.setTopologyMode(TopologyMode.SIMULTANEOUS)
-        }
-        composeRule.onNodeWithTag("nav_connect").performClick()
-        composeRule.waitForIdle()
 
-        // Pair a default peer via Activity's SyncBridgeViewModel -> Phone & Files tabs unlock automatically
+        // Full-screen Cast Receiver overlay launches and closes cleanly
+        composeRule.runOnUiThread<Unit> {
+            vm.openCastReceiverFullScreen(true)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("cast_receiver_full_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("persistent_status_bar").assertDoesNotExist()
+        composeRule.onNodeWithTag("cast_receiver_close_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("cast_receiver_full_screen").assertDoesNotExist()
+        composeRule.onNodeWithTag("persistent_status_bar").assertIsDisplayed()
+
+        // Save a peer via QR payload -> offline tabs remain hidden until live connectedPeers is non-empty
         composeRule.runOnUiThread<Unit> {
             vm.connectFromQrPayload(
                 ControlPacket.QrPairingPayload(
@@ -129,33 +128,14 @@ class OmniSyncAppUITest {
             )
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nav_studio").assertDoesNotExist()
+        composeRule.onNodeWithTag("nav_comms").assertDoesNotExist()
+        composeRule.onNodeWithTag("nav_files").assertDoesNotExist()
 
-        // Tapping Calls with ungranted runtime permissions triggers PreConnectPermissionSheet
-        composeRule.onNodeWithTag("nav_comms").assertIsDisplayed().performClick()
-        if (composeRule.onAllNodesWithTag("preconnect_permission_sheet").fetchSemanticsNodes().isNotEmpty()) {
-            composeRule.onNodeWithTag("preconnect_continue_anyway_button").performClick()
-            composeRule.waitForIdle()
-        }
-        composeRule.onNodeWithTag("keypad_dialer_card").assertIsDisplayed()
-
-        composeRule.onNodeWithTag("nav_files").assertIsDisplayed().performClick()
-        if (composeRule.onAllNodesWithTag("preconnect_permission_sheet").fetchSemanticsNodes().isNotEmpty()) {
-            composeRule.onNodeWithTag("preconnect_continue_anyway_button").performClick()
-            composeRule.waitForIdle()
-        }
-        composeRule.onNodeWithTag("file_explorer_toolbar_card").assertIsDisplayed()
-
-        // Minimalist Studio Tab: inline Cast card is absent; opens via bottom sheet
-        composeRule.onNodeWithTag("nav_studio").performClick()
-        composeRule.onNodeWithTag("studio_top_status_strip").assertIsDisplayed()
-        composeRule.onNodeWithTag("pick_local_media_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("universal_cast_studio_card").assertDoesNotExist()
-        composeRule.onNodeWithTag("studio_cast_sheet_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("universal_cast_studio_card").assertIsDisplayed()
-
-        // Pixel-style Settings Tab: Appearance at top, category rows below
+        // Pixel-style Settings Tab runs full-screen (top bar hidden)
         composeRule.onNodeWithTag("nav_settings").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("persistent_status_bar").assertDoesNotExist()
         composeRule.onNodeWithTag("settings_category_appearance").assertIsDisplayed()
 
         composeRule.onNodeWithTag("settings_lazy_column")
@@ -177,13 +157,17 @@ class OmniSyncAppUITest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("nav_connect").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("persistent_status_bar").assertIsDisplayed()
         composeRule.onNodeWithTag("overview_screen_list")
             .performScrollToNode(hasTestTag("peer_card_peer-pixel"))
         composeRule.onNodeWithTag("peer_card_peer-pixel").performClick()
 
-        // Dedicated Phone Device Workspace hides main NavigationBar and renders 4 bottom sub-tabs
+        // Dedicated Phone Device Workspace hides main NavigationBar, shows Saved Offline without fake telemetry, and renders 4 bottom sub-tabs
         composeRule.onNodeWithTag("device_workspace_screen").assertIsDisplayed()
         composeRule.onNodeWithTag("bottom_navigation_bar").assertDoesNotExist()
+        composeRule.onNodeWithText("Saved Offline").assertIsDisplayed()
+        composeRule.onNodeWithText("Android 8").assertDoesNotExist()
         composeRule.onNodeWithTag("walkie_talkie_toggle_button").assertIsDisplayed()
         composeRule.runOnUiThread<Unit> {
             vm.toggleWalkieTalkieForPeer("peer-pixel", hasMicPermission = true)
@@ -200,9 +184,10 @@ class OmniSyncAppUITest {
         composeRule.onNodeWithTag("workspace_tab_sms").assertIsDisplayed()
         composeRule.onNodeWithTag("workspace_tab_files").assertIsDisplayed()
 
-        // Open Per-Device Settings via top-right gear icon, then return via back button
+        // Open Per-Device Settings via top-right gear icon, verify clean offline status & no numbered labels
         composeRule.onNodeWithTag("workspace_device_settings_button").performClick()
         composeRule.onNodeWithTag("per_device_settings_screen").assertIsDisplayed()
+        composeRule.onNodeWithText("1. Connection Speed").assertDoesNotExist()
         composeRule.onNodeWithTag("workspace_back_button").performClick()
 
         composeRule.onNodeWithTag("workspace_back_button").performClick()
@@ -217,6 +202,20 @@ class OmniSyncAppUITest {
     @Test
     fun `viewmodel switches symmetric backpack scope, theme mode, and font preset cleanly`() {
         val vm = SyncBridgeViewModel(composeRule.activity.application)
+
+        assertFalse(vm.uiState.value.hasConnectedInSession)
+        assertFalse(vm.uiState.value.isCastReceiverFullScreenOpen)
+
+        vm.openCastReceiverFullScreen(true)
+        assertTrue(vm.uiState.value.isCastReceiverFullScreenOpen)
+        vm.openCastReceiverFullScreen(false)
+        assertFalse(vm.uiState.value.isCastReceiverFullScreenOpen)
+
+        assertEquals(CastContentMode.SCREEN_CAST, vm.uiState.value.universalCast.selectedContentMode)
+        vm.setCastContentMode(CastContentMode.AUDIO_CAST)
+        assertEquals(CastContentMode.AUDIO_CAST, vm.uiState.value.universalCast.selectedContentMode)
+        vm.setCastContentMode(CastContentMode.CAMERA_MIC_CAST)
+        assertEquals(CastContentMode.CAMERA_MIC_CAST, vm.uiState.value.universalCast.selectedContentMode)
 
         vm.setBackpackScopeMode(BackpackScopeMode.LOCAL)
         assertEquals(BackpackScopeMode.LOCAL, vm.uiState.value.backpackScopeMode)

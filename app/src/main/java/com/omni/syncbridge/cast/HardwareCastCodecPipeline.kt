@@ -12,6 +12,8 @@ import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -29,17 +31,50 @@ class HardwareVideoEncoder(
     private val height: Int = 1080,
     private val fps: Int = 60,
     private val bitrateBps: Int = 6_000_000,
+    private val onSpsPpsConfig: ((ByteArray) -> Unit)? = null,
+    private val onProjectionRevoked: (() -> Unit)? = null,
     private val onEncodedNalFrame: (frameBytes: ByteArray, ptsUs: Long, isKeyFrame: Boolean) -> Unit
 ) {
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var virtualDisplay: VirtualDisplay? = null
+    private var activeProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private val running = AtomicBoolean(false)
     private var drainThread: Thread? = null
+    @Volatile
     private var cachedSpsPps: ByteArray = ByteArray(0)
+
+    fun getCachedSpsPps(): ByteArray = cachedSpsPps.copyOf()
+
+    private fun registerProjectionCallback(projection: MediaProjection) {
+        unregisterProjectionCallback()
+        val cb = object : MediaProjection.Callback() {
+            override fun onStop() {
+                stop()
+                onProjectionRevoked?.invoke()
+            }
+        }
+        val mainHandler = runCatching { Handler(Looper.getMainLooper()) }.getOrNull()
+        projection.registerCallback(cb, mainHandler)
+        activeProjection = projection
+        projectionCallback = cb
+    }
+
+    private fun unregisterProjectionCallback() {
+        val proj = activeProjection
+        val cb = projectionCallback
+        activeProjection = null
+        projectionCallback = null
+        if (proj != null && cb != null) {
+            runCatching { proj.unregisterCallback(cb) }
+        }
+    }
 
     fun startWithMediaProjection(projection: MediaProjection, dpi: Int = 240): Boolean {
         return try {
+            // Android 14+ (API 34+) requires registerCallback() prior to createVirtualDisplay()
+            registerProjectionCallback(projection)
             val surface = configureEncoderSurface()
             virtualDisplay = projection.createVirtualDisplay(
                 "SyncBridgeScreenCast",
@@ -78,6 +113,7 @@ class HardwareVideoEncoder(
 
             virtualDisplay = try {
                 if (mediaProjection != null) {
+                    registerProjectionCallback(mediaProjection)
                     mediaProjection.createVirtualDisplay(
                         "DesktopScreenCast",
                         config.width,
@@ -137,6 +173,10 @@ class HardwareVideoEncoder(
                 MediaFormat.KEY_BITRATE_MODE,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
             )
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
@@ -171,6 +211,7 @@ class HardwareVideoEncoder(
 
                             if (isConfig) {
                                 cachedSpsPps = chunk
+                                onSpsPpsConfig?.invoke(chunk)
                             } else {
                                 val outPayload = if (isKeyFrame && cachedSpsPps.isNotEmpty()) {
                                     ByteArray(cachedSpsPps.size + chunk.size).also { merged ->
@@ -233,6 +274,7 @@ class HardwareVideoEncoder(
         } catch (_: Throwable) {
         }
         inputSurface = null
+        unregisterProjectionCallback()
     }
 
     companion object {
@@ -321,7 +363,11 @@ class HardwareVideoDecoder(
         }
     }
 
-    fun feedAccessUnit(nalBytes: ByteArray, ptsUs: Long = System.nanoTime() / 1_000L): Boolean {
+    fun feedAccessUnit(
+        nalBytes: ByteArray,
+        ptsUs: Long = System.nanoTime() / 1_000L,
+        isCodecConfig: Boolean = false
+    ): Boolean {
         if (!running.get() || nalBytes.isEmpty()) return false
         val activeDecoder = decoder ?: return false
         return try {
@@ -332,7 +378,8 @@ class HardwareVideoDecoder(
                     inputBuf.clear()
                     val count = nalBytes.size.coerceAtMost(inputBuf.remaining())
                     inputBuf.put(nalBytes, 0, count)
-                    activeDecoder.queueInputBuffer(inIdx, 0, count, ptsUs, 0)
+                    val flags = if (isCodecConfig) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
+                    activeDecoder.queueInputBuffer(inIdx, 0, count, ptsUs, flags)
                 }
             }
             val info = MediaCodec.BufferInfo()

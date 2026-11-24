@@ -20,6 +20,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import android.os.Environment
+import android.util.Base64
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
@@ -90,7 +94,8 @@ class ClipboardAndQuickShareManager(
     private val httpPortProvider: () -> Int = { RemoteFileAndStreamServer.HTTP_PORT },
     private val isLowBatteryGatedProvider: () -> Boolean = { false },
     private val onSendPacket: (ControlPacket) -> Boolean = { false },
-    private val onEnsureHttpServerStarted: () -> Unit = {}
+    private val onEnsureHttpServerStarted: () -> Unit = {},
+    private val onLocalClipboardPushed: (String) -> Unit = {}
 ) {
     private val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     private val hostedByToken = ConcurrentHashMap<String, QuickShareHostedItem>()
@@ -164,6 +169,7 @@ class ClipboardAndQuickShareManager(
             sourceDeviceName = localDeviceNameProvider()
         )
         val sent = onSendPacket(packet)
+        runCatching { onLocalClipboardPushed(clean) }
         recordClipboardEntry(
             ClipboardHistoryEntry(
                 clipId = packet.clipId,
@@ -213,6 +219,214 @@ class ClipboardAndQuickShareManager(
                 latestClipText = clean,
                 statusNote = "Copied clipboard from $sender"
             )
+        }
+    }
+
+    /**
+     * Applies clipboard text pushed from an authenticated AnyScreen Browser WebClient or Native Remote Viewer.
+     */
+    fun onExternalTextClipboardReceived(text: String, sourceLabel: String = "WebClient") {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val hash = computeSha256Hex(clean.toByteArray(Charsets.UTF_8))
+        if (hash == lastAppliedClipHash) return
+        lastAppliedClipHash = hash
+        runCatching {
+            clipboardManager?.setPrimaryClip(ClipData.newPlainText("SyncBridge $sourceLabel", clean))
+        }
+        recordClipboardEntry(
+            ClipboardHistoryEntry(
+                clipId = UUID.randomUUID().toString().take(8),
+                text = clean,
+                sha256Hash = hash,
+                sourceDeviceName = sourceLabel,
+                isFromLocal = false
+            )
+        )
+        _state.update {
+            it.copy(
+                latestClipText = clean,
+                statusNote = "Clipboard synced from $sourceLabel"
+            )
+        }
+    }
+
+    /**
+     * Reassembles chunked base64 file drops arriving from authenticated AnyScreen WebClient
+     * drag-and-drop and writes them strictly inside `Downloads/SyncBridge` with canonical path
+     * confinement, size/concurrency caps, and mandatory SHA-256 rejection on mismatch.
+     */
+    private val pendingFileDrops = ConcurrentHashMap<String, PendingFileDrop>()
+
+    private data class PendingFileDrop(
+        val transferId: String,
+        val ownerId: String,
+        val fileName: String,
+        val totalChunks: Int,
+        val expectedSha256: String,
+        val outputFile: File,
+        val stream: FileOutputStream,
+        val md: MessageDigest = MessageDigest.getInstance("SHA-256"),
+        var receivedChunks: Int = 0,
+        var receivedBytes: Long = 0L,
+        var closed: Boolean = false
+    )
+
+    fun handleIncomingFileDropStart(
+        transferId: String,
+        fileName: String,
+        totalChunks: Int,
+        expectedSha256: String = "",
+        ownerId: String = "default"
+    ): Boolean = runCatching {
+        val cleanId = transferId.trim()
+        if (!SAFE_TRANSFER_ID_REGEX.matches(cleanId)) return false
+        if (totalChunks !in 1..MAX_FILE_DROP_CHUNKS) return false
+        val cleanSha = expectedSha256.trim().lowercase()
+        if (cleanSha.isNotEmpty() && !SHA256_HEX_REGEX.matches(cleanSha)) return false
+
+        val existing = pendingFileDrops[cleanId]
+        if (existing == null && pendingFileDrops.size >= MAX_CONCURRENT_FILE_DROPS) {
+            return false
+        }
+        if (existing != null && existing.ownerId != ownerId) {
+            return false
+        }
+
+        val safeName = sanitizeDropFileName(fileName, cleanId)
+        val baseDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "SyncBridge"
+        ).let { dir ->
+            if (dir.exists() || dir.mkdirs()) dir
+            else File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "SyncBridge").apply { mkdirs() }
+        }.canonicalFile
+
+        val outFile = File(baseDir, safeName).canonicalFile
+        val basePrefix = baseDir.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        if (!outFile.path.startsWith(basePrefix)) {
+            return false
+        }
+
+        abortFileDrop(cleanId)
+        pendingFileDrops[cleanId] = PendingFileDrop(
+            transferId = cleanId,
+            ownerId = ownerId,
+            fileName = safeName,
+            totalChunks = totalChunks,
+            expectedSha256 = cleanSha,
+            outputFile = outFile,
+            stream = FileOutputStream(outFile)
+        )
+        _state.update { it.copy(statusNote = "Receiving dropped file: $safeName") }
+        true
+    }.getOrDefault(false)
+
+    fun handleIncomingFileDropChunk(
+        transferId: String,
+        chunkBase64: String,
+        ownerId: String = "default"
+    ): Boolean {
+        val drop = pendingFileDrops[transferId.trim()] ?: return false
+        if (drop.ownerId != ownerId) return false
+        if (chunkBase64.length > MAX_FILE_DROP_CHUNK_BASE64_LEN) {
+            abortFileDrop(drop.transferId)
+            return false
+        }
+        return synchronized(drop) {
+            if (drop.closed) return@synchronized false
+            runCatching {
+                val bytes = Base64.decode(chunkBase64, Base64.DEFAULT)
+                if (bytes.size > MAX_FILE_DROP_CHUNK_BYTES ||
+                    drop.receivedChunks >= MAX_FILE_DROP_CHUNKS ||
+                    drop.receivedBytes + bytes.size > MAX_FILE_DROP_BYTES
+                ) {
+                    abortFileDrop(drop.transferId)
+                    return@synchronized false
+                }
+                drop.stream.write(bytes)
+                drop.md.update(bytes)
+                drop.receivedChunks++
+                drop.receivedBytes += bytes.size
+                true
+            }.getOrElse {
+                abortFileDrop(drop.transferId)
+                false
+            }
+        }
+    }
+
+    fun handleIncomingFileDropComplete(
+        transferId: String,
+        ownerId: String = "default"
+    ): File? {
+        val cleanId = transferId.trim()
+        val drop = pendingFileDrops[cleanId] ?: return null
+        if (drop.ownerId != ownerId) return null
+        pendingFileDrops.remove(cleanId, drop)
+        return synchronized(drop) {
+            if (drop.closed) return@synchronized null
+            drop.closed = true
+            runCatching {
+                drop.stream.flush()
+                drop.stream.close()
+                val actualHex = drop.md.digest().joinToString("") { "%02x".format(it) }
+                val verified = drop.expectedSha256.isBlank() ||
+                    MessageDigest.isEqual(
+                        drop.expectedSha256.toByteArray(Charsets.US_ASCII),
+                        actualHex.toByteArray(Charsets.US_ASCII)
+                    )
+                if (!verified) {
+                    runCatching { drop.outputFile.delete() }
+                    _state.update {
+                        it.copy(statusNote = "Rejected ${drop.fileName} (SHA-256 verification failed)")
+                    }
+                    return@synchronized null
+                }
+                _state.update {
+                    it.copy(statusNote = "Saved ${drop.fileName} to Downloads/SyncBridge")
+                }
+                drop.outputFile
+            }.getOrElse {
+                runCatching { drop.stream.close() }
+                runCatching { drop.outputFile.delete() }
+                null
+            }
+        }
+    }
+
+    fun abortFileDrop(transferId: String) {
+        val drop = pendingFileDrops.remove(transferId.trim()) ?: return
+        synchronized(drop) {
+            if (!drop.closed) {
+                drop.closed = true
+                runCatching { drop.stream.close() }
+                runCatching { drop.outputFile.delete() }
+            }
+        }
+    }
+
+    fun abortFileDropsForOwner(ownerId: String) {
+        val ids = pendingFileDrops.values.filter { it.ownerId == ownerId }.map { it.transferId }
+        ids.forEach { abortFileDrop(it) }
+    }
+
+    fun abortAllPendingFileDrops() {
+        val ids = pendingFileDrops.keys.toList()
+        ids.forEach { abortFileDrop(it) }
+    }
+
+    private fun sanitizeDropFileName(rawName: String, cleanTransferId: String): String {
+        val baseSegment = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
+        val stripped = baseSegment
+            .replace(Regex("""[^a-zA-Z0-9._\- ]"""), "_")
+            .trim()
+            .trimStart('.')
+            .take(120)
+        return if (stripped.isBlank() || stripped == "." || stripped == "..") {
+            "drop_${cleanTransferId.take(24)}.bin"
+        } else {
+            stripped
         }
     }
 
@@ -396,6 +610,13 @@ class ClipboardAndQuickShareManager(
 
     companion object {
         private const val MAX_CLIPBOARD_HISTORY = 15
+        private const val MAX_CONCURRENT_FILE_DROPS = 4
+        private const val MAX_FILE_DROP_CHUNKS = 2048
+        private const val MAX_FILE_DROP_CHUNK_BYTES = 128 * 1024
+        private const val MAX_FILE_DROP_CHUNK_BASE64_LEN = 180 * 1024
+        private const val MAX_FILE_DROP_BYTES = 100L * 1024L * 1024L
+        private val SAFE_TRANSFER_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
+        private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 
         fun computeSha256Hex(bytes: ByteArray): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)

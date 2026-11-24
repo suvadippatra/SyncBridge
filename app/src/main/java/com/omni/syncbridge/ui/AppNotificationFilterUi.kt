@@ -13,10 +13,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -30,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.InstalledAppEntry
 import com.omni.syncbridge.data.NotificationFilterMode
+import com.omni.syncbridge.ui.components.CompactSearchBar
 
 /**
  * Compact Summary Launcher Card shown on the main Settings page (fixes Screenshot 4):
@@ -147,6 +146,7 @@ fun NotificationMirroringDedicatedPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .statusBarsPadding()
             .padding(horizontal = 16.dp, vertical = 12.dp)
             .testTag("notification_mirroring_dedicated_page"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -278,27 +278,11 @@ fun NotificationMirroringDedicatedPage(
         }
 
         if (filterMode != NotificationFilterMode.DISABLED) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("notification_filter_search_input"),
-                placeholder = {
-                    Text("Search apps by name or package...", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                },
-                leadingIcon = {
-                    Icon(Icons.Default.Search, contentDescription = "Search Apps")
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Clear, contentDescription = "Clear Search")
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(999.dp)
+            CompactSearchBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "Search apps...",
+                testTag = "notif_filter_search_input"
             )
 
             val visibleApps = remember(

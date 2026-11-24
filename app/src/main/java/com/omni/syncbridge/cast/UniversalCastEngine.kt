@@ -81,6 +81,10 @@ class UniversalCastEngine(
         _uiState.update { it.copy(selectedProtocol = protocol) }
     }
 
+    fun setSelectedContentMode(contentMode: CastContentMode) {
+        _uiState.update { it.copy(selectedContentMode = contentMode) }
+    }
+
     fun updateDesktopConfig(config: VirtualDesktopConfig) {
         _uiState.update { it.copy(desktopConfig = config) }
     }
@@ -226,12 +230,28 @@ class UniversalCastEngine(
         targetIp: String,
         protocol: CastProtocolType = _uiState.value.selectedProtocol,
         enableDesktopMode: Boolean = false,
-        mediaProjection: MediaProjection? = null
+        mediaProjection: MediaProjection? = null,
+        contentMode: CastContentMode = _uiState.value.selectedContentMode
     ) {
         stopSenderSession()
         val cleanIp = targetIp.trim()
-        if (cleanIp.isEmpty()) {
+        if (cleanIp.isEmpty() && contentMode != CastContentMode.AUDIO_CAST) {
             _uiState.update { it.copy(statusMessage = "Select or enter a target receiver IP first") }
+            return
+        }
+        if (contentMode == CastContentMode.AUDIO_CAST) {
+            _uiState.update {
+                it.copy(
+                    mode = CastOperatingMode.SENDER_CAST,
+                    selectedContentMode = CastContentMode.AUDIO_CAST,
+                    telemetry = it.telemetry.copy(
+                        activeProtocol = protocol,
+                        targetHost = cleanIp.ifBlank { "Studio Group" },
+                        resolutionLabel = "Audio Stream"
+                    ),
+                    statusMessage = "Audio Cast active"
+                )
+            }
             return
         }
 
@@ -314,15 +334,21 @@ class UniversalCastEngine(
             _uiState.update { state ->
                 state.copy(
                     mode = if (started) nextMode else CastOperatingMode.IDLE,
+                    selectedContentMode = contentMode,
                     telemetry = state.telemetry.copy(
                         activeProtocol = protocol,
                         targetHost = cleanIp,
-                        resolutionLabel = "${cfg.width}x${cfg.height} @ ${cfg.fps}fps",
+                        resolutionLabel = if (contentMode == CastContentMode.CAMERA_MIC_CAST) {
+                            "Camera & Mic · ${cfg.fps}fps"
+                        } else {
+                            "${cfg.width}x${cfg.height} @ ${cfg.fps}fps"
+                        },
                         currentBitrateKbps = cfg.bitrateBps / 1000,
                         launchedDesktopPackage = launchedPkg
                     ),
                     statusMessage = when {
                         !started -> "Hardware H.264 encoder could not initialize"
+                        contentMode == CastContentMode.CAMERA_MIC_CAST -> "Camera & Mic Cast active -> $cleanIp:$targetPort"
                         enableDesktopMode -> "Wireless Desktop active -> $cleanIp (${launchedPkg ?: "Secondary Display"})"
                         negotiated -> "Streaming ${protocol.label} -> $cleanIp:$targetPort"
                         else -> "Streaming direct RTP (${protocol.label}) -> $cleanIp:$targetPort"

@@ -194,7 +194,8 @@ data class PeerCapabilityMatrix(
     val allowReceiverStudioBroadcast: Boolean = false,
     val supportsDualSim: Boolean = false,
     val simSlotLabels: List<String> = emptyList(),
-    val protocolVersion: Int = 2
+    val certFingerprintSha256: String = "",
+    val protocolVersion: Int = 3
 )
 
 /**
@@ -846,6 +847,80 @@ sealed interface ControlPacket {
         val sequence: Int = 0,
         val sampleRateHz: Int = 16_000,
         val pcm16Base64: String
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("security_challenge")
+    data class SecurityChallengePacket(
+        val senderDeviceId: String = "",
+        val challengeNonceHex: String,
+        val senderCertFingerprintSha256: String
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("security_proof")
+    data class SecurityProofPacket(
+        val senderDeviceId: String = "",
+        val challengeNonceHex: String,
+        val hmacProofHex: String,
+        val senderCertFingerprintSha256: String
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("safety_number_sync")
+    data class SafetyNumberSyncPacket(
+        val senderDeviceId: String = "",
+        val senderCertFingerprintSha256: String,
+        val isVerifiedBySender: Boolean = false
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("mesh_envelope")
+    data class MeshEnvelopePacket(
+        val envelopeId: String,
+        val originDeviceId: String,
+        val originDeviceName: String = "",
+        val targetDeviceId: String = "*",
+        val hopsRemaining: Int = 7,
+        val createdAtMs: Long = System.currentTimeMillis(),
+        val ratchetMessageIndex: Int = 0,
+        val payloadCiphertextBase64: String,
+        val senderPubKeyBase64: String = "",
+        val isVoicePtt: Boolean = false,
+        val contentDigestSha256: String = "",
+        val senderX25519PubBase64: String = "",
+        val ephemeralX25519PubBase64: String = "",
+        val signatureBase64: String = "",
+        val ratchetEpoch: Int = 0,
+        val isX3dhDirect: Boolean = false
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("mesh_store_digest")
+    data class MeshStoreDigestPacket(
+        val senderDeviceId: String,
+        val senderDeviceName: String = "",
+        val knownEnvelopeIds: List<String> = emptyList(),
+        val senderEd25519PubBase64: String = "",
+        val senderX25519PubBase64: String = "",
+        val senderSignedPreKeyPubBase64: String = "",
+        val preKeySignatureBase64: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("typing_indicator")
+    data class TypingIndicatorPacket(
+        val senderDeviceId: String = "",
+        val senderName: String = "",
+        val isTyping: Boolean = true,
+        val timestampMs: Long = System.currentTimeMillis()
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("remote_input_command")
+    data class RemoteInputCommandPacket(
+        val senderDeviceId: String = "",
+        val commandJson: String
     ) : ControlPacket
 }
 

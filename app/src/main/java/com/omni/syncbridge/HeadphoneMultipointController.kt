@@ -83,6 +83,9 @@ class HeadphoneMultipointController(
     private val context: Context,
     private val onSendPacket: (ControlPacket) -> Boolean
 ) {
+    @Volatile
+    var onHardwareMultipointAction: (suspend (headphoneMac: String, isClaimingForCall: Boolean) -> Boolean)? = null
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val bluetoothManager: BluetoothManager? =
@@ -372,13 +375,14 @@ class HeadphoneMultipointController(
             when (command.action) {
                 HeadsetHandoffAction.RELEASE_FROM_CALL,
                 HeadsetHandoffAction.RELEASE_TO_COMPANION -> {
-                    // Received on Companion: disconnect our A2DP/HFP so SIM Host can grab it
+                    // Received on Companion: coordinate vendor hardware multipoint release + OS A2DP/HFP release
                     updateState {
                         copy(
                             phase = HeadphoneHandoffPhase.RELEASING_COMPANION,
                             lastHandoffNote = "Releasing ${command.headphoneName ?: mac} for SIM Host call"
                         )
                     }
+                    runCatching { onHardwareMultipointAction?.invoke(mac, false) }
                     disconnectHeadphoneProfilesByMac(mac)
                     onSendPacket(
                         ControlPacket.HeadsetHandoffCommand(
@@ -393,20 +397,22 @@ class HeadphoneMultipointController(
 
                 HeadsetHandoffAction.CONNECT_FOR_CALL,
                 HeadsetHandoffAction.CLAIM_FOR_SIM_CALL -> {
-                    // Received on SIM Host: Companion released the earbud; connect HFP + A2DP immediately
+                    // Received on SIM Host: trigger vendor hardware multipoint switch (if supported) + HFP/A2DP lock
                     updateState {
                         copy(
                             phase = HeadphoneHandoffPhase.CONNECTING_SIM_HOST,
                             lastHandoffNote = "Connecting SIM Host HFP/A2DP to ${command.headphoneName ?: mac}"
                         )
                     }
+                    val hwSwitched = runCatching { onHardwareMultipointAction?.invoke(mac, true) == true }.getOrDefault(false)
                     delay(180L)
-                    val ok = connectHeadphoneProfilesByMac(mac)
+                    val ok = connectHeadphoneProfilesByMac(mac) || hwSwitched
                     updateState {
                         copy(
                             phase = HeadphoneHandoffPhase.IN_CALL_ON_SIM_HOST,
                             lastHandoffNote = if (ok) {
-                                "SIM Host locked onto ${command.headphoneName ?: mac}"
+                                val modeTag = if (hwSwitched) " (HW Multipoint)" else ""
+                                "SIM Host locked onto ${command.headphoneName ?: mac}$modeTag"
                             } else {
                                 "Attempted HFP lock on ${command.headphoneName ?: mac}"
                             }
@@ -415,15 +421,16 @@ class HeadphoneMultipointController(
                 }
 
                 HeadsetHandoffAction.RESTORE_COMPANION -> {
-                    // Received on Companion after call ends on SIM Host: reconnect A2DP + HFP
+                    // Received on Companion after call ends on SIM Host: restore vendor multipoint + A2DP/HFP
                     updateState {
                         copy(
                             phase = HeadphoneHandoffPhase.RESTORING_COMPANION,
                             lastHandoffNote = "Restoring ${command.headphoneName ?: mac} to Companion"
                         )
                     }
+                    val hwRestored = runCatching { onHardwareMultipointAction?.invoke(mac, true) == true }.getOrDefault(false)
                     delay(250L)
-                    val ok = connectHeadphoneProfilesByMac(mac)
+                    val ok = connectHeadphoneProfilesByMac(mac) || hwRestored
                     updateState {
                         copy(
                             phase = HeadphoneHandoffPhase.IDLE,

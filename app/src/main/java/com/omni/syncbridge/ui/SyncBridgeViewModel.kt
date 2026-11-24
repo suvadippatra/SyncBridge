@@ -104,7 +104,31 @@ data class SyncBridgeUiState(
     val backgroundAutoReconnectDefault: Boolean = true,
     val wakeOnDemandCommandsEnabled: Boolean = true,
     val activityLogEntries: List<ActivityLogEntry> = emptyList(),
-    val walkieTalkie: com.omni.syncbridge.audio.WalkieTalkieUiState = com.omni.syncbridge.audio.WalkieTalkieUiState()
+    val walkieTalkie: com.omni.syncbridge.audio.WalkieTalkieUiState = com.omni.syncbridge.audio.WalkieTalkieUiState(),
+    val hasConnectedInSession: Boolean = false,
+    val isCastReceiverFullScreenOpen: Boolean = false,
+    val isConnectingPeerId: String? = null,
+    val audioAccessoryHub: com.omni.syncbridge.audioaccessory.AudioAccessoryHubUiState =
+        com.omni.syncbridge.audioaccessory.AudioAccessoryHubUiState(),
+    val remoteScreenHost: com.omni.syncbridge.cast.RemoteScreenHostUiState =
+        com.omni.syncbridge.cast.RemoteScreenHostUiState(),
+    val remoteScreenViewer: com.omni.syncbridge.cast.RemoteScreenViewerUiState =
+        com.omni.syncbridge.cast.RemoteScreenViewerUiState(),
+    val desktopPresentation: com.omni.syncbridge.desktop.DesktopPresentationUiState =
+        com.omni.syncbridge.desktop.DesktopPresentationUiState(),
+    val desktopWorkspace: com.omni.syncbridge.desktop.DesktopWorkspaceState =
+        com.omni.syncbridge.desktop.DesktopWorkspaceState(),
+    val arGlasses: com.omni.syncbridge.desktop.ArGlassesUiState =
+        com.omni.syncbridge.desktop.ArGlassesUiState(),
+    val showRemoteHostDialog: Boolean = false,
+    val showPxsDesktopStudio: Boolean = false,
+    val selectedPxsModality: com.omni.syncbridge.cast.PxsProjectionModality =
+        com.omni.syncbridge.cast.PxsProjectionModality.ANYSCREEN_WEB,
+    val securityTrust: com.omni.syncbridge.security.SecurityTrustUiState =
+        com.omni.syncbridge.security.SecurityTrustUiState(),
+    val offlineMesh: com.omni.syncbridge.mesh.OfflineMeshUiState =
+        com.omni.syncbridge.mesh.OfflineMeshUiState(),
+    val securityDialogPeerId: String? = null
 )
 
 /**
@@ -176,6 +200,61 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             }
         )
     }
+    private val fallbackAudioAccessoryCoordinator by lazy {
+        com.omni.syncbridge.audioaccessory.AudioAccessoryCoordinator(
+            context = application,
+            scope = viewModelScope,
+            settingsStore = settingsStore,
+            headphoneControllerProvider = { activeHeadphoneController() }
+        ).also { it.start() }
+    }
+    private val fallbackRemoteScreenHost by lazy {
+        com.omni.syncbridge.remote.RemoteScreenWebSocketServer(
+            context = application,
+            localIpProvider = { _uiState.value.transportHealth.localIpv4 },
+            clipboardManager = activeClipboardQuickShareManager(),
+            tlsContextProvider = { activeDeviceTlsKeystore().buildMutualTlsContext() },
+            localCertFingerprintProvider = { activeDeviceTlsKeystore().getLocalCertFingerprintHex() }
+        )
+    }
+    private val fallbackNativeRemoteViewer by lazy {
+        com.omni.syncbridge.remote.NativeRemoteViewerClient(
+            tlsContextProvider = { activeDeviceTlsKeystore().buildMutualTlsContext() },
+            localCertFingerprintProvider = { activeDeviceTlsKeystore().getLocalCertFingerprintHex() },
+            onRemoteClipboardReceived = { clip ->
+                activeClipboardQuickShareManager().onExternalTextClipboardReceived(clip, "Remote Host")
+            }
+        )
+    }
+    private val fallbackDesktopPresentation by lazy {
+        com.omni.syncbridge.desktop.DesktopPresentationManager(application).also { it.startMonitoring() }
+    }
+    private val fallbackArGlasses by lazy {
+        com.omni.syncbridge.desktop.ArGlassesImuTracker(application)
+    }
+    private val fallbackDeviceTlsKeystore by lazy {
+        com.omni.syncbridge.security.DeviceTlsKeystore(
+            context = application,
+            localDeviceIdProvider = { _uiState.value.localNode.deviceId }
+        )
+    }
+    private val fallbackOfflineMeshCoordinator by lazy {
+        com.omni.syncbridge.mesh.OfflineMeshCoordinator(
+            context = application,
+            scope = viewModelScope,
+            localDeviceIdProvider = { _uiState.value.localNode.deviceId },
+            localDeviceNameProvider = { _uiState.value.localNode.deviceName },
+            sharedMeshSecretProvider = {
+                fallbackQrPairingManager.getOrCreateSessionAuthToken().toByteArray(Charsets.UTF_8)
+            },
+            onSendViaBridgeTransports = { pkt ->
+                (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt) == true
+            },
+            onIncomingVoiceClipReady = { adpcm ->
+                activeWalkieTalkieController().playOfflineMeshVoiceClip(adpcm)
+            }
+        ).also { it.start() }
+    }
 
     val workspaceController = PerPeerWorkspaceController(viewModelScope, { boundRouter ?: HybridTransportService.activeRouter }, { activePersonalDataManager() }, { activeFileServer() })
     val dualPersonaController = DualPersonaDialerController(application, viewModelScope)
@@ -230,6 +309,8 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         )
     )
     val uiState: StateFlow<SyncBridgeUiState> = _uiState.asStateFlow()
+
+    private var pendingQrConnectPayload: ControlPacket.QrPairingPayload? = null
 
     private val serviceConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -326,6 +407,46 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     _uiState.update { it.copy(walkieTalkie = wtState) }
                 }
             }
+            launch {
+                fallbackAudioAccessoryCoordinator.uiState.collect { hub ->
+                    _uiState.update { it.copy(audioAccessoryHub = hub) }
+                }
+            }
+            launch {
+                fallbackRemoteScreenHost.state.collect { hostState ->
+                    _uiState.update { it.copy(remoteScreenHost = hostState) }
+                }
+            }
+            launch {
+                fallbackNativeRemoteViewer.state.collect { viewerState ->
+                    _uiState.update { it.copy(remoteScreenViewer = viewerState) }
+                }
+            }
+            launch {
+                fallbackDesktopPresentation.state.collect { presState ->
+                    _uiState.update { it.copy(desktopPresentation = presState) }
+                }
+            }
+            launch {
+                fallbackDesktopPresentation.workspaceState.collect { wsState ->
+                    _uiState.update { it.copy(desktopWorkspace = wsState) }
+                }
+            }
+            launch {
+                fallbackArGlasses.state.collect { arState ->
+                    _uiState.update { it.copy(arGlasses = arState) }
+                }
+            }
+            launch {
+                fallbackDeviceTlsKeystore.state.collect { trustState ->
+                    _uiState.update { it.copy(securityTrust = trustState) }
+                }
+            }
+            launch {
+                fallbackOfflineMeshCoordinator.state.collect { meshState ->
+                    _uiState.update { it.copy(offlineMesh = meshState) }
+                }
+            }
         }
     }
 
@@ -339,10 +460,25 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         fallbackCollectorJob?.cancel()
         fallbackCollectorJob = null
         routerJob?.cancel()
+        pendingQrConnectPayload?.let { queuedPayload ->
+            pendingQrConnectPayload = null
+            router.connectFromQrPayload(queuedPayload)
+        }
         routerJob = viewModelScope.launch {
             launch {
                 router.peers.collect { p ->
                     _connectedPeers.value = p
+                    if (p.isNotEmpty()) {
+                        _uiState.update { state ->
+                            val stillConnecting = state.isConnectingPeerId?.takeIf { target ->
+                                p.none { it.deviceId == target || it.ipAddress == target }
+                            }
+                            state.copy(
+                                hasConnectedInSession = true,
+                                isConnectingPeerId = stillConnecting
+                            )
+                        }
+                    }
                     val peerIpMap = p.mapNotNull { peer ->
                         val ip = peer.ipAddress
                         if (!ip.isNullOrBlank()) (peer.customAliasName ?: peer.deviceName) to ip else null
@@ -356,6 +492,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
             }
+            launch { router.connectingPeerId.collect { connectingId -> _uiState.update { it.copy(isConnectingPeerId = connectingId) } } }
             launch { router.health.collect { h -> _uiState.update { it.copy(transportHealth = h, isBridgeServiceActive = h.isStarted) } } }
             launch { router.packets.collect { pkt -> handleIncomingPacket(pkt) } }
             launch { router.personalDataSyncManager.state.collect { p -> _uiState.update { it.copy(personalData = p) } } }
@@ -401,6 +538,46 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             launch {
                 router.walkieTalkieController.uiState.collect { wtState ->
                     _uiState.update { it.copy(walkieTalkie = wtState) }
+                }
+            }
+            launch {
+                router.audioAccessoryCoordinator.uiState.collect { hub ->
+                    _uiState.update { it.copy(audioAccessoryHub = hub) }
+                }
+            }
+            launch {
+                router.remoteScreenHost.state.collect { hostState ->
+                    _uiState.update { it.copy(remoteScreenHost = hostState) }
+                }
+            }
+            launch {
+                router.nativeRemoteViewer.state.collect { viewerState ->
+                    _uiState.update { it.copy(remoteScreenViewer = viewerState) }
+                }
+            }
+            launch {
+                router.desktopPresentationManager.state.collect { presState ->
+                    _uiState.update { it.copy(desktopPresentation = presState) }
+                }
+            }
+            launch {
+                router.desktopPresentationManager.workspaceState.collect { wsState ->
+                    _uiState.update { it.copy(desktopWorkspace = wsState) }
+                }
+            }
+            launch {
+                router.arGlassesTracker.state.collect { arState ->
+                    _uiState.update { it.copy(arGlasses = arState) }
+                }
+            }
+            launch {
+                router.deviceTlsKeystore.state.collect { trustState ->
+                    _uiState.update { it.copy(securityTrust = trustState) }
+                }
+            }
+            launch {
+                router.offlineMeshCoordinator.state.collect { meshState ->
+                    _uiState.update { it.copy(offlineMesh = meshState) }
                 }
             }
         }
@@ -457,6 +634,246 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     private fun activeClipboardQuickShareManager(): com.omni.syncbridge.clipboard.ClipboardAndQuickShareManager = boundRouter?.clipboardAndQuickShareManager ?: HybridTransportService.activeRouter?.clipboardAndQuickShareManager ?: fallbackClipboardQuickShareManager
     private fun activeUniversalCastEngine(): com.omni.syncbridge.cast.UniversalCastEngine = boundRouter?.universalCastEngine ?: HybridTransportService.activeRouter?.universalCastEngine ?: fallbackUniversalCastEngine
     private fun activeWalkieTalkieController(): com.omni.syncbridge.audio.WalkieTalkieController = boundRouter?.walkieTalkieController ?: HybridTransportService.activeRouter?.walkieTalkieController ?: fallbackWalkieTalkieController
+    private fun activeAudioAccessoryCoordinator(): com.omni.syncbridge.audioaccessory.AudioAccessoryCoordinator = boundRouter?.audioAccessoryCoordinator ?: HybridTransportService.activeRouter?.audioAccessoryCoordinator ?: fallbackAudioAccessoryCoordinator
+    private fun activeRemoteScreenHost(): com.omni.syncbridge.remote.RemoteScreenWebSocketServer = boundRouter?.remoteScreenHost ?: HybridTransportService.activeRouter?.remoteScreenHost ?: fallbackRemoteScreenHost
+    private fun activeNativeRemoteViewer(): com.omni.syncbridge.remote.NativeRemoteViewerClient = boundRouter?.nativeRemoteViewer ?: HybridTransportService.activeRouter?.nativeRemoteViewer ?: fallbackNativeRemoteViewer
+    private fun activeDesktopPresentation(): com.omni.syncbridge.desktop.DesktopPresentationManager = boundRouter?.desktopPresentationManager ?: HybridTransportService.activeRouter?.desktopPresentationManager ?: fallbackDesktopPresentation
+    private fun activeArGlassesTracker(): com.omni.syncbridge.desktop.ArGlassesImuTracker = boundRouter?.arGlassesTracker ?: HybridTransportService.activeRouter?.arGlassesTracker ?: fallbackArGlasses
+    private fun activeDeviceTlsKeystore(): com.omni.syncbridge.security.DeviceTlsKeystore = boundRouter?.deviceTlsKeystore ?: HybridTransportService.activeRouter?.deviceTlsKeystore ?: fallbackDeviceTlsKeystore
+    private fun activeOfflineMeshCoordinator(): com.omni.syncbridge.mesh.OfflineMeshCoordinator = boundRouter?.offlineMeshCoordinator ?: HybridTransportService.activeRouter?.offlineMeshCoordinator ?: fallbackOfflineMeshCoordinator
+
+    // Zero-Trust Security Verification & Dual-Radio Offline Mesh Chat Actions
+    fun openSecurityVerificationDialog(peerId: String?) {
+        _uiState.update { it.copy(securityDialogPeerId = peerId) }
+    }
+    fun togglePeerManuallyVerified(peerId: String, verified: Boolean) {
+        activeDeviceTlsKeystore().markPeerManuallyVerified(peerId, verified)
+    }
+    fun acceptChangedPeerCertificate(peerId: String, peerName: String, newFingerprint: String) {
+        activeDeviceTlsKeystore().acceptChangedPeerKey(peerId, peerName, newFingerprint)
+    }
+    fun dismissMitmSecurityAlert() {
+        activeDeviceTlsKeystore().dismissMitmAlert()
+        _uiState.update { it.copy(securityDialogPeerId = null) }
+    }
+    fun sendOfflineMeshMessage(text: String, targetDeviceId: String = "*") {
+        activeOfflineMeshCoordinator().sendChatMessage(text, isVoiceNote = false, targetDeviceId = targetDeviceId)
+    }
+    fun sendOfflineMeshTyping(isTyping: Boolean) {
+        activeOfflineMeshCoordinator().sendTypingPulse(isTyping)
+    }
+    fun sendOfflineMeshVoiceMarker(targetDeviceId: String = "*") {
+        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+            getApplication(),
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val mesh = activeOfflineMeshCoordinator()
+        activeWalkieTalkieController().toggleOfflineMeshVoiceCapture(
+            hasMicPermission = hasMic,
+            onRecordingStateChanged = { recording -> mesh.setVoicePttRecordingState(recording) },
+            onClipCaptured = { adpcmBytes, durationMs ->
+                mesh.sendVoicePttClip(adpcmBytes, durationMs, targetDeviceId = targetDeviceId)
+            }
+        )
+    }
+    fun playOfflineMeshVoiceClip(adpcmBase64: String) {
+        val raw = runCatching {
+            android.util.Base64.decode(adpcmBase64, android.util.Base64.DEFAULT)
+        }.getOrNull() ?: return
+        if (raw.isNotEmpty()) {
+            activeWalkieTalkieController().playOfflineMeshVoiceClip(raw)
+        }
+    }
+
+    // Remote Screen Control (AnyScreen WebClient + Native Viewer) & PXS Desktop Actions
+    fun setRemoteHostDialogVisible(visible: Boolean) {
+        _uiState.update { it.copy(showRemoteHostDialog = visible) }
+    }
+    fun startRemoteScreenHost(mediaProjection: MediaProjection?) {
+        activeRemoteScreenHost().startHosting(mediaProjection = mediaProjection)
+    }
+    fun stopRemoteScreenHost() {
+        activeRemoteScreenHost().stopHosting()
+        val state = _uiState.value
+        val castIdle = state.universalCast.mode == com.omni.syncbridge.cast.CastOperatingMode.IDLE
+        if (castIdle && !state.audioEngine.isCapturing && !state.audioEngine.isLiveMicCapturing && !state.walkieTalkie.isActive) {
+            runCatching {
+                com.omni.syncbridge.service.AudioCaptureForegroundService.stop(getApplication())
+            }
+        }
+    }
+    fun connectNativeRemoteViewer(hostIp: String, pairingCode: String, deviceName: String = hostIp) {
+        _uiState.update { it.copy(showRemoteHostDialog = false) }
+        activeNativeRemoteViewer().openAndConnect(
+            hostIp = hostIp,
+            pairingCode = pairingCode,
+            deviceName = deviceName
+        )
+    }
+    fun closeNativeRemoteViewer() {
+        activeNativeRemoteViewer().disconnect(keepViewerOpen = false)
+    }
+    fun attachRemoteViewerSurface(surface: android.view.Surface?) {
+        activeNativeRemoteViewer().attachSurface(surface)
+    }
+    fun sendRemoteViewerTap(normX: Float, normY: Float) = activeNativeRemoteViewer().sendTap(normX, normY)
+    fun sendRemoteViewerTouch(action: String, normX: Float, normY: Float) = activeNativeRemoteViewer().sendTouch(action, normX, normY)
+    fun sendRemoteViewerKey(key: String) = activeNativeRemoteViewer().sendKey(key)
+    fun sendRemoteViewerText(text: String) = activeNativeRemoteViewer().sendText(text)
+    fun requestRemoteViewerKeyframe() = activeNativeRemoteViewer().requestKeyFrame()
+    fun toggleRemoteViewerMute(muted: Boolean) = activeNativeRemoteViewer().setAudioMuted(muted)
+
+    fun setPxsDesktopStudioVisible(visible: Boolean) {
+        if (visible) {
+            activeDesktopPresentation().refreshExternalDisplays()
+            activeArGlassesTracker().scanAttachedGlasses()
+        }
+        _uiState.update { it.copy(showPxsDesktopStudio = visible) }
+    }
+    fun selectPxsModality(modality: com.omni.syncbridge.cast.PxsProjectionModality) {
+        _uiState.update { it.copy(selectedPxsModality = modality) }
+    }
+    fun updateDesktopWorkspace(next: com.omni.syncbridge.desktop.DesktopWorkspaceState) {
+        activeDesktopPresentation().updateWorkspace(next)
+    }
+    fun moveDesktopTrackpadCursor(dx: Float, dy: Float) {
+        val mgr = activeDesktopPresentation()
+        mgr.moveCursor(dx, dy)
+        if (_uiState.value.remoteScreenViewer.isConnected) {
+            val (nx, ny) = mgr.normalizedCursorPosition()
+            activeNativeRemoteViewer().sendTouch("move", nx, ny)
+        }
+    }
+    fun sendDesktopTrackpadTap() {
+        val mgr = activeDesktopPresentation()
+        val ws = mgr.workspaceState.value
+        val hit = ws.windows
+            .filterNot { it.isMinimized }
+            .sortedByDescending { it.zIndex }
+            .firstOrNull { it.bounds.contains(ws.cursorPosition.x, ws.cursorPosition.y) }
+        if (hit != null) {
+            mgr.updateWorkspace(com.omni.syncbridge.desktop.PxsDesktopWindowManager.focusWindow(ws, hit.id))
+        }
+        if (_uiState.value.remoteScreenViewer.isConnected) {
+            val (nx, ny) = mgr.normalizedCursorPosition()
+            activeNativeRemoteViewer().sendTap(nx, ny)
+        }
+    }
+    fun sendDesktopTrackpadSecondaryTap() {
+        if (_uiState.value.remoteScreenViewer.isConnected) {
+            activeNativeRemoteViewer().sendKey("back")
+        }
+    }
+    fun sendDesktopTrackpadScroll(dx: Float, dy: Float) {
+        if (_uiState.value.remoteScreenViewer.isConnected) {
+            val (nx, ny) = activeDesktopPresentation().normalizedCursorPosition()
+            activeNativeRemoteViewer().sendScroll(nx, ny, dx, dy)
+        }
+    }
+    fun handleDesktopTrackpadPinchZoom(scaleFactor: Float) {
+        val mgr = activeDesktopPresentation()
+        val ws = mgr.workspaceState.value
+        val activeId = ws.activeWindowId ?: return
+        val win = ws.windows.firstOrNull { it.id == activeId && !it.isMinimized } ?: return
+        val clampedScale = scaleFactor.coerceIn(0.8f, 1.25f)
+        val dx = win.bounds.width * (clampedScale - 1f)
+        val dy = win.bounds.height * (clampedScale - 1f)
+        mgr.updateWorkspace(
+            com.omni.syncbridge.desktop.PxsDesktopWindowManager.resizeWindow(
+                state = ws,
+                windowId = activeId,
+                zone = com.omni.syncbridge.desktop.ResizeZone.BOTTOM_RIGHT,
+                dx = dx,
+                dy = dy
+            )
+        )
+    }
+    fun sendDesktopTrackpadThreeFingerAction(action: com.omni.syncbridge.desktop.TouchpadAction) {
+        if (!_uiState.value.remoteScreenViewer.isConnected) return
+        when (action) {
+            com.omni.syncbridge.desktop.TouchpadAction.ThreeFingerRecents -> activeNativeRemoteViewer().sendKey("recents")
+            com.omni.syncbridge.desktop.TouchpadAction.ThreeFingerHome -> activeNativeRemoteViewer().sendKey("home")
+            else -> Unit
+        }
+    }
+    fun startCableDesktopPresentation(activityContext: Context) {
+        activeDesktopPresentation().startExternalPresentation(activityContext)
+    }
+    fun stopCableDesktopPresentation() = activeDesktopPresentation().stopExternalPresentation()
+    fun refreshExternalDisplays() = activeDesktopPresentation().refreshExternalDisplays()
+    fun openDeveloperOptionsForDesktop(ctx: Context) = activeDesktopPresentation().openDeveloperOptions(ctx)
+    fun scanArGlasses() { activeArGlassesTracker().scanAttachedGlasses() }
+    fun startArGlassesTracking() { activeArGlassesTracker().startTracking() }
+    fun stopArGlassesTracking() { activeArGlassesTracker().stopTracking() }
+    fun recenterArGlasses() { activeArGlassesTracker().recenter() }
+
+    // Bluetooth-Only Audio Accessory (Headphones / Neckbands / Earbuds) Actions
+    fun startBluetoothAudioAccessoryScan() = activeAudioAccessoryCoordinator().startBluetoothAudioScan()
+    fun stopBluetoothAudioAccessoryScan() = activeAudioAccessoryCoordinator().stopBluetoothAudioScan()
+    fun refreshDetectedAudioAccessories() = activeAudioAccessoryCoordinator().refreshDetectedAccessories()
+    fun addBluetoothAudioAccessory(candidate: com.omni.syncbridge.audioaccessory.BluetoothAudioCandidate) {
+        val saved = activeAudioAccessoryCoordinator().addBluetoothAudioAccessory(candidate)
+        openAudioAccessoryWorkspace(saved.macAddress)
+    }
+    fun removeAudioAccessory(macAddress: String) = activeAudioAccessoryCoordinator().removeAudioAccessory(macAddress)
+    fun renameAudioAccessory(macAddress: String, newAlias: String) = activeAudioAccessoryCoordinator().renameAudioAccessory(macAddress, newAlias)
+    fun openAudioAccessoryWorkspace(macAddress: String) {
+        _uiState.update { it.copy(selectedWorkspacePeerId = null) }
+        activeAudioAccessoryCoordinator().selectAccessory(macAddress)
+    }
+    fun closeAudioAccessoryWorkspace() = activeAudioAccessoryCoordinator().selectAccessory(null)
+    fun connectAudioAccessory(macAddress: String) {
+        viewModelScope.launch { activeAudioAccessoryCoordinator().connectAccessory(macAddress) }
+    }
+    fun disconnectAudioAccessory(macAddress: String) {
+        viewModelScope.launch { activeAudioAccessoryCoordinator().disconnectAccessory(macAddress) }
+    }
+    fun refreshAudioAccessory(macAddress: String) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.refreshAll() }
+    fun setAccessoryAncMode(macAddress: String, mode: com.omni.syncbridge.audioaccessory.AncMode) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setAncMode(mode) }
+    fun setAccessoryWindNoise(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setWindNoiseReduction(enabled) }
+    fun setAccessoryVocalBoost(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setVocalBoost(enabled) }
+    fun setAccessoryEqPreset(macAddress: String, preset: com.omni.syncbridge.audioaccessory.AccessoryEqPreset) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setEqPreset(preset) }
+    fun setAccessoryCustom10BandEq(macAddress: String, gainsDb: List<Int>) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setCustomEq10Band(gainsDb) }
+    fun setAccessorySpatialAudio(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setSpatialAudio(enabled) }
+    fun setAccessoryDynamicBass(macAddress: String, enabled: Boolean, level: Int) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setDynamicBass(enabled, level) }
+    fun setAccessoryVolumeEnhancer(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setVolumeEnhancer(enabled) }
+    fun setAccessoryDualConnection(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setDualConnectionEnabled(enabled) }
+    fun refreshAccessoryPairedHosts(macAddress: String) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.refreshPairedHosts().map { } }
+    fun connectAccessorySecondaryHost(macAddress: String, hostMac: ByteArray) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.connectSecondaryHost(hostMac) }
+    fun disconnectAccessorySecondaryHost(macAddress: String, hostMac: ByteArray) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.disconnectSecondaryHost(hostMac) }
+    fun swapAccessorySecondaryHost(macAddress: String, currentMac: ByteArray, targetMac: ByteArray) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.swapSecondaryHost(currentMac, targetMac) }
+    fun setAccessoryControlMapping(macAddress: String, entries: List<com.omni.syncbridge.audioaccessory.ButtonConfigEntry>) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setControlMapping(entries) }
+    fun setAccessoryDualTouchGameMode(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setDualTouchGameMode(enabled) }
+    fun setAccessoryGameMode(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setGameMode(enabled) }
+    fun setAccessoryAutoAnswer(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setAutoAnswer(enabled) }
+    fun setAccessoryFindMyPhone(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setFindMyPhoneEnabled(enabled) }
+    fun setAccessoryInEarDetection(macAddress: String, enabled: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setInEarDetection(enabled) }
+    fun startAccessoryFitTest(macAddress: String) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.startFitTest() }
+    fun setAccessoryFindEarbuds(macAddress: String, ringing: Boolean) =
+        activeAudioAccessoryCoordinator().executeControl(macAddress) { it.setFindEarbuds(ringing) }
+    fun dismissAccessoryFindMyPhone() = activeAudioAccessoryCoordinator().dismissFindMyPhoneAlert()
+    fun openSystemMediaOutputSwitcher() = activeHeadphoneController().launchSystemMediaOutputSwitcherSlice()
 
     fun toggleWalkieTalkieForPeer(peerId: String, hasMicPermission: Boolean): Boolean =
         activeWalkieTalkieController().toggleWalkieTalkie(peerId, _connectedPeers.value, hasMicPermission)
@@ -482,7 +899,17 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
 
     // Universal Cast, Miracast WFD & Wireless Desktop Actions
     fun setCastProtocol(protocol: com.omni.syncbridge.cast.CastProtocolType) = activeUniversalCastEngine().setSelectedProtocol(protocol)
-    fun setCastReceiverEnabled(enabled: Boolean) = activeUniversalCastEngine().setReceiverModeEnabled(enabled)
+    fun setCastContentMode(mode: com.omni.syncbridge.cast.CastContentMode) = activeUniversalCastEngine().setSelectedContentMode(mode)
+    fun setCastReceiverEnabled(enabled: Boolean) {
+        activeUniversalCastEngine().setReceiverModeEnabled(enabled)
+        if (!enabled && _uiState.value.isCastReceiverFullScreenOpen) {
+            _uiState.update { it.copy(isCastReceiverFullScreenOpen = false) }
+        }
+    }
+    fun openCastReceiverFullScreen(open: Boolean) {
+        activeUniversalCastEngine().setReceiverModeEnabled(open)
+        _uiState.update { it.copy(isCastReceiverFullScreenOpen = open) }
+    }
     fun attachCastReceiverSurface(surface: android.view.Surface?) = activeUniversalCastEngine().attachReceiverSurface(surface)
     fun startCastDiscovery() = activeUniversalCastEngine().startDiscovery()
     fun startCastSenderSession(
@@ -490,7 +917,38 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         protocol: com.omni.syncbridge.cast.CastProtocolType = _uiState.value.universalCast.selectedProtocol,
         enableDesktopMode: Boolean = false,
         mediaProjection: MediaProjection? = null
-    ) = activeUniversalCastEngine().startSenderSession(targetIp, protocol, enableDesktopMode, mediaProjection)
+    ) = activeUniversalCastEngine().startSenderSession(
+        targetIp = targetIp,
+        protocol = protocol,
+        enableDesktopMode = enableDesktopMode,
+        mediaProjection = mediaProjection,
+        contentMode = _uiState.value.universalCast.selectedContentMode
+    )
+    fun startAudioCastToPeers() {
+        activeUniversalCastEngine().setSelectedContentMode(com.omni.syncbridge.cast.CastContentMode.AUDIO_CAST)
+        activeUniversalCastEngine().startSenderSession(
+            targetIp = _connectedPeers.value.firstOrNull { !it.ipAddress.isNullOrBlank() }?.ipAddress.orEmpty(),
+            protocol = _uiState.value.universalCast.selectedProtocol,
+            enableDesktopMode = false,
+            mediaProjection = null,
+            contentMode = com.omni.syncbridge.cast.CastContentMode.AUDIO_CAST
+        )
+        studioController.createBroadcastGroup(StudioStreamType.SYSTEM_AUDIO)
+    }
+    fun startCameraAndMicCast(targetIp: String, enableLocalMonitor: Boolean = false) {
+        val cleanIp = targetIp.trim()
+        activeUniversalCastEngine().setSelectedContentMode(com.omni.syncbridge.cast.CastContentMode.CAMERA_MIC_CAST)
+        studioController.startLiveMicCapture(enableLocalMonitor = enableLocalMonitor)
+        if (cleanIp.isNotEmpty()) {
+            activeUniversalCastEngine().startSenderSession(
+                targetIp = cleanIp,
+                protocol = _uiState.value.universalCast.selectedProtocol,
+                enableDesktopMode = false,
+                mediaProjection = null,
+                contentMode = com.omni.syncbridge.cast.CastContentMode.CAMERA_MIC_CAST
+            )
+        }
+    }
     fun stopCastSenderSession() = activeUniversalCastEngine().stopSenderSession()
 
     // Low-Battery Power Task Gate Action
@@ -547,10 +1005,18 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     // Comms / Dialer / SMS (Fixes Bug C1 & D1: Never dispatch duplicate DIAL or SMS packets!)
-    fun dialFromCompanion(phoneNumber: String, simSlotIndex: Int = _uiState.value.preferredOutgoingSimSlot) {
+    fun dialNumberWithSim(phoneNumber: String, simSlotIndex: Int) {
         val clean = phoneNumber.trim()
         if (clean.isEmpty()) return
-        activeTelecomBridge().dialFromCompanion(clean, simSlotIndex = simSlotIndex)
+        val workspacePeerId = _uiState.value.selectedWorkspacePeerId
+        if (!workspacePeerId.isNullOrBlank()) {
+            workspaceController.dialNumber(workspacePeerId, clean, simSlotIndex)
+        } else {
+            activeTelecomBridge().dialFromCompanion(clean, simSlotIndex = simSlotIndex)
+        }
+    }
+    fun dialFromCompanion(phoneNumber: String, simSlotIndex: Int = _uiState.value.preferredOutgoingSimSlot) {
+        dialNumberWithSim(phoneNumber, simSlotIndex)
     }
     fun sendSmsReply(
         recipientAddress: String,
@@ -824,9 +1290,14 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
 
     // Transport & QR
     fun startBluetoothDiscoveryScan(): Boolean = (boundRouter ?: HybridTransportService.activeRouter)?.startBtDiscoveryScan() ?: false
+    fun startWifiDiscoveryScan(): Boolean = (boundRouter ?: HybridTransportService.activeRouter)?.startWifiDiscoveryScan() ?: false
     fun stopBluetoothDiscoveryScan() { (boundRouter ?: HybridTransportService.activeRouter)?.stopBtDiscoveryScan() }
-    fun connectSavedOrScannedPeer(device: DiscoveredBtDevice) { (boundRouter ?: HybridTransportService.activeRouter)?.connectBtDevice(device.macAddress) }
+    fun connectSavedOrScannedPeer(device: DiscoveredBtDevice) {
+        _uiState.update { it.copy(isConnectingPeerId = device.peerDeviceId.ifBlank { device.macAddress }) }
+        (boundRouter ?: HybridTransportService.activeRouter)?.connectBtDevice(device.macAddress)
+    }
     fun connectSavedOrScannedPeer(peerId: String) {
+        _uiState.update { it.copy(isConnectingPeerId = peerId) }
         val saved = _uiState.value.savedPeers.firstOrNull { it.deviceId == peerId }
         val mac = saved?.btMac.orEmpty()
         if (mac.isNotBlank()) {
@@ -835,13 +1306,21 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             (boundRouter ?: HybridTransportService.activeRouter)?.connectSavedPeerByIp(peerId, saved!!.lastIp!!)
         }
     }
-    fun connectBluetoothDevice(macAddress: String) { (boundRouter ?: HybridTransportService.activeRouter)?.connectBtDevice(macAddress) }
-    fun connectLanPeer(peer: DiscoveredLanPeer) { (boundRouter ?: HybridTransportService.activeRouter)?.connectLanPeer(peer) }
+    fun connectBluetoothDevice(macAddress: String) {
+        _uiState.update { it.copy(isConnectingPeerId = macAddress) }
+        (boundRouter ?: HybridTransportService.activeRouter)?.connectBtDevice(macAddress)
+    }
+    fun connectLanPeer(peer: DiscoveredLanPeer) {
+        _uiState.update { it.copy(isConnectingPeerId = peer.deviceId.ifBlank { peer.host }) }
+        (boundRouter ?: HybridTransportService.activeRouter)?.connectLanPeer(peer)
+    }
     fun connectBluetoothDevice(device: DiscoveredBtDevice) { connectSavedOrScannedPeer(device) }
     fun initiatePairingWithBtPeer(device: DiscoveredBtDevice) {
+        val targetId = device.peerDeviceId.ifBlank { device.macAddress }
+        _uiState.update { it.copy(isConnectingPeerId = targetId) }
         val peerRole = device.advertisedRole ?: if (_uiState.value.isHubRole) TopologyMode.RECEIVER else TopologyMode.HOST
         (boundRouter ?: HybridTransportService.activeRouter)?.initiatePairingWithPeer(
-            peerDeviceId = device.peerDeviceId.ifBlank { device.macAddress },
+            peerDeviceId = targetId,
             peerDeviceName = device.name,
             peerRole = peerRole,
             transport = TransportType.BLUETOOTH_RFCOMM,
@@ -849,6 +1328,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
     fun initiatePairingWithLanPeer(peer: DiscoveredLanPeer) {
+        _uiState.update { it.copy(isConnectingPeerId = peer.deviceId.ifBlank { peer.host }) }
         (boundRouter ?: HybridTransportService.activeRouter)?.initiatePairingWithPeer(
             peerDeviceId = peer.deviceId,
             peerDeviceName = peer.deviceName,
@@ -857,8 +1337,14 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             ipAddress = peer.host
         )
     }
-    fun acceptIncomingPairing() { (boundRouter ?: HybridTransportService.activeRouter)?.acceptIncomingPairing() }
-    fun declineIncomingPairing() { (boundRouter ?: HybridTransportService.activeRouter)?.declineIncomingPairing() }
+    fun acceptIncomingPairing() {
+        (boundRouter ?: HybridTransportService.activeRouter)?.acceptIncomingPairing()
+        _uiState.update { it.copy(isConnectingPeerId = null) }
+    }
+    fun declineIncomingPairing() {
+        (boundRouter ?: HybridTransportService.activeRouter)?.declineIncomingPairing()
+        _uiState.update { it.copy(isConnectingPeerId = null) }
+    }
     fun disconnectBluetoothDevice(deviceId: String) { (boundRouter ?: HybridTransportService.activeRouter)?.disconnectBtDevice(deviceId) }
     fun removeSavedPeer(deviceId: String) { settingsStore.removeSavedPeer(deviceId); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
     fun renameSavedPeer(deviceId: String, name: String) { settingsStore.renameSavedPeer(deviceId, name); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
@@ -950,17 +1436,32 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val fastIp = payload.lanIpv4.ifBlank { payload.lastKnownIp.orEmpty() }
         val s = SavedPeerRecord(
             deviceId = payload.deviceId,
-            customName = existingSaved?.customName ?: payload.deviceName,
+            customName = existingSaved?.customName?.ifBlank { payload.deviceName } ?: payload.deviceName,
             btMac = payload.btMac.ifBlank { existingSaved?.btMac.orEmpty() },
             wifiDirectMac = payload.wifiDirectMac.ifBlank { existingSaved?.wifiDirectMac.orEmpty() },
             lastIp = fastIp.ifBlank { existingSaved?.lastIp },
             isDefault = true,
+            savedHotspotSsid = payload.wifiDirectSsid.ifBlank { existingSaved?.savedHotspotSsid },
+            savedHotspotPassword = payload.wifiDirectPassphrase.ifBlank { existingSaved?.savedHotspotPassword },
             hasSimCard = payload.hasSimCard || (existingSaved?.hasSimCard == true),
+            topologyMode = payload.topologyMode,
             sessionAuthToken = payload.sessionAuthToken.ifBlank { existingSaved?.sessionAuthToken.orEmpty() }
         )
         settingsStore.upsertSavedPeer(s)
-        _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value, defaultPeerId = payload.deviceId) }
-        (boundRouter ?: HybridTransportService.activeRouter)?.connectFromQrPayload(payload)
+        _uiState.update {
+            it.copy(
+                savedPeers = settingsStore.savedPeers.value,
+                defaultPeerId = payload.deviceId,
+                isConnectingPeerId = payload.deviceId
+            )
+        }
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        if (router != null) {
+            pendingQrConnectPayload = null
+            router.connectFromQrPayload(payload)
+        } else {
+            pendingQrConnectPayload = payload
+        }
     }
 
     // Settings & Pre-Connect

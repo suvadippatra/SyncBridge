@@ -19,10 +19,8 @@ fun CommsHubScreen(
     workspaceMode: CommsWorkspaceMode = CommsWorkspaceMode.ALL,
     dismissedCapabilityNotice: Boolean = true,
     onDismissCapabilityNotice: () -> Unit = {},
-    onDialNumber: (String) -> Unit,
-    onSendSms: (String, String, Long?) -> Unit,
-    onDialNumberWithSim: ((String, Int) -> Unit)? = null,
-    onSendSmsWithSim: ((String, String, Long?, Int) -> Unit)? = null,
+    onDialNumber: (number: String, simSlotIndex: Int) -> Unit,
+    onSendSms: (address: String, body: String, threadId: Long?, simSlotIndex: Int) -> Unit,
     onSelectSmsThread: (Long, String?) -> Unit = { _, _ -> },
     onSyncContacts: () -> Unit,
     onSyncCallHistory: () -> Unit,
@@ -38,7 +36,12 @@ fun CommsHubScreen(
     preferredSimSlot: Int = selectedSimSlotIndex,
     onSelectSimSlotIndex: (Int) -> Unit = {},
     onSelectPreferredSimSlot: (Int) -> Unit = onSelectSimSlotIndex,
-    onSelectCommsSource: (CommsSourceTarget) -> Unit = {}
+    onSelectCommsSource: (CommsSourceTarget) -> Unit = {},
+    meshState: com.omni.syncbridge.mesh.OfflineMeshUiState = com.omni.syncbridge.mesh.OfflineMeshUiState(),
+    onSendMeshMessage: (String, String) -> Unit = { _, _ -> },
+    onMeshTypingChanged: (Boolean) -> Unit = {},
+    onSendMeshVoiceMarker: (String) -> Unit = {},
+    onPlayMeshVoiceClip: (String) -> Unit = {}
 ) {
     val activeSlot = if (selectedSimSlotIndex != -1) selectedSimSlotIndex else preferredSimSlot
     DelegateCommsHubScreen(
@@ -49,12 +52,8 @@ fun CommsHubScreen(
         workspaceMode = workspaceMode,
         dismissedCapabilityNotice = dismissedCapabilityNotice,
         onDismissCapabilityNotice = onDismissCapabilityNotice,
-        onDialNumber = { number ->
-            if (onDialNumberWithSim != null) onDialNumberWithSim(number, activeSlot) else onDialNumber(number)
-        },
-        onSendSms = { addr, body, threadId ->
-            if (onSendSmsWithSim != null) onSendSmsWithSim(addr, body, threadId, activeSlot) else onSendSms(addr, body, threadId)
-        },
+        onDialNumber = onDialNumber,
+        onSendSms = onSendSms,
         onSelectSmsThread = onSelectSmsThread,
         onSyncContacts = onSyncContacts,
         onSyncCallHistory = onSyncCallHistory,
@@ -71,6 +70,11 @@ fun CommsHubScreen(
             onSelectSimSlotIndex(slot)
             onSelectPreferredSimSlot(slot)
         },
-        onSelectCommsSource = onSelectCommsSource
+        onSelectCommsSource = onSelectCommsSource,
+        meshState = meshState,
+        onSendMeshMessage = onSendMeshMessage,
+        onMeshTypingChanged = onMeshTypingChanged,
+        onSendMeshVoiceMarker = onSendMeshVoiceMarker,
+        onPlayMeshVoiceClip = onPlayMeshVoiceClip
     )
 }

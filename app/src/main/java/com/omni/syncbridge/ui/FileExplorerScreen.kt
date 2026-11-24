@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -67,6 +68,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +90,7 @@ import com.omni.syncbridge.RemoteFileEntry
 import com.omni.syncbridge.files.FileTransferRecord
 import com.omni.syncbridge.files.QueuedTransferStatus
 import com.omni.syncbridge.files.TransferDirection
+import com.omni.syncbridge.ui.components.CompactSearchBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -122,15 +125,100 @@ fun FileExplorerScreen(
     onToggleRequireFileAcceptConfirmation: (Boolean) -> Unit = {},
     onApproveIncomingTransfer: (String) -> Unit = {},
     onCancelOrRemoveTransfer: (String) -> Unit = {},
-    onClearCompletedTransfers: () -> Unit = {}
+    onClearCompletedTransfers: () -> Unit = {},
+    onRequestHostStorageAccess: () -> Unit = onRefreshDirectory
 ) {
-    var previewLocalStorageWhenDisconnected by remember { mutableStateOf(false) }
     var selectedOtherFileForDownload by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var isDraggingStreamSlider by remember { mutableStateOf(false) }
     var streamScrubProgress by remember { mutableFloatStateOf(0f) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
 
     val primaryPeer = peers.firstOrNull()
     val hasRemotePeer = peers.isNotEmpty() || fileState.selectedPeerHost != null
+    val hasStorageAccess = hasRemotePeer && (primaryPeer?.capabilities?.hasStoragePermission != false)
+
+    // Clean Permission & Offline Guard: hide toolbar, breadcrumbs, queue, and directory controls
+    if (!hasRemotePeer || !hasStorageAccess) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            ElevatedCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 420.dp)
+                    .testTag(if (!hasRemotePeer) "files_not_connected_card" else "files_storage_permission_card"),
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.size(56.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (!hasRemotePeer) Icons.Default.CloudOff else Icons.Default.Storage,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (!hasRemotePeer) "No Device Connected" else "Host Storage Access Required",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                    if (!hasRemotePeer) {
+                        Button(
+                            onClick = onGoToDevicesTab,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("go_to_devices_button")
+                        ) {
+                            Text("Connect a Device", maxLines = 1, softWrap = false)
+                        }
+                    } else {
+                        Button(
+                            onClick = onRequestHostStorageAccess,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("request_host_storage_access_button")
+                        ) {
+                            Text("Request Host Storage Access", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val filteredEntries = remember(fileState.entries, searchQuery) {
+        val clean = searchQuery.trim()
+        if (clean.isEmpty()) fileState.entries
+        else fileState.entries.filter { entry ->
+            entry.name.contains(clean, ignoreCase = true)
+        }
+    }
+
+    val showTransfersCard = fileState.transferRecords.isNotEmpty() ||
+        (!fileState.lastError.isNullOrBlank() && fileState.lastError.contains("storage", ignoreCase = true))
 
     LazyColumn(
         modifier = Modifier
@@ -139,7 +227,7 @@ fun FileExplorerScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Clean Toolbar & Breadcrumbs (Zero Text Clipping!)
+        // 1. Clean Toolbar & Breadcrumbs
         item {
             CleanFilesToolbarAndBreadcrumbsCard(
                 currentPath = fileState.currentPath,
@@ -153,18 +241,30 @@ fun FileExplorerScreen(
             )
         }
 
-        // 1B. Transfers & Offline Send Queue Card (Shows received files in Downloads/SyncBridge, queued offline sends, & privacy toggle!)
+        // 1A. Universal Compact Search Bar for Files
         item {
-            TransfersAndOfflineQueueCard(
-                transferRecords = fileState.transferRecords,
-                requireConfirmation = fileState.requireFileAcceptConfirmation,
-                lastError = fileState.lastError,
-                onToggleRequireConfirmation = onToggleRequireFileAcceptConfirmation,
-                onApproveTransfer = onApproveIncomingTransfer,
-                onCancelTransfer = onCancelOrRemoveTransfer,
-                onClearCompleted = onClearCompletedTransfers,
-                onQueueNewFile = onRequestUploadFile
+            CompactSearchBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "Search files...",
+                testTag = "files_search_input"
             )
+        }
+
+        // 1B. Active Transfers Card (only shown when active/queued transfers or storage errors exist)
+        if (showTransfersCard) {
+            item {
+                TransfersAndOfflineQueueCard(
+                    transferRecords = fileState.transferRecords,
+                    requireConfirmation = fileState.requireFileAcceptConfirmation,
+                    lastError = fileState.lastError,
+                    onToggleRequireConfirmation = onToggleRequireFileAcceptConfirmation,
+                    onApproveTransfer = onApproveIncomingTransfer,
+                    onCancelTransfer = onCancelOrRemoveTransfer,
+                    onClearCompleted = onClearCompletedTransfers,
+                    onQueueNewFile = onRequestUploadFile
+                )
+            }
         }
 
         // 2. Single Sleek Animated Auto-Elevation Progress Banner when Connected via Bluetooth Only
@@ -483,85 +583,8 @@ fun FileExplorerScreen(
             }
         }
 
-        // 5. Connection Empty State OR File & Folder List (3-Column Grid on Tablet, List on Phone)
-        if (!hasRemotePeer && !fileState.isTransportElevating && !previewLocalStorageWhenDisconnected) {
-            item {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("files_not_connected_card"),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            modifier = Modifier.size(60.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.CloudOff,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
-                        Text(
-                            text = "Device Offline — Offline Send Queue Ready",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center
-                        )
-                        Text(
-                            text = "You can pick files to send right now. SyncBridge remembers this saved device and will automatically transfer queued files the next time you connect.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-                        Button(
-                            onClick = onRequestUploadFile,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("queue_file_offline_button")
-                        ) {
-                            Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Queue File for Next Connect")
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FilledTonalButton(
-                                onClick = onGoToDevicesTab,
-                                modifier = Modifier.testTag("go_to_devices_button")
-                            ) {
-                                Text("Go to Devices")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    previewLocalStorageWhenDisconnected = true
-                                    onRefreshDirectory()
-                                },
-                                modifier = Modifier.testTag("browse_local_storage_button")
-                            ) {
-                                Text("Local Storage")
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (fileState.entries.isEmpty()) {
+        // 5. File & Folder List (3-Column Grid on Tablet, Minimalist Single-Line List on Phone)
+        if (filteredEntries.isEmpty()) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(
@@ -577,7 +600,7 @@ fun FileExplorerScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Folder is empty",
+                            text = if (fileState.entries.isEmpty()) "Folder is empty" else "No matching files",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -588,13 +611,13 @@ fun FileExplorerScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Reload Directory")
+                            Text("Reload")
                         }
                     }
                 }
             }
         } else if (isExpanded) {
-            items(fileState.entries.chunked(3), key = { chunk -> chunk.first().path }) { rowEntries ->
+            items(filteredEntries.chunked(3), key = { chunk -> chunk.first().path }) { rowEntries ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -621,7 +644,7 @@ fun FileExplorerScreen(
                 }
             }
         } else {
-            items(fileState.entries, key = { it.path }) { entry ->
+            items(filteredEntries, key = { it.path }) { entry ->
                 GoogleFilesStyleEntryRow(
                     entry = entry,
                     peerHost = fileState.selectedPeerHost,
@@ -1105,25 +1128,28 @@ private fun GoogleFilesStyleEntryRow(
                     }
                 }
 
-                Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
                         text = entry.name,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                    Text(
-                        text = if (entry.isDirectory) {
-                            "Folder · ${formatFileDate(entry.lastModified)}"
-                        } else {
-                            "${formatBytes(entry.sizeBytes)} · ${formatFileDate(entry.lastModified)}"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (!entry.isDirectory && entry.sizeBytes > 0L) {
+                        Text(
+                            text = formatBytes(entry.sizeBytes),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
 

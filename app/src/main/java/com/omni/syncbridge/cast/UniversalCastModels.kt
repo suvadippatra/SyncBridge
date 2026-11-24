@@ -22,6 +22,12 @@ enum class CastProtocolType(val label: String) {
     SYNCBRIDGE_DIRECT("SyncBridge Direct Cast")
 }
 
+enum class CastContentMode(val label: String) {
+    AUDIO_CAST("Audio Cast"),
+    SCREEN_CAST("Screen Cast"),
+    CAMERA_MIC_CAST("Camera & Mic Cast")
+}
+
 data class DiscoveredCastSink(
     val id: String,
     val friendlyName: String,
@@ -53,9 +59,48 @@ data class CastSessionTelemetry(
     val launchedDesktopPackage: String? = null
 )
 
+enum class PxsProjectionModality(val label: String) {
+    CABLE_DP_ALT("Cable DP Alt"),
+    ANYSCREEN_WEB("AnyScreen Web"),
+    DIRECT_SCREEN("DirectScreen"),
+    AR_GLASSES_3DOF("AR Glasses 3DoF")
+}
+
+data class RemoteScreenHostUiState(
+    val isHosting: Boolean = false,
+    val webClientUrl: String = "",
+    val wsEndpointUrl: String = "",
+    val pairingCode: String = "",
+    val connectedClients: Int = 0,
+    val isTlsEnabled: Boolean = false,
+    val audioCaptureActive: Boolean = false,
+    val fps: Int = 30,
+    val resolutionLabel: String = "1280x720",
+    val statusMessage: String = "Idle"
+)
+
+data class RemoteScreenViewerUiState(
+    val isOpen: Boolean = false,
+    val isConnected: Boolean = false,
+    val targetHostIp: String = "",
+    val targetPort: Int = 8765,
+    val targetDeviceName: String = "",
+    val pairingCode: String = "",
+    val videoWidth: Int = 1280,
+    val videoHeight: Int = 720,
+    val framesDecoded: Long = 0L,
+    val isAudioPlaying: Boolean = false,
+    val isAudioMuted: Boolean = false,
+    val isPrivacyPaused: Boolean = false,
+    val privacyMessage: String = "",
+    val statusMessage: String = "Disconnected"
+)
+
 data class UniversalCastUiState(
     val mode: CastOperatingMode = CastOperatingMode.IDLE,
     val selectedProtocol: CastProtocolType = CastProtocolType.GOOGLE_CAST,
+    val selectedContentMode: CastContentMode = CastContentMode.SCREEN_CAST,
+    val selectedModality: PxsProjectionModality = PxsProjectionModality.ANYSCREEN_WEB,
     val receiverEnabled: Boolean = false,
     val receiverDeviceName: String = "SyncBridge Cast Display",
     val discoveredSinks: List<DiscoveredCastSink> = emptyList(),

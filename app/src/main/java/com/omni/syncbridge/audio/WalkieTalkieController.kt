@@ -412,7 +412,147 @@ class WalkieTalkieController(
         }
     }
 
+    @Volatile
+    private var meshPttRecordingJob: Job? = null
+
+    @Volatile
+    private var meshPttStopRequested: Boolean = false
+
+    val isRecordingOfflineMeshVoice: Boolean
+        get() = meshPttRecordingJob?.isActive == true
+
+    /**
+     * Captures a compact 8 kHz mono 4-bit IMA-ADPCM voice clip (up to [maxDurationMs], default 4s)
+     * for offline mesh E2E transmission. Calling again while recording stops early and sends the clip.
+     */
+    @SuppressLint("MissingPermission")
+    fun toggleOfflineMeshVoiceCapture(
+        hasMicPermission: Boolean,
+        maxDurationMs: Long = 4_000L,
+        onRecordingStateChanged: (Boolean) -> Unit,
+        onClipCaptured: (adpcmBytes: ByteArray, durationMs: Int) -> Unit
+    ): Boolean {
+        if (meshPttRecordingJob?.isActive == true) {
+            meshPttStopRequested = true
+            return true
+        }
+        if (!hasMicPermission) {
+            _uiState.value = _uiState.value.copy(lastError = "Microphone permission required for Mesh PTT")
+            onRecordingStateChanged(false)
+            return false
+        }
+        meshPttStopRequested = false
+        onRecordingStateChanged(true)
+        meshPttRecordingJob = scope.launch(Dispatchers.IO) {
+            val sr = ImaAdpcmCodec.MESH_VOICE_SAMPLE_RATE_HZ
+            val minBuf = runCatching {
+                AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            }.getOrDefault(1600).coerceAtLeast(1600)
+
+            val recorder = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sr,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            }.getOrNull()
+
+            if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { recorder?.release() }
+                onRecordingStateChanged(false)
+                _uiState.value = _uiState.value.copy(lastError = "Unable to start Mesh PTT microphone")
+                return@launch
+            }
+
+            val pcmOut = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(640)
+            val startMs = System.currentTimeMillis()
+            try {
+                recorder.startRecording()
+                while (isActive && !meshPttStopRequested && (System.currentTimeMillis() - startMs) < maxDurationMs) {
+                    val read = recorder.read(chunk, 0, chunk.size)
+                    if (read > 0) {
+                        pcmOut.write(chunk, 0, read)
+                    } else {
+                        delay(10L)
+                    }
+                }
+            } finally {
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                onRecordingStateChanged(false)
+            }
+
+            val rawPcm = pcmOut.toByteArray()
+            if (rawPcm.size >= 640) {
+                val adpcm = ImaAdpcmCodec.encodePcm16Le(rawPcm)
+                val durationMs = ImaAdpcmCodec.estimateDurationMs(adpcm.size, sr)
+                onClipCaptured(adpcm, durationMs)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Decodes and plays back a received 4-bit IMA-ADPCM offline mesh voice PTT clip via [AudioTrack].
+     */
+    fun playOfflineMeshVoiceClip(adpcmBytes: ByteArray) {
+        if (adpcmBytes.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val pcm = ImaAdpcmCodec.decodeToPcm16Le(adpcmBytes)
+            if (pcm.isEmpty()) return@launch
+            val sr = ImaAdpcmCodec.MESH_VOICE_SAMPLE_RATE_HZ
+            val minBuf = runCatching {
+                AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            }.getOrDefault(1600).coerceAtLeast(1600)
+
+            val track = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sr)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build()
+                    )
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .build()
+            }.getOrNull() ?: return@launch
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { track.release() }
+                return@launch
+            }
+            try {
+                track.play()
+                var offset = 0
+                while (offset < pcm.size && isActive) {
+                    val toWrite = (pcm.size - offset).coerceAtMost(minBuf)
+                    val written = track.write(pcm, offset, toWrite)
+                    if (written <= 0) break
+                    offset += written
+                }
+                delay(180L)
+            } finally {
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
+        }
+    }
+
     fun destroy() {
+        meshPttStopRequested = true
+        meshPttRecordingJob?.cancel()
+        meshPttRecordingJob = null
         if (_uiState.value.isActive) {
             stopSession(notifyPeer = true)
         }

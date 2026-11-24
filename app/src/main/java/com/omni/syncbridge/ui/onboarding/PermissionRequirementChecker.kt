@@ -21,6 +21,8 @@ import com.omni.syncbridge.data.SyncBridgeSettingsStore
 
 enum class PreConnectScope(val title: String) {
     CONNECT("Device Link"),
+    CONNECT_BLUETOOTH("Bluetooth Link"),
+    CONNECT_WIFI("Wi-Fi Link"),
     CALLS("Remote Calls"),
     SMS("SMS & OTP Sync"),
     FILES("Wireless Files")
@@ -135,9 +137,11 @@ object PermissionRequirementChecker {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_SCAN)
                 add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
             } else {
                 add(Manifest.permission.BLUETOOTH)
                 add(Manifest.permission.BLUETOOTH_ADMIN)
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
         }.filter { !hasPerm(context, it) }
 
@@ -149,7 +153,13 @@ object PermissionRequirementChecker {
             }
         }.filter { !hasPerm(context, it) }
 
-        if (scope == PreConnectScope.CONNECT || scope == PreConnectScope.CALLS) {
+        val checkBt = scope == PreConnectScope.CONNECT ||
+            scope == PreConnectScope.CONNECT_BLUETOOTH ||
+            scope == PreConnectScope.CALLS
+        val checkWifi = scope == PreConnectScope.CONNECT ||
+            scope == PreConnectScope.CONNECT_WIFI
+
+        if (checkBt) {
             if (btPerms.isNotEmpty()) {
                 missing += MissingRequirementItem(
                     id = "bt_perm",
@@ -160,22 +170,25 @@ object PermissionRequirementChecker {
             }
         }
 
-        if (scope == PreConnectScope.CONNECT) {
+        if (scope == PreConnectScope.CONNECT || scope == PreConnectScope.CONNECT_BLUETOOTH) {
             val btAdapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
             if (btAdapter != null && !btAdapter.isEnabled) {
                 missing += MissingRequirementItem(
                     id = "bt_radio",
                     title = "Bluetooth Radio Off",
-                    explanation = "Turn on Bluetooth for low-power link discovery and wakeup.",
+                    explanation = "Turn on Bluetooth for link discovery and wakeup.",
                     intentAction = BluetoothAdapter.ACTION_REQUEST_ENABLE
                 )
             }
+        }
+
+        if (checkWifi) {
             val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (wifiMgr != null && !wifiMgr.isWifiEnabled) {
                 missing += MissingRequirementItem(
                     id = "wifi_radio",
                     title = "Wi-Fi Radio Off",
-                    explanation = "Enable Wi-Fi for high-speed Hotspot and LAN transfers.",
+                    explanation = "Enable Wi-Fi for high-speed Wi-Fi and LAN transfers.",
                     intentAction = Settings.ACTION_WIFI_SETTINGS
                 )
             }

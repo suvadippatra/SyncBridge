@@ -17,6 +17,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
+import com.omni.syncbridge.security.BlindTagGenerator
+import com.omni.syncbridge.security.PairingChallengeAuth
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStreamReader
@@ -31,6 +33,9 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 
 @Serializable
 data class UdpDiscoveryBeacon(
@@ -40,7 +45,8 @@ data class UdpDiscoveryBeacon(
     val tcpPort: Int = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
     val isHubRole: Boolean = true,
     val topologyMode: TopologyMode = TopologyMode.SIMULTANEOUS,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val blindTagHex: String = ""
 )
 
 data class DiscoveredLanPeer(
@@ -50,11 +56,16 @@ data class DiscoveredLanPeer(
     val tcpPort: Int = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
     val topologyMode: TopologyMode = TopologyMode.SIMULTANEOUS,
     val isHubRole: Boolean = true,
-    val lastSeenEpochMs: Long = System.currentTimeMillis()
+    val lastSeenEpochMs: Long = System.currentTimeMillis(),
+    val blindTagHex: String = "",
+    val isBlindTagVerified: Boolean = false
 )
 
 /**
  * Layer 1 LAN / Hotspot / Wi-Fi Direct TCP Transport:
+ * - Mutual TLS 1.3/1.2 transport via [tlsContextProvider] (KeyStore-backed X.509 certificates).
+ * - Rotating 8-byte [BlindTagGenerator] privacy tags embedded in UDP beacons & mDNS/NSD TXT records.
+ * - Cert-bound [PairingChallengeAuth] challenge-response verification over TCP.
  * - Role-filtered discovery (Receiver sees Hosts/Simultaneous; Host sees Receivers/Simultaneous).
  * - Quick Share / Mi Share style: NEVER auto-connects on UDP beacon or NSD discovery;
  *   publishes available peers in [discoveredLanPeers] for explicit 1-tap connect.
@@ -68,9 +79,15 @@ class LanDiscoveryAndTcpTransport(
     private val localHandshakeProvider: (() -> ControlPacket.HandshakeHelloPacket)? = null,
     private val peerAuthVerifier: ((deviceId: String, sessionAuthToken: String) -> Boolean)? = null,
     private val isLowBatteryGatedProvider: () -> Boolean = { false },
+    private val tlsContextProvider: (() -> SSLContext?)? = null,
+    private val blindTagSecretProvider: (() -> ByteArray?)? = null,
+    private val localCertFingerprintProvider: (() -> String)? = null,
+    private val pairingSecretProvider: (() -> String)? = null,
     private val onPeerEndpointDiscovered: (peerId: String, host: String, tcpPort: Int, transport: TransportType) -> Unit,
     private val onPacketReceived: (peerId: String, packet: ControlPacket, transport: TransportType) -> Unit,
-    private val onPeerDisconnected: (peerId: String, transport: TransportType) -> Unit
+    private val onPeerDisconnected: (peerId: String, transport: TransportType) -> Unit,
+    private val onSocketConnected: (peerId: String, remoteIp: String) -> Unit = { _, _ -> },
+    private val onSocketConnectFailed: (peerIdOrHost: String, reason: String) -> Unit = { _, _ -> }
 ) {
     private val nsdManager: NsdManager? =
         context.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -114,7 +131,8 @@ class LanDiscoveryAndTcpTransport(
         val socket: Socket,
         val writer: BufferedWriter,
         @Volatile var readerJob: Job? = null,
-        @Volatile var isAuthenticated: Boolean = false
+        @Volatile var isAuthenticated: Boolean = false,
+        @Volatile var pendingChallengeNonceHex: String = ""
     ) {
         private val writeLock = Any()
 
@@ -137,10 +155,16 @@ class LanDiscoveryAndTcpTransport(
     }
 
     fun start(hubMode: Boolean = true, topologyMode: TopologyMode = localTopologyMode) {
+        val roleChanged = isHubRole != hubMode || localTopologyMode != topologyMode
         isHubRole = hubMode
         localTopologyMode = topologyMode
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
+            if (roleChanged) {
+                unregisterNsdService()
+                registerNsdService()
+            }
+            startUdpBeaconSender()
             publishDiscoveredLanPeers()
             return
         }
@@ -179,8 +203,17 @@ class LanDiscoveryAndTcpTransport(
     }
 
     fun updateRoleFilter(hubMode: Boolean, topologyMode: TopologyMode) {
+        val roleChanged = isHubRole != hubMode || localTopologyMode != topologyMode
         isHubRole = hubMode
         localTopologyMode = topologyMode
+        fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
+        if (isRunning) {
+            if (roleChanged) {
+                unregisterNsdService()
+                registerNsdService()
+            }
+            startUdpBeaconSender()
+        }
         publishDiscoveredLanPeers()
     }
 
@@ -215,11 +248,8 @@ class LanDiscoveryAndTcpTransport(
 
         var rawSocket: Socket? = null
         try {
-            val socket = Socket()
+            val socket = openClientSocketWithOptionalTls(host, port, timeoutMs)
             rawSocket = socket
-            socket.tcpNoDelay = true
-            socket.keepAlive = true
-            socket.connect(InetSocketAddress(host, port), timeoutMs)
             handleConnectedSocket(socket, fallbackPeerId = expectedPeerId ?: "lan-$host", isInbound = false)
             rawSocket = null
             true
@@ -230,32 +260,67 @@ class LanDiscoveryAndTcpTransport(
     }
 
     fun connectToHost(host: String, port: Int = TCP_CONTROL_PORT, expectedPeerId: String? = null) {
-        if (host.isBlank() || isLocalAddress(host)) return
-        if (expectedPeerId != null && activeConnections.containsKey(expectedPeerId)) return
-        if (activeConnections.values.any { it.remoteIp == host }) return
+        val targetId = expectedPeerId?.takeIf { it.isNotBlank() } ?: host
+        if (host.isBlank() || isLocalAddress(host)) {
+            onSocketConnectFailed(targetId, "Invalid or local host address")
+            return
+        }
+        if (expectedPeerId != null && activeConnections.containsKey(expectedPeerId)) {
+            onSocketConnected(expectedPeerId, host)
+            return
+        }
+        val existingByIp = activeConnections.values.firstOrNull { it.remoteIp == host && !it.socket.isClosed }
+        if (existingByIp != null) {
+            onSocketConnected(existingByIp.peerId, host)
+            return
+        }
         if (!connectingHosts.add(host)) return
 
         scope.launch {
             var rawSocket: Socket? = null
             try {
-                if (!isRunning) return@launch
-                val socket = Socket()
+                if (!isRunning) {
+                    onSocketConnectFailed(targetId, "LAN transport is not running")
+                    return@launch
+                }
+                val socket = openClientSocketWithOptionalTls(host, port, 3_000)
                 rawSocket = socket
-                socket.tcpNoDelay = true
-                socket.keepAlive = true
-                socket.connect(InetSocketAddress(host, port), 3_000)
                 if (!isRunning) {
                     runCatching { socket.close() }
+                    onSocketConnectFailed(targetId, "LAN transport stopped")
                     return@launch
                 }
                 handleConnectedSocket(socket, fallbackPeerId = expectedPeerId ?: "lan-$host", isInbound = false)
                 rawSocket = null
             } catch (e: Exception) {
                 Log.d(TAG, "TCP connect to $host:$port failed: ${e.message}")
+                onSocketConnectFailed(targetId, e.message ?: "TCP connection failed")
             } finally {
                 runCatching { rawSocket?.close() }
                 connectingHosts.remove(host)
             }
+        }
+    }
+
+    private fun openClientSocketWithOptionalTls(host: String, port: Int, timeoutMs: Int): Socket {
+        val baseSocket = Socket().apply {
+            tcpNoDelay = true
+            keepAlive = true
+            connect(InetSocketAddress(host, port), timeoutMs)
+        }
+        val sslCtx = tlsContextProvider?.invoke() ?: return baseSocket
+        return try {
+            val sslSock = sslCtx.socketFactory.createSocket(baseSocket, host, port, true) as SSLSocket
+            sslSock.soTimeout = TLS_HANDSHAKE_TIMEOUT_MS
+            sslSock.enabledProtocols = sslSock.supportedProtocols.filter {
+                it == "TLSv1.3" || it == "TLSv1.2"
+            }.toTypedArray().ifEmpty { sslSock.enabledProtocols }
+            sslSock.startHandshake()
+            sslSock.soTimeout = 0
+            sslSock
+        } catch (tlsErr: Exception) {
+            runCatching { baseSocket.close() }
+            throw tlsErr
         }
     }
 
@@ -313,9 +378,22 @@ class LanDiscoveryAndTcpTransport(
         tcpAcceptJob?.cancel()
         tcpAcceptJob = scope.launch {
             runCatching {
-                val server = ServerSocket()
-                server.reuseAddress = true
-                server.bind(InetSocketAddress(TCP_CONTROL_PORT))
+                val sslCtx = tlsContextProvider?.invoke()
+                val server: ServerSocket = if (sslCtx != null) {
+                    (sslCtx.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
+                        reuseAddress = true
+                        wantClientAuth = true
+                        enabledProtocols = supportedProtocols.filter {
+                            it == "TLSv1.3" || it == "TLSv1.2"
+                        }.toTypedArray().ifEmpty { enabledProtocols }
+                        bind(InetSocketAddress(TCP_CONTROL_PORT))
+                    }
+                } else {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(TCP_CONTROL_PORT))
+                    }
+                }
                 tcpServerSocket = server
                 while (isActive && isRunning) {
                     val client = server.accept()
@@ -382,6 +460,21 @@ class LanDiscoveryAndTcpTransport(
         localHandshakeProvider?.invoke()?.let { hello ->
             conn.sendLine(PacketCodec.encodePacket(hello))
         }
+        val localFp = localCertFingerprintProvider?.invoke().orEmpty()
+        if (isInbound && localFp.isNotBlank() && !pairingSecretProvider?.invoke().isNullOrBlank()) {
+            val nonce = PairingChallengeAuth.generateChallengeNonceHex()
+            conn.pendingChallengeNonceHex = nonce
+            conn.sendLine(
+                PacketCodec.encodePacket(
+                    ControlPacket.SecurityChallengePacket(
+                        senderDeviceId = localDeviceId,
+                        challengeNonceHex = nonce,
+                        senderCertFingerprintSha256 = localFp
+                    )
+                )
+            )
+        }
+        onSocketConnected(initialKey, remoteIp)
     }
 
     private fun processIncomingLine(
@@ -393,6 +486,53 @@ class LanDiscoveryAndTcpTransport(
     ): String {
         val packet = runCatching { PacketCodec.decodePacket(line) }.getOrNull() ?: return currentKey
         if (packet is ControlPacket.UnknownControlPacket) return currentKey
+
+        // Handle cert-bound HMAC-SHA256 SecurityChallenge / SecurityProof packets transparently
+        if (packet is ControlPacket.SecurityChallengePacket) {
+            val localFp = localCertFingerprintProvider?.invoke().orEmpty()
+            val secret = pairingSecretProvider?.invoke().orEmpty()
+            if (localFp.isNotBlank() && secret.isNotBlank()) {
+                val proofHex = PairingChallengeAuth.computeProofHex(
+                    challengeHex = packet.challengeNonceHex,
+                    clientCertFingerprint = localFp,
+                    serverCertFingerprint = packet.senderCertFingerprintSha256,
+                    pairingCode = secret
+                )
+                connRef.sendLine(
+                    PacketCodec.encodePacket(
+                        ControlPacket.SecurityProofPacket(
+                            senderDeviceId = localDeviceId,
+                            challengeNonceHex = packet.challengeNonceHex,
+                            hmacProofHex = proofHex,
+                            senderCertFingerprintSha256 = localFp
+                        )
+                    )
+                )
+            }
+            onPacketReceived(currentKey, packet, TransportType.LAN_MDNS)
+            return currentKey
+        }
+        if (packet is ControlPacket.SecurityProofPacket) {
+            val expectedNonce = connRef.pendingChallengeNonceHex
+            val localFp = localCertFingerprintProvider?.invoke().orEmpty()
+            val secret = pairingSecretProvider?.invoke().orEmpty()
+            if (expectedNonce.isNotBlank() && localFp.isNotBlank() && secret.isNotBlank()) {
+                val valid = PairingChallengeAuth.verifyProof(
+                    expectedChallengeHex = expectedNonce,
+                    clientCertFingerprint = packet.senderCertFingerprintSha256,
+                    serverCertFingerprint = localFp,
+                    pairingCode = secret,
+                    submittedProofHex = packet.hmacProofHex
+                )
+                if (valid) {
+                    connRef.pendingChallengeNonceHex = ""
+                    connRef.isAuthenticated = true
+                }
+            }
+            onPacketReceived(currentKey, packet, TransportType.LAN_MDNS)
+            return currentKey
+        }
+
         val canonicalId = when (packet) {
             is ControlPacket.HandshakeHelloPacket -> packet.deviceId
             is ControlPacket.HeartbeatPacket -> packet.state.deviceId
@@ -402,6 +542,13 @@ class LanDiscoveryAndTcpTransport(
             is ControlPacket.HandshakeHelloPacket -> packet.capabilities.sessionAuthToken
             is ControlPacket.HeartbeatPacket -> packet.state.capabilities.sessionAuthToken
             else -> ""
+        }
+        val isPairingPacket = isPairingControlPacket(packet)
+        val pairingPeerId = when (packet) {
+            is ControlPacket.PairRequestPacket -> packet.initiatorDeviceId
+            is ControlPacket.PairChallengeResponsePacket -> packet.responderDeviceId
+            is ControlPacket.PairConfirmPacket -> packet.senderDeviceId
+            else -> null
         }
 
         var updatedKey = currentKey
@@ -422,6 +569,17 @@ class LanDiscoveryAndTcpTransport(
                 onPeerEndpointDiscovered(canonicalId, remoteIp, TCP_CONTROL_PORT, TransportType.LAN_MDNS)
             }
             publishDiscoveredLanPeers()
+        } else if (isPairingPacket) {
+            // Allow PairRequest / PairChallengeResponse / PairConfirm over live TCP sockets before full auth completes
+            if (!pairingPeerId.isNullOrBlank() && pairingPeerId != currentKey) {
+                rekeyTcpConnection(oldKey = currentKey, newKey = pairingPeerId, conn = connRef)
+                updatedKey = pairingPeerId
+            }
+            if ((packet is ControlPacket.PairConfirmPacket && packet.accepted) ||
+                (packet is ControlPacket.PairChallengeResponsePacket && packet.autoAcceptedSavedPeer)
+            ) {
+                connRef.isAuthenticated = true
+            }
         } else if (!connRef.isAuthenticated) {
             Log.w(TAG, "Closing unauthenticated TCP socket from $remoteIp: first packet must authenticate")
             runCatching { socket.close() }
@@ -488,14 +646,21 @@ class LanDiscoveryAndTcpTransport(
                     if (beacon.deviceId == localDeviceId) continue
 
                     // Quick Share / Mi Share style: publish available peer (filtered by role) without auto-connecting!
+                    val existing = discoveredLanMap[beacon.deviceId]
+                    val friendlyName = beacon.deviceName.trim()
+                        .takeIf { it.isNotBlank() && it != beacon.deviceId && it != remoteHost }
+                        ?: existing?.deviceName?.takeIf { it.isNotBlank() && it != beacon.deviceId && it != remoteHost }
+                        ?: beacon.deviceName.ifBlank { "SyncBridge ${beacon.topologyMode.label}" }
                     discoveredLanMap[beacon.deviceId] = DiscoveredLanPeer(
                         deviceId = beacon.deviceId,
-                        deviceName = beacon.deviceName.ifBlank { beacon.deviceId },
+                        deviceName = friendlyName,
                         host = remoteHost,
                         tcpPort = beacon.tcpPort,
                         topologyMode = beacon.topologyMode,
                         isHubRole = beacon.isHubRole,
-                        lastSeenEpochMs = System.currentTimeMillis()
+                        lastSeenEpochMs = System.currentTimeMillis(),
+                        blindTagHex = beacon.blindTagHex,
+                        isBlindTagVerified = verifyBlindTagHex(beacon.blindTagHex)
                     )
                     publishDiscoveredLanPeers()
                 }
@@ -522,9 +687,30 @@ class LanDiscoveryAndTcpTransport(
 
     fun broadcastDiscoveryBeaconOnce() {
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
-        scope.launch {
-            sendUdpDiscoveryBeaconInternal()
+        if (isRunning) {
+            startUdpBeaconSender()
+        } else {
+            scope.launch {
+                sendUdpDiscoveryBeaconInternal()
+            }
         }
+    }
+
+    private fun currentBlindTagHex(): String {
+        val secret = blindTagSecretProvider?.invoke()?.takeIf { it.size >= 8 } ?: return ""
+        return BlindTagGenerator.computeBlindTag(secret).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun verifyBlindTagHex(tagHex: String): Boolean {
+        val clean = tagHex.trim()
+        if (clean.length != BlindTagGenerator.TAG_BYTE_LENGTH * 2) return false
+        val secret = blindTagSecretProvider?.invoke()?.takeIf { it.size >= 8 } ?: return false
+        val tagBytes = runCatching {
+            ByteArray(BlindTagGenerator.TAG_BYTE_LENGTH) { idx ->
+                clean.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+            }
+        }.getOrNull() ?: return false
+        return BlindTagGenerator.verifyBlindTag(secret, tagBytes)
     }
 
     private fun sendUdpDiscoveryBeaconInternal() {
@@ -534,7 +720,8 @@ class LanDiscoveryAndTcpTransport(
                 deviceName = localDeviceName,
                 tcpPort = TCP_CONTROL_PORT,
                 isHubRole = isHubRole,
-                topologyMode = localTopologyMode
+                topologyMode = localTopologyMode,
+                blindTagHex = currentBlindTagHex()
             )
             val bytes = PacketCodec.json.encodeToString(UdpDiscoveryBeacon.serializer(), beacon)
                 .toByteArray(StandardCharsets.UTF_8)
@@ -550,10 +737,17 @@ class LanDiscoveryAndTcpTransport(
 
     private fun registerNsdService() {
         val manager = nsdManager ?: return
+        val blindTag = currentBlindTagHex()
         val info = NsdServiceInfo().apply {
             serviceName = "OmniSync-$localDeviceId-${localTopologyMode.name.take(1)}"
             serviceType = NSD_SERVICE_TYPE
             port = TCP_CONTROL_PORT
+            runCatching {
+                setAttribute("dn", localDeviceName.take(32))
+                setAttribute("id", localDeviceId)
+                setAttribute("role", localTopologyMode.name)
+                if (blindTag.isNotBlank()) setAttribute("bt", blindTag)
+            }
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) = Unit
@@ -586,31 +780,42 @@ class LanDiscoveryAndTcpTransport(
                             @Suppress("DEPRECATION")
                             val host = resolved.host?.hostAddress ?: return
                             if (isLocalAddress(host)) return
+                            val attrs = runCatching { resolved.attributes }.getOrNull().orEmpty()
+                            val txtId = attrs["id"]?.let { String(it, StandardCharsets.UTF_8).trim() }?.takeIf { it.isNotBlank() }
+                            val txtName = attrs["dn"]?.let { String(it, StandardCharsets.UTF_8).trim() }?.takeIf { it.isNotBlank() }
+                            val txtRole = attrs["role"]?.let { String(it, StandardCharsets.UTF_8).trim() }
+                                ?.let { roleStr -> runCatching { TopologyMode.valueOf(roleStr) }.getOrNull() }
+
                             val rawName = resolved.serviceName.removePrefix("OmniSync-")
                             val parts = rawName.split("-")
                             val roleTag = parts.lastOrNull()
-                            val parsedMode = when (roleTag) {
+                            val parsedMode = txtRole ?: when (roleTag) {
                                 "H" -> TopologyMode.HOST
                                 "R" -> TopologyMode.RECEIVER
                                 "S" -> TopologyMode.SIMULTANEOUS
                                 else -> TopologyMode.SIMULTANEOUS
                             }
-                            val peerId = if (roleTag in listOf("H", "R", "S") && parts.size >= 2) {
+                            val peerId = txtId ?: if (roleTag in listOf("H", "R", "S") && parts.size >= 2) {
                                 parts.dropLast(1).joinToString("-")
                             } else {
                                 rawName
                             }
-                            discoveredLanMap.putIfAbsent(
-                                peerId,
-                                DiscoveredLanPeer(
-                                    deviceId = peerId,
-                                    deviceName = peerId,
-                                    host = host,
-                                    tcpPort = resolved.port,
-                                    topologyMode = parsedMode,
-                                    isHubRole = parsedMode != TopologyMode.RECEIVER,
-                                    lastSeenEpochMs = System.currentTimeMillis()
-                                )
+                            if (peerId == localDeviceId) return
+                            val existing = discoveredLanMap[peerId]
+                            val resolvedFriendlyName = txtName
+                                ?: existing?.deviceName?.takeIf { it.isNotBlank() && it != peerId && it != host }
+                                ?: "SyncBridge ${parsedMode.label}"
+                            val txtBlindTag = attrs["bt"]?.let { String(it, StandardCharsets.UTF_8).trim() }.orEmpty()
+                            discoveredLanMap[peerId] = DiscoveredLanPeer(
+                                deviceId = peerId,
+                                deviceName = resolvedFriendlyName,
+                                host = host,
+                                tcpPort = resolved.port,
+                                topologyMode = parsedMode,
+                                isHubRole = parsedMode != TopologyMode.RECEIVER,
+                                lastSeenEpochMs = System.currentTimeMillis(),
+                                blindTagHex = txtBlindTag,
+                                isBlindTagVerified = verifyBlindTagHex(txtBlindTag)
                             )
                             publishDiscoveredLanPeers()
                         }
@@ -706,10 +911,18 @@ class LanDiscoveryAndTcpTransport(
         const val UDP_DISCOVERY_PORT = 45454
         const val NSD_SERVICE_TYPE = "_omnisync._tcp."
         const val HANDSHAKE_AUTH_TIMEOUT_MS = 4_000L
+        private const val TLS_HANDSHAKE_TIMEOUT_MS = 3_000
         private const val FAST_HOTSPOT_BEACON_MS = 650L
         private const val FAST_BEACON_WINDOW_MS = 20_000L
         private const val STEADY_BEACON_MS = 10_000L
         private const val IDLE_BEACON_MS = 25_000L
         private const val LAN_DISCOVERY_STALE_MS = 45_000L
+
+        fun isPairingControlPacket(packet: ControlPacket): Boolean =
+            packet is ControlPacket.PairRequestPacket ||
+                packet is ControlPacket.PairChallengeResponsePacket ||
+                packet is ControlPacket.PairConfirmPacket ||
+                packet is ControlPacket.SecurityChallengePacket ||
+                packet is ControlPacket.SecurityProofPacket
     }
 }

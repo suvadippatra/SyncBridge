@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,14 +26,18 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +45,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.omni.syncbridge.PeerDeviceState
+import com.omni.syncbridge.cast.CastContentMode
 import com.omni.syncbridge.cast.CastOperatingMode
 import com.omni.syncbridge.cast.CastProtocolType
 import com.omni.syncbridge.cast.UniversalCastUiState
@@ -68,19 +75,25 @@ private enum class CastSubPage {
 }
 
 /**
- * Capability-aware Universal Cast & Wireless Desktop Sheet/Card with individual sub-pages
- * and zero truncated chips or sub-heading clutter.
+ * Capability-aware Universal Cast & Wireless Desktop Card with Audio Cast, Screen Cast,
+ * Camera & Mic Cast mode selection and 1-tap full-screen Cast Receiver launch.
  */
 @Composable
 fun UniversalCastStudioCard(
     castState: UniversalCastUiState,
     connectedPeers: List<PeerDeviceState>,
     onSelectProtocol: (CastProtocolType) -> Unit,
+    onSelectContentMode: (CastContentMode) -> Unit = {},
     onToggleReceiverMode: (Boolean) -> Unit,
+    onOpenCastReceiverFullScreen: () -> Unit = { onToggleReceiverMode(true) },
     onAttachReceiverSurface: (android.view.Surface?) -> Unit,
     onStartDiscovery: () -> Unit,
     onStartCastSender: (targetIp: String, enableDesktopMode: Boolean) -> Unit,
-    onStopCastSender: () -> Unit
+    onStartAudioCast: () -> Unit = {},
+    onStartCameraMicCast: (targetIp: String) -> Unit = {},
+    onStopCastSender: () -> Unit,
+    onOpenRemoteScreenDialog: () -> Unit = {},
+    onOpenPxsDesktopStudio: () -> Unit = {}
 ) {
     val defaultPeerIp = remember(connectedPeers, castState.discoveredSinks) {
         connectedPeers.firstOrNull { !it.ipAddress.isNullOrBlank() }?.ipAddress
@@ -114,12 +127,13 @@ fun UniversalCastStudioCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     if (currentSubPage != CastSubPage.MENU) {
                         IconButton(
                             onClick = { currentSubPage = CastSubPage.MENU },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.minimumInteractiveComponentSize()
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -139,20 +153,22 @@ fun UniversalCastStudioCard(
                     }
                     Text(
                         text = when (currentSubPage) {
-                            CastSubPage.MENU -> "Screen Cast & Desktop"
+                            CastSubPage.MENU -> "Universal Cast"
                             CastSubPage.SYNCBRIDGE_DIRECT -> "SyncBridge Peer Cast"
                             CastSubPage.GOOGLE_CAST_SENDER -> "Google Cast Sender"
-                            CastSubPage.GOOGLE_CAST_RECEIVER -> "Google Cast Receiver"
+                            CastSubPage.GOOGLE_CAST_RECEIVER -> "Cast Receiver"
                         },
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 if (currentSubPage == CastSubPage.GOOGLE_CAST_SENDER) {
                     IconButton(
                         onClick = onStartDiscovery,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
@@ -160,6 +176,40 @@ fun UniversalCastStudioCard(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                }
+            }
+
+            // Crisp single-line Cast Content Mode selectors (Audio Cast | Screen Cast | Camera & Mic)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cast_content_mode_row"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                CastContentMode.entries.forEach { mode ->
+                    val shortLabel = when (mode) {
+                        CastContentMode.AUDIO_CAST -> "Audio"
+                        CastContentMode.SCREEN_CAST -> "Screen"
+                        CastContentMode.CAMERA_MIC_CAST -> "Cam & Mic"
+                    }
+                    FilterChip(
+                        selected = castState.selectedContentMode == mode,
+                        onClick = { onSelectContentMode(mode) },
+                        label = {
+                            Text(
+                                text = shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("cast_content_mode_${mode.name.lowercase()}")
+                    )
                 }
             }
 
@@ -181,7 +231,7 @@ fun UniversalCastStudioCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Stop Casting", fontWeight = FontWeight.Bold)
+                    Text("Stop Casting", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
             }
 
@@ -192,12 +242,41 @@ fun UniversalCastStudioCard(
                 when (page) {
                     CastSubPage.MENU -> {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            // 1. SyncBridge Low-Latency Peer Cast (Relevant when connected to SyncBridge peer or direct IP)
+                            // Quick mode launch when Audio Cast is selected
+                            if (castState.selectedContentMode == CastContentMode.AUDIO_CAST && !isSenderActive) {
+                                Button(
+                                    onClick = onStartAudioCast,
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("start_audio_cast_button")
+                                ) {
+                                    Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Start Audio Cast", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                }
+                            } else if (castState.selectedContentMode == CastContentMode.CAMERA_MIC_CAST && !isSenderActive) {
+                                Button(
+                                    onClick = { onStartCameraMicCast(targetIpInput) },
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("start_camera_mic_cast_button")
+                                ) {
+                                    Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Start Camera & Mic Cast", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                }
+                            }
+
+                            // 1. SyncBridge Direct Cast
                             CastOptionRowCard(
                                 title = if (connectedPeers.isNotEmpty()) {
                                     "Cast to ${connectedPeers.first().deviceName}"
                                 } else {
-                                    "SyncBridge Direct Cast & PC Mode"
+                                    "SyncBridge Direct Cast"
                                 },
                                 icon = Icons.Default.DesktopWindows,
                                 badgeText = if (connectedPeers.isNotEmpty()) "Connected" else null,
@@ -208,7 +287,7 @@ fun UniversalCastStudioCard(
                                 testTag = "cast_option_syncbridge_direct"
                             )
 
-                            // 2. Google Cast Sender (TVs & Chromecasts on LAN)
+                            // 2. Google Cast Sender
                             CastOptionRowCard(
                                 title = "Google Cast to TV",
                                 icon = Icons.Default.Tv,
@@ -223,9 +302,9 @@ fun UniversalCastStudioCard(
                                 testTag = "cast_option_google_cast_sender"
                             )
 
-                            // 3. Google Cast Receiver Page (Turn this device into a Cast display screen)
+                            // 3. Cast Receiver Settings
                             CastOptionRowCard(
-                                title = "Google Cast Receiver Screen",
+                                title = "Cast Receiver Settings",
                                 icon = Icons.Default.CastConnected,
                                 badgeText = if (castState.receiverEnabled) "Active" else null,
                                 onClick = {
@@ -234,6 +313,43 @@ fun UniversalCastStudioCard(
                                 },
                                 testTag = "cast_option_google_cast_receiver"
                             )
+
+                            // 4. Remote Screen Control & Browser WebClient (AnyScreen)
+                            CastOptionRowCard(
+                                title = "Remote Screen & AnyScreen",
+                                icon = Icons.Default.Cast,
+                                badgeText = null,
+                                onClick = onOpenRemoteScreenDialog,
+                                testTag = "cast_option_remote_screen_anyscreen"
+                            )
+
+                            // 5. PXS 4-Modality Desktop & Virtual Trackpad
+                            CastOptionRowCard(
+                                title = "PXS Desktop Studio",
+                                icon = Icons.Default.DesktopWindows,
+                                badgeText = null,
+                                onClick = onOpenPxsDesktopStudio,
+                                testTag = "cast_option_pxs_desktop"
+                            )
+
+                            // Prominent Full-Screen Cast Receiver Launch Button
+                            FilledTonalButton(
+                                onClick = onOpenCastReceiverFullScreen,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("open_cast_receiver_fullscreen_button")
+                            ) {
+                                Icon(Icons.Default.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Open Cast Receiver",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
 
@@ -268,38 +384,72 @@ fun UniversalCastStudioCard(
                                     .testTag("cast_target_ip_input"),
                                 label = { Text("Peer IP Address") },
                                 singleLine = true,
-                                shape = RoundedCornerShape(18.dp)
+                                shape = RoundedCornerShape(16.dp)
                             )
 
                             if (!isSenderActive) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    FilledTonalButton(
-                                        onClick = { onStartCastSender(targetIpInput, false) },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(48.dp)
-                                            .testTag("start_screen_cast_button"),
-                                        shape = RoundedCornerShape(16.dp)
-                                    ) {
-                                        Icon(Icons.Default.Cast, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Mirror Screen", maxLines = 1)
+                                when (castState.selectedContentMode) {
+                                    CastContentMode.AUDIO_CAST -> {
+                                        Button(
+                                            onClick = onStartAudioCast,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("start_audio_cast_button"),
+                                            shape = RoundedCornerShape(16.dp)
+                                        ) {
+                                            Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Start Audio Cast", maxLines = 1, softWrap = false)
+                                        }
                                     }
+                                    CastContentMode.CAMERA_MIC_CAST -> {
+                                        Button(
+                                            onClick = { onStartCameraMicCast(targetIpInput) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .testTag("start_camera_mic_cast_button"),
+                                            shape = RoundedCornerShape(16.dp)
+                                        ) {
+                                            Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Start Camera & Mic", maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                    CastContentMode.SCREEN_CAST -> {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            FilledTonalButton(
+                                                onClick = { onStartCastSender(targetIpInput, false) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("start_screen_cast_button"),
+                                                shape = RoundedCornerShape(16.dp)
+                                            ) {
+                                                Icon(Icons.Default.Cast, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Mirror", maxLines = 1, softWrap = false)
+                                            }
 
-                                    Button(
-                                        onClick = { onStartCastSender(targetIpInput, true) },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(48.dp)
-                                            .testTag("start_desktop_cast_button"),
-                                        shape = RoundedCornerShape(16.dp)
-                                    ) {
-                                        Icon(Icons.Default.DesktopWindows, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("PC Mode 1080p", maxLines = 1)
+                                            Button(
+                                                onClick = { onStartCastSender(targetIpInput, true) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .testTag("start_desktop_cast_button"),
+                                                shape = RoundedCornerShape(16.dp)
+                                            ) {
+                                                Icon(Icons.Default.DesktopWindows, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("PC 1080p", maxLines = 1, softWrap = false)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -326,19 +476,25 @@ fun UniversalCastStudioCard(
                                             ) {
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    modifier = Modifier.weight(1f)
                                                 ) {
                                                     Icon(Icons.Default.Tv, contentDescription = null, modifier = Modifier.size(18.dp))
                                                     Text(
                                                         text = sink.friendlyName,
                                                         style = MaterialTheme.typography.bodyMedium,
-                                                        fontWeight = FontWeight.SemiBold
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
+                                                Spacer(Modifier.width(8.dp))
                                                 Text(
                                                     text = sink.ipAddress,
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.primary
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
                                         }
@@ -354,12 +510,18 @@ fun UniversalCastStudioCard(
                                     .testTag("cast_target_ip_input"),
                                 label = { Text("Google Cast TV IP") },
                                 singleLine = true,
-                                shape = RoundedCornerShape(18.dp)
+                                shape = RoundedCornerShape(16.dp)
                             )
 
                             if (!isSenderActive) {
                                 Button(
-                                    onClick = { onStartCastSender(targetIpInput, false) },
+                                    onClick = {
+                                        when (castState.selectedContentMode) {
+                                            CastContentMode.AUDIO_CAST -> onStartAudioCast()
+                                            CastContentMode.CAMERA_MIC_CAST -> onStartCameraMicCast(targetIpInput)
+                                            CastContentMode.SCREEN_CAST -> onStartCastSender(targetIpInput, false)
+                                        }
+                                    },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(48.dp)
@@ -368,7 +530,16 @@ fun UniversalCastStudioCard(
                                 ) {
                                     Icon(Icons.Default.Cast, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Start Google Cast", fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = when (castState.selectedContentMode) {
+                                            CastContentMode.AUDIO_CAST -> "Start Audio Cast"
+                                            CastContentMode.CAMERA_MIC_CAST -> "Start Camera & Mic"
+                                            CastContentMode.SCREEN_CAST -> "Start Google Cast"
+                                        },
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
                                 }
                             }
                         }
@@ -389,9 +560,12 @@ fun UniversalCastStudioCard(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "Enable Cast Receiver Display",
+                                        text = "Cast Receiver Display",
                                         style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
                                     Switch(
                                         checked = castState.receiverEnabled,
@@ -401,11 +575,24 @@ fun UniversalCastStudioCard(
                                 }
                             }
 
+                            Button(
+                                onClick = onOpenCastReceiverFullScreen,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("open_cast_receiver_fullscreen_button")
+                            ) {
+                                Icon(Icons.Default.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Open Full-Screen Receiver", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            }
+
                             if (castState.receiverEnabled) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(210.dp)
+                                        .height(190.dp)
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(Color.Black),
                                     contentAlignment = Alignment.Center
@@ -525,6 +712,8 @@ private fun CastOptionRowCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }

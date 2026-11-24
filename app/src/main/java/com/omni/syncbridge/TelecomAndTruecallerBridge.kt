@@ -365,6 +365,7 @@ class TelecomAndTruecallerBridge(
             }
 
             CallActionType.ANSWER -> {
+                CallNotificationListener.muteLocalRingerStream(context)
                 val activeInCall = BridgeInCallService.currentPrimaryCall
                 val answered = runCatching {
                     when {
@@ -400,6 +401,7 @@ class TelecomAndTruecallerBridge(
             }
 
             CallActionType.REJECT, CallActionType.HANGUP -> {
+                CallNotificationListener.muteLocalRingerStream(context)
                 val activeInCall = BridgeInCallService.currentPrimaryCall
                 val ended = runCatching {
                     if (activeInCall != null) {
@@ -489,6 +491,9 @@ class TelecomAndTruecallerBridge(
             }
 
             CallActionType.MUTE -> {
+                if (_state.value.activeCall?.state == CallSyncState.RINGING) {
+                    CallNotificationListener.muteLocalRingerStream(context)
+                }
                 setMicrophoneMuted(true)
                 broadcastUpdatedHardwareFlags()
                 true

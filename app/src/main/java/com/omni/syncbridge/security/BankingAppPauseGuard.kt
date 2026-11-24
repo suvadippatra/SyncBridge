@@ -8,6 +8,7 @@ import android.os.Build
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
@@ -93,8 +94,8 @@ object BankingAppPauseGuard {
     private val _activeBankingAppLabel = MutableStateFlow<String?>(null)
     val activeBankingAppLabel: StateFlow<String?> = _activeBankingAppLabel.asStateFlow()
 
-    @Volatile
-    private var projectionPauseHandler: ((Boolean) -> Unit)? = null
+    private const val DEFAULT_LISTENER_ID = "default_projection_handler"
+    private val projectionPauseListeners = ConcurrentHashMap<String, (Boolean) -> Unit>()
 
     fun setEnabled(enabled: Boolean) {
         _isEnabled.value = enabled
@@ -104,10 +105,22 @@ object BankingAppPauseGuard {
     }
 
     fun registerProjectionPauseHandler(handler: ((Boolean) -> Unit)?) {
-        projectionPauseHandler = handler
-        if (_isPaused.value) {
-            runCatching { handler?.invoke(true) }
+        if (handler == null) {
+            projectionPauseListeners.remove(DEFAULT_LISTENER_ID)
+        } else {
+            addProjectionPauseListener(DEFAULT_LISTENER_ID, handler)
         }
+    }
+
+    fun addProjectionPauseListener(listenerId: String, handler: (Boolean) -> Unit) {
+        projectionPauseListeners[listenerId] = handler
+        if (_isPaused.value) {
+            runCatching { handler(true) }
+        }
+    }
+
+    fun removeProjectionPauseListener(listenerId: String) {
+        projectionPauseListeners.remove(listenerId)
     }
 
     /**
@@ -241,7 +254,9 @@ object BankingAppPauseGuard {
         _activeBankingPackage.value = pkg
         _activeBankingAppLabel.value = label
         if (changed) {
-            runCatching { projectionPauseHandler?.invoke(paused) }
+            projectionPauseListeners.values.forEach { listener ->
+                runCatching { listener.invoke(paused) }
+            }
         }
     }
 

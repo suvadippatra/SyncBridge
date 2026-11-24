@@ -1,0 +1,404 @@
+package com.omni.syncbridge.audioaccessory
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Parcelable
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Strict Bluetooth-Only Audio Accessory Detector.
+ *
+ * Detects ONLY Bluetooth headphones, neckbands, and TWS earbuds by validating:
+ * - `BluetoothClass.Device.Major.AUDIO_VIDEO` (Headphones, Wearable Headset, Handsfree, Portable Audio)
+ * - OR A2DP Sink (`0000110B`), Handsfree (`0000111E`), Headset (`00001108`), or known vendor audio UUIDs.
+ *
+ * Phones, tablets, computers, wearables without audio class, and Wi-Fi/LAN devices are strictly ignored.
+ */
+@SuppressLint("MissingPermission")
+class BluetoothAudioDetector(
+    private val context: Context,
+    private val registry: AudioAccessoryAdapterRegistry,
+    private val savedMacsProvider: () -> Set<String>
+) {
+    private val bluetoothManager: BluetoothManager? =
+        context.getSystemService(BluetoothManager::class.java)
+    private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
+
+    private var a2dpProxy: BluetoothA2dp? = null
+    private var headsetProxy: BluetoothHeadset? = null
+    private var receiverRegistered = false
+
+    private val discoveredMap = ConcurrentHashMap<String, BluetoothAudioCandidate>()
+
+    private val _candidates = MutableStateFlow<List<BluetoothAudioCandidate>>(emptyList())
+    val candidates: StateFlow<List<BluetoothAudioCandidate>> = _candidates.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val profileListener = object : BluetoothProfile.ServiceListener {
+        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+            when (profile) {
+                BluetoothProfile.A2DP -> a2dpProxy = proxy as? BluetoothA2dp
+                BluetoothProfile.HEADSET -> headsetProxy = proxy as? BluetoothHeadset
+            }
+            refreshBondedCandidates()
+        }
+
+        override fun onServiceDisconnected(profile: Int) {
+            when (profile) {
+                BluetoothProfile.A2DP -> a2dpProxy = null
+                BluetoothProfile.HEADSET -> headsetProxy = null
+            }
+            refreshBondedCandidates()
+        }
+    }
+
+    private val discoveryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            when (intent.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    val device = extractBluetoothDevice(intent) ?: return
+                    val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE)
+                        .takeIf { it != Short.MIN_VALUE }?.toInt()
+                    evaluateAndRecordDevice(device, rssi)
+                }
+
+                BluetoothDevice.ACTION_UUID -> {
+                    val device = extractBluetoothDevice(intent) ?: return
+                    evaluateAndRecordDevice(device, rssi = null)
+                }
+
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                    _isScanning.value = false
+                }
+
+                BluetoothDevice.ACTION_ACL_CONNECTED,
+                BluetoothDevice.ACTION_ACL_DISCONNECTED,
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    refreshBondedCandidates()
+                }
+            }
+        }
+    }
+
+    fun start() {
+        val adapter = bluetoothAdapter ?: return
+        runCatching {
+            adapter.getProfileProxy(context, profileListener, BluetoothProfile.A2DP)
+            adapter.getProfileProxy(context, profileListener, BluetoothProfile.HEADSET)
+        }
+        registerReceiverIfNeeded()
+        refreshBondedCandidates()
+    }
+
+    fun stop() {
+        stopScan()
+        unregisterReceiverIfNeeded()
+        val adapter = bluetoothAdapter ?: return
+        runCatching {
+            a2dpProxy?.let { adapter.closeProfileProxy(BluetoothProfile.A2DP, it) }
+            headsetProxy?.let { adapter.closeProfileProxy(BluetoothProfile.HEADSET, it) }
+        }
+        a2dpProxy = null
+        headsetProxy = null
+    }
+
+    fun startScan(): Boolean {
+        refreshBondedCandidates()
+        val adapter = bluetoothAdapter ?: return false
+        if (!adapter.isEnabled || !hasScanPermission()) return false
+        registerReceiverIfNeeded()
+        return runCatching {
+            if (adapter.isDiscovering) {
+                adapter.cancelDiscovery()
+            }
+            val started = adapter.startDiscovery()
+            _isScanning.value = started
+            started
+        }.getOrDefault(false)
+    }
+
+    fun stopScan() {
+        val adapter = bluetoothAdapter ?: return
+        if (hasScanPermission()) {
+            runCatching {
+                if (adapter.isDiscovering) adapter.cancelDiscovery()
+            }
+        }
+        _isScanning.value = false
+    }
+
+    fun refreshBondedCandidates() {
+        if (!hasConnectPermission()) {
+            publishSortedCandidates()
+            return
+        }
+        val adapter = bluetoothAdapter ?: return
+        val bonded = runCatching { adapter.bondedDevices ?: emptySet() }.getOrDefault(emptySet())
+        val savedMacs = savedMacsProvider().map { it.uppercase() }.toSet()
+
+        // Update existing entries' saved/connected status and evaluate all bonded Bluetooth devices
+        bonded.forEach { device ->
+            evaluateAndRecordDevice(device, rssi = null, savedMacsOverride = savedMacs)
+        }
+        discoveredMap.entries.forEach { (mac, candidate) ->
+            discoveredMap[mac] = candidate.copy(
+                isAlreadyAdded = savedMacs.contains(mac.uppercase()),
+                isAudioConnected = isDeviceAudioConnected(mac)
+            )
+        }
+        publishSortedCandidates()
+    }
+
+    fun resolveRemoteDevice(macAddress: String): BluetoothDevice? {
+        if (!hasConnectPermission()) return null
+        val cleaned = macAddress.trim().uppercase()
+        if (!BluetoothAdapter.checkBluetoothAddress(cleaned)) return null
+        return runCatching { bluetoothAdapter?.getRemoteDevice(cleaned) }.getOrNull()
+    }
+
+    private fun evaluateAndRecordDevice(
+        device: BluetoothDevice,
+        rssi: Int?,
+        savedMacsOverride: Set<String>? = null
+    ) {
+        if (!hasConnectPermission()) return
+        val mac = runCatching { device.address }.getOrNull()?.uppercase() ?: return
+        val name = runCatching { device.name }.getOrNull()?.trim().orEmpty()
+        val btClass = runCatching { device.bluetoothClass }.getOrNull()
+        val uuids = runCatching {
+            device.uuids?.mapNotNull { it?.uuid?.toString()?.uppercase() }?.toSet().orEmpty()
+        }.getOrDefault(emptySet())
+
+        if (!isBluetoothAudioAccessory(btClass, uuids, name)) {
+            return
+        }
+
+        val formFactor = inferFormFactor(btClass, name)
+        val match = registry.resolveMatch(name = name, macAddress = mac, advertisedUuids = uuids)
+        val isBonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+        val savedMacs = savedMacsOverride ?: savedMacsProvider().map { it.uppercase() }.toSet()
+
+        val existing = discoveredMap[mac]
+        discoveredMap[mac] = BluetoothAudioCandidate(
+            macAddress = mac,
+            name = name.ifBlank { existing?.name.orEmpty().ifBlank { mac } },
+            formFactor = if (formFactor != AudioFormFactor.UNKNOWN_AUDIO) formFactor else existing?.formFactor ?: AudioFormFactor.UNKNOWN_AUDIO,
+            brand = match.brand,
+            matchedAdapterId = match.adapterId,
+            adapterBadgeLabel = match.badgeLabel,
+            isBonded = isBonded,
+            isAudioConnected = isDeviceAudioConnected(mac),
+            rssi = rssi ?: existing?.rssi,
+            advertisedUuids = existing?.advertisedUuids.orEmpty() + uuids,
+            isAlreadyAdded = savedMacs.contains(mac)
+        )
+        publishSortedCandidates()
+    }
+
+    private fun isDeviceAudioConnected(mac: String): Boolean {
+        val target = mac.uppercase()
+        val a2dpHit = runCatching {
+            a2dpProxy?.connectedDevices?.any { it.address.equals(target, ignoreCase = true) } == true
+        }.getOrDefault(false)
+        if (a2dpHit) return true
+        return runCatching {
+            headsetProxy?.connectedDevices?.any { it.address.equals(target, ignoreCase = true) } == true
+        }.getOrDefault(false)
+    }
+
+    private fun publishSortedCandidates() {
+        _candidates.value = discoveredMap.values.sortedWith(
+            compareByDescending<BluetoothAudioCandidate> { it.isAudioConnected }
+                .thenByDescending { it.matchedAdapterId != AdapterIds.GENERIC_BT }
+                .thenByDescending { it.isBonded }
+                .thenBy { it.name.lowercase() }
+        )
+    }
+
+    private fun registerReceiverIfNeeded() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_UUID)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(discoveryReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                context.registerReceiver(discoveryReceiver, filter)
+            }
+            receiverRegistered = true
+        }
+    }
+
+    private fun unregisterReceiverIfNeeded() {
+        if (!receiverRegistered) return
+        runCatching { context.unregisterReceiver(discoveryReceiver) }
+        receiverRegistered = false
+    }
+
+    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Parcelable>(BluetoothDevice.EXTRA_DEVICE) as? BluetoothDevice
+        }
+    }
+
+    private fun hasConnectPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.BLUETOOTH_CONNECT
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.BLUETOOTH
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun hasScanPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.BLUETOOTH_SCAN
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.BLUETOOTH_ADMIN
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    companion object {
+        private val AUDIO_PROFILE_UUID_PREFIXES = setOf(
+            "0000110B", // A2DP Audio Sink
+            "00001108", // Headset
+            "0000111E", // Handsfree
+            "0000079A", // realme VENDOR_TL RFCOMM
+            "96CC203E", // Sony MDR
+            "956C7B26", // Sony MDR v2
+            "AEAC4A03"  // Nothing / CMF
+        )
+
+        private val EXCLUDED_MAJOR_CLASSES = setOf(
+            BluetoothClass.Device.Major.PHONE,
+            BluetoothClass.Device.Major.COMPUTER,
+            BluetoothClass.Device.Major.IMAGING,
+            BluetoothClass.Device.Major.NETWORKING,
+            BluetoothClass.Device.Major.PERIPHERAL
+        )
+
+        private val AUDIO_DEVICE_SUBCLASSES = setOf(
+            BluetoothClass.Device.AUDIO_VIDEO_WEARABLE_HEADSET,
+            BluetoothClass.Device.AUDIO_VIDEO_HEADPHONES,
+            BluetoothClass.Device.AUDIO_VIDEO_HANDSFREE,
+            BluetoothClass.Device.AUDIO_VIDEO_PORTABLE_AUDIO,
+            BluetoothClass.Device.AUDIO_VIDEO_HIFI_AUDIO,
+            BluetoothClass.Device.AUDIO_VIDEO_LOUDSPEAKER
+        )
+
+        private val AUDIO_NAME_HINTS = listOf(
+            "buds", "earbud", "neckband", "wireless", "headphone", "headset",
+            "airpods", "pods", "wh-1000", "wf-1000", "ear (", "bullets", "rockerz",
+            "airdopes", "enco", "nord buds", "freebuds", "soundcore", "jbl", "bose"
+        )
+
+        /**
+         * Pure-logic filter verifiable in JVM unit tests: accepts strictly Bluetooth audio
+         * accessories (headphones, neckbands, earbuds) and rejects phones/tablets/PCs.
+         */
+        fun isBluetoothAudioAccessory(
+            btClass: BluetoothClass?,
+            advertisedUuids: Set<String>,
+            deviceName: String
+        ): Boolean {
+            if (btClass != null) {
+                val major = btClass.majorDeviceClass
+                if (major in EXCLUDED_MAJOR_CLASSES) {
+                    return false
+                }
+                if (major == BluetoothClass.Device.Major.AUDIO_VIDEO) {
+                    return btClass.deviceClass in AUDIO_DEVICE_SUBCLASSES ||
+                        btClass.hasService(BluetoothClass.Service.AUDIO) ||
+                        btClass.hasService(BluetoothClass.Service.RENDER)
+                }
+            }
+
+            val hasAudioUuid = advertisedUuids.any { uuid ->
+                val upper = uuid.uppercase()
+                AUDIO_PROFILE_UUID_PREFIXES.any { upper.startsWith(it) }
+            }
+            if (hasAudioUuid) return true
+
+            val lowerName = deviceName.lowercase()
+            return lowerName.isNotBlank() && AUDIO_NAME_HINTS.any { lowerName.contains(it) }
+        }
+
+        fun inferFormFactor(btClass: BluetoothClass?, deviceName: String): AudioFormFactor {
+            val lower = deviceName.lowercase()
+            if (lower.contains("neckband") ||
+                lower.contains("wireless 5") ||
+                lower.contains("wireless 3") ||
+                lower.contains("wireless 2") ||
+                lower.contains("bullets") ||
+                lower.contains("rockerz 255") ||
+                lower.contains("cmf neckband")
+            ) {
+                return AudioFormFactor.NECKBAND
+            }
+            if (lower.contains("buds") ||
+                lower.contains("earbud") ||
+                lower.contains("tws") ||
+                lower.contains("airpods") ||
+                lower.contains("airdopes") ||
+                lower.contains("wf-") ||
+                lower.contains("ear (")
+            ) {
+                return AudioFormFactor.TWS_EARBUDS
+            }
+            if (lower.contains("headphone") ||
+                lower.contains("wh-") ||
+                lower.contains("quietcomfort") ||
+                lower.contains("studio") ||
+                btClass?.deviceClass == BluetoothClass.Device.AUDIO_VIDEO_HEADPHONES
+            ) {
+                return AudioFormFactor.OVER_EAR_HEADPHONE
+            }
+            if (btClass?.deviceClass == BluetoothClass.Device.AUDIO_VIDEO_WEARABLE_HEADSET ||
+                btClass?.deviceClass == BluetoothClass.Device.AUDIO_VIDEO_HANDSFREE
+            ) {
+                return AudioFormFactor.TWS_EARBUDS
+            }
+            return AudioFormFactor.UNKNOWN_AUDIO
+        }
+    }
+}

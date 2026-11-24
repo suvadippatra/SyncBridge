@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -117,8 +118,6 @@ fun SettingsAndHelpScreen(
     }
 
     val horizontalPadding = if (isCompact) 16.dp else 24.dp
-    val readyCount = uiState.capabilities.count { it.isGranted }
-    val totalCapabilities = uiState.capabilities.size
 
     if (showVisualHelpModal) {
         VisualHelpGuideModal(
@@ -160,12 +159,10 @@ fun SettingsAndHelpScreen(
         when (page) {
             PixelSettingsSubPage.NETWORK, PixelSettingsSubPage.MAIN -> {
                 NetworkAndHotspotSettingsCard(
-                    connectionPriority = uiState.connectionPriority,
                     hotspotAutoWakeEnabled = uiState.hotspotAutoWakeEnabled,
                     allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
                     backgroundAutoReconnectDefault = uiState.backgroundAutoReconnectDefault,
                     wakeOnDemandCommandsEnabled = uiState.wakeOnDemandCommandsEnabled,
-                    onConnectionPriorityChange = onConnectionPriorityChange,
                     onHotspotAutoWakeChange = onHotspotAutoWakeChange,
                     onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
                     onBackgroundAutoReconnectChange = onBackgroundAutoReconnectChange,
@@ -228,11 +225,9 @@ fun SettingsAndHelpScreen(
             PixelSettingsSubPage.PRO_ADVANCED -> {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     ProAdvancedSettingsCard(
-                        topologyMode = uiState.topologyMode,
                         pauseForBankingAppsEnabled = uiState.pauseForBankingAppsEnabled,
                         allowReceiverStudioBroadcast = uiState.allowReceiverStudioBroadcast,
                         requireFileAcceptConfirmation = uiState.requireFileAcceptConfirmation,
-                        onTopologyModeChange = onTopologyModeChange,
                         onPauseForBankingAppsChange = onPauseForBankingAppsChange,
                         onAllowReceiverStudioBroadcastChange = onAllowReceiverStudioBroadcastChange,
                         onRequireFileAcceptConfirmationChange = onRequireFileAcceptConfirmationChange
@@ -272,6 +267,7 @@ fun SettingsAndHelpScreen(
         Row(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
                 .testTag("settings_tablet_split_pane")
         ) {
             LazyColumn(
@@ -282,6 +278,15 @@ fun SettingsAndHelpScreen(
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                item {
+                    Text(
+                        text = "Settings",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                }
+
                 item {
                     HelpGuideTopCard(
                         isExpanded = true,
@@ -307,9 +312,6 @@ fun SettingsAndHelpScreen(
 
                 item {
                     PixelCategoryListSection(
-                        uiState = uiState,
-                        readyCount = readyCount,
-                        totalCapabilities = totalCapabilities,
                         selectedSubPage = tabletDetailPage,
                         onSelectSubPage = { activeSubPage = it }
                     )
@@ -351,7 +353,9 @@ fun SettingsAndHelpScreen(
             activeSubPage = PixelSettingsSubPage.MAIN
         }
         Box(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
             contentAlignment = Alignment.TopCenter
         ) {
             Column(
@@ -397,7 +401,9 @@ fun SettingsAndHelpScreen(
 
     // Phone Main Pixel-Style Settings List
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
         contentAlignment = Alignment.TopCenter
     ) {
         LazyColumn(
@@ -408,6 +414,17 @@ fun SettingsAndHelpScreen(
             contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            item {
+                Text(
+                    text = "Settings",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .testTag("settings_screen_header")
+                )
+            }
+
             // 1. Visual Button & Feature Guide Card (Zero Subtitle)
             item {
                 HelpGuideTopCard(
@@ -436,9 +453,6 @@ fun SettingsAndHelpScreen(
             // 3. Clean Pixel-Style Category Rows + Bottom Pro & Advanced Section
             item {
                 PixelCategoryListSection(
-                    uiState = uiState,
-                    readyCount = readyCount,
-                    totalCapabilities = totalCapabilities,
                     selectedSubPage = null,
                     onSelectSubPage = { activeSubPage = it }
                 )
@@ -519,23 +533,13 @@ private fun HelpGuideTopCard(
 
 @Composable
 private fun PixelCategoryListSection(
-    uiState: SyncBridgeUiState,
-    readyCount: Int,
-    totalCapabilities: Int,
     selectedSubPage: PixelSettingsSubPage?,
     onSelectSubPage: (PixelSettingsSubPage) -> Unit
 ) {
-    val headphoneLabel = when (uiState.headphoneHandoff.routingMode) {
-        HeadphoneRoutingMode.MULTIPOINT -> "Multipoint"
-        HeadphoneRoutingMode.SINGLE_POINT_BYPASS -> "Single-Point"
-        HeadphoneRoutingMode.DISABLED -> "Off"
-    }
-
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         PixelSettingsCategoryRow(
             title = "Network & Hotspot",
             icon = Icons.Default.Wifi,
-            badgeText = uiState.connectionPriority.label,
             selected = selectedSubPage == PixelSettingsSubPage.NETWORK,
             onClick = { onSelectSubPage(PixelSettingsSubPage.NETWORK) },
             rowTestTag = "pixel_row_network"
@@ -544,7 +548,6 @@ private fun PixelCategoryListSection(
         PixelSettingsCategoryRow(
             title = "Notifications & OTP",
             icon = Icons.Default.Notifications,
-            badgeText = if (uiState.autoCopyIncomingOtp) "OTP Auto-Copy" else "Standard",
             selected = selectedSubPage == PixelSettingsSubPage.NOTIFICATIONS,
             onClick = { onSelectSubPage(PixelSettingsSubPage.NOTIFICATIONS) },
             rowTestTag = "pixel_row_notifications"
@@ -553,7 +556,6 @@ private fun PixelCategoryListSection(
         PixelSettingsCategoryRow(
             title = "Audio & Headphones",
             icon = Icons.Default.Headphones,
-            badgeText = headphoneLabel,
             selected = selectedSubPage == PixelSettingsSubPage.AUDIO_HEADPHONES,
             onClick = { onSelectSubPage(PixelSettingsSubPage.AUDIO_HEADPHONES) },
             rowTestTag = "pixel_row_audio"
@@ -562,7 +564,6 @@ private fun PixelCategoryListSection(
         PixelSettingsCategoryRow(
             title = "Permissions & System Check",
             icon = Icons.Outlined.VerifiedUser,
-            badgeText = if (totalCapabilities > 0) "$readyCount/$totalCapabilities Ready" else "Ready",
             selected = selectedSubPage == PixelSettingsSubPage.PERMISSIONS,
             onClick = { onSelectSubPage(PixelSettingsSubPage.PERMISSIONS) },
             rowTestTag = "readiness_section_toggle"
@@ -572,7 +573,6 @@ private fun PixelCategoryListSection(
         PixelSettingsCategoryRow(
             title = "Pro & Advanced Settings",
             icon = Icons.Default.Tune,
-            badgeText = "Pro",
             selected = selectedSubPage == PixelSettingsSubPage.PRO_ADVANCED,
             onClick = { onSelectSubPage(PixelSettingsSubPage.PRO_ADVANCED) },
             rowTestTag = "pixel_row_pro_advanced"

@@ -17,10 +17,8 @@ import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.CallLogEntryType
 import com.omni.syncbridge.CallLogRecord
 import com.omni.syncbridge.SyncedContactEntry
+import com.omni.syncbridge.ui.components.CompactSearchBar
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -217,21 +216,12 @@ fun ContactsListView(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchQueryChange,
-            placeholder = { Text("Search contacts on $peerName...") },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onSearchQueryChange("") }) {
-                        Icon(Icons.Default.Close, contentDescription = "Clear Search")
-                    }
-                }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(999.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("contacts_search_input")
+        CompactSearchBar(
+            query = searchQuery,
+            onQueryChange = onSearchQueryChange,
+            placeholder = "Search contacts...",
+            testTag = "contacts_search_input",
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
         )
 
         if (filteredContacts.isEmpty()) {

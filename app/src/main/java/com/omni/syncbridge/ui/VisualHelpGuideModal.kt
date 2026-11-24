@@ -78,28 +78,28 @@ private val VISUAL_HELP_ITEMS = listOf(
     VisualHelpItem(
         id = "role_modes",
         category = HelpCategory.ROLES,
-        title = "Add a Device, 6-Digit Verification & Dual QR",
+        title = "Role-Based Pairing, Live PIN Handshake & QR",
         badge = "Devices Tab",
-        summary = "Tap 'Add a Device' to choose Host or Receiver and scan role-filtered Bluetooth (BLE beacon) or Wi-Fi (Same Wi-Fi & Wi-Fi Direct) peers. First-time links display a shared 6-digit verification code on both devices (or scan a Bluetooth / Wi-Fi QR code); once saved, 'Connect' reconnects immediately.",
-        howToUse = "Tap 'Add a Device' -> select Bluetooth or Wi-Fi tab -> tap 'Connect' and confirm the 6-digit code, or tap 'Show / Scan QR'.",
+        summary = "Tap 'Add a Device' and choose Host or Receiver. Bluetooth scans request only Bluetooth permissions and Wi-Fi scans request only Wi-Fi permissions, with zero scan notifications. Tapping a discovered peer opens a real RFCOMM or TCP socket first and verifies a shared 6-digit code on both screens. QR pairing follows your role automatically: Host displays its QR code directly, while Receiver launches the camera scanner and connects automatically on scan.",
+        howToUse = "Tap 'Add a Device' -> choose Bluetooth or Wi-Fi -> tap a peer or 'Show Host QR' / 'Scan Host QR'.",
         sketchType = HelpSketchType.ROLES_BRIDGE
     ),
     VisualHelpItem(
         id = "call_sms_bridge",
         category = HelpCategory.COMMS,
-        title = "Remote Call Dialing, Caller ID & SMS Relay",
-        badge = "Comms Tab",
-        summary = "When a call or SMS arrives on your Host phone, SyncBridge streams the Caller ID, Truecaller name, and SMS conversation live to your Companion tablet or phone.",
-        howToUse = "Open the Comms tab to dial numbers, answer/reject calls, or send SMS replies through your Host SIM.",
+        title = "Phone Hub, Compact Search & Dual-SIM Picker",
+        badge = "Phone & Files",
+        summary = "Once connected, the Phone and Files tabs unlock automatically. Switch cleanly between Recents, Contacts, and Messages with built-in compact search bars. On dual-SIM Hosts, tapping Call or Send opens a centered SIM picker dialog on demand. The Files tab guards Host storage access and lets you filter files in real time.",
+        howToUse = "Connect a Host to unlock Phone & Files -> use the compact search bar in Contacts, Messages, Files, or App Filter.",
         sketchType = HelpSketchType.CALL_SMS_RELAY
     ),
     VisualHelpItem(
         id = "studio_groups",
         category = HelpCategory.STUDIO,
-        title = "Minimalist 2×2 Studio Deck, 8D Mixer & Audio Tune",
+        title = "Studio Deck, Centered Dialogs & Full-Screen Cast Receiver",
         badge = "Studio Tab",
-        summary = "The 2×2 Hero Deck ('Live Play', 'Live Mic', 'System Audio', 'Create Group') starts synchronized broadcasts with zero subtitle clutter. Use the top status bar's '8D Mixer', 'Screen Cast', and 'Tune' buttons to open on-demand pro sheets on phones or side-by-side panes on tablets.",
-        howToUse = "Tap any 2×2 Studio tile to start a stream, or tap '8D Mixer' / 'Tune' in the top status strip to adjust surround positions, EQ, and gain.",
+        summary = "The 2×2 Studio Deck ('Live Play', 'Live Mic', 'System Audio', 'Create Group') starts synchronized multi-speaker playback. Tap 'Speakers / 8D', 'Cast', 'Tune', or 'Create Group' to open responsive centered dialogs on phones and tablets. Choose Audio Cast, Screen Cast, or Camera & Mic Cast, or tap 'Open Cast Receiver' for the full-screen OLED black display.",
+        howToUse = "Connect a device -> open Studio -> tap Cast to start Audio/Screen/Camera Cast or launch Cast Receiver.",
         sketchType = HelpSketchType.STUDIO_SYNC_GROUP
     ),
     VisualHelpItem(
@@ -107,27 +107,72 @@ private val VISUAL_HELP_ITEMS = listOf(
         category = HelpCategory.STUDIO,
         title = "Headphone Multipoint & Single-Point Bypass",
         badge = "Settings -> Audio",
-        summary = "Prevents Bluetooth earbud glitches when two phones share one headset. Single-Point Bypass keeps your earbuds paired to one device and tunnels media/calls from the second phone over Wi-Fi/LAN.",
-        howToUse = "Select Multipoint or Single-Point Bypass in Settings -> Audio & Studio Sync.",
+        summary = "Prevents Bluetooth earbud glitches when two phones share one headset. Single-Point Bypass keeps your earbuds paired to one device and tunnels media and calls from the second phone over Wi-Fi/LAN.",
+        howToUse = "Open Settings -> Audio & Headphones to pick Multipoint or Single-Point Auto-Handover.",
         sketchType = HelpSketchType.HEADPHONE_SWITCH
     ),
     VisualHelpItem(
         id = "backpack_mode",
         category = HelpCategory.POWER,
-        title = "Top Bar Default Device Switcher, Quick Share & Backpack Guard",
+        title = "Centered Quick Switch, Quick Share & Backpack Guard",
         badge = "Top App Bar",
-        summary = "Tap the top status pill to switch your Default Device, 1-tap wake an idle device, or toggle Remote Hotspot. Tap the Share icon for instant Quick Share & Clipboard Sync, or the Backpack icon to dim the OLED screen in your bag.",
-        howToUse = "Tap the Top Bar status pill to switch/wake your Default Device, or tap the Share icon to send files and clipboard text from any tab.",
+        summary = "Tap the top status pill to open the centered Peer Switch dialog, wake an idle saved peer, or toggle Remote Hotspot. Tap the Share icon for the centered Quick Share & Clipboard Sync dialog, or tap the Backpack icon to dim the OLED screen in your bag.",
+        howToUse = "Tap the Top Bar status pill to manage your active peer, or tap Share to send clipboard text and files.",
         sketchType = HelpSketchType.BACKPACK_SHIELD
     ),
     VisualHelpItem(
         id = "keep_alive_health",
         category = HelpCategory.POWER,
-        title = "Sleep Auto-Reconnect & Wake-on-Demand Command Queue",
+        title = "Auto-Reconnect, Wake Queue & Low-Battery Sync Gate",
         badge = "Settings -> Network",
-        summary = "Automatically heals Bluetooth and Wi-Fi links to your saved Default Device in the background. If you dial a call, send an SMS, or open Remote Files while the Default Device is asleep, SyncBridge queues the action, wakes the link, and dispatches it automatically.",
-        howToUse = "Configure 'Auto-Reconnect Default Device' and 'Wake & Queue Calls, SMS & Files' in Settings -> Network & Hotspot.",
+        summary = "Automatically heals Bluetooth and Wi-Fi links to your saved Default Device in the background and queues calls, SMS, and files when waking an idle peer. Manage Low-Battery Sync Gate, Banking App Guard, and live TX/RX counters inside Pro & Advanced Settings.",
+        howToUse = "Configure reconnect rules in Settings -> Network & Hotspot, or inspect health counters in Pro & Advanced Settings.",
         sketchType = HelpSketchType.KEEP_ALIVE_PULSE
+    ),
+    VisualHelpItem(
+        id = "bt_audio_accessories",
+        category = HelpCategory.STUDIO,
+        title = "Bluetooth Audio Accessories (Realme + Pluggable Brand Slots)",
+        badge = "Devices -> Add Audio",
+        summary = "Detects Bluetooth earbuds, neckbands, and headphones via Audio/Video CoD and A2DP/HFP profiles. Realme buds (including Buds Wireless 5 ANC 051412, Buds T200 Lite 065052, T300/T310/Air) unlock native RFCOMM Ch 15 ANC, 10-band EQ, Dynamic Bass, Spatial Audio, Dual-Device Multipoint, Gestures, Game Mode, Fit Test, and Find Earbuds. Generic Bluetooth headsets get universal battery and audio routing controls, with adapter slots pre-wired for Sony MDR, Samsung Galaxy Buds, and Nothing/CMF.",
+        howToUse = "Tap 'Add a Device' -> Audio Accessory -> scan Bluetooth headsets -> tap a saved headset to open its controls.",
+        sketchType = HelpSketchType.HEADPHONE_SWITCH
+    ),
+    VisualHelpItem(
+        id = "remote_screen_anyscreen",
+        category = HelpCategory.STUDIO,
+        title = "Remote Screen Control & AnyScreen Browser WebClient",
+        badge = "Studio & Workspace",
+        summary = "Streams hardware-encoded H.264 video plus 48 kHz PCM audio in 9-byte binary frames over TLS WebSocket (WSS :8765) with HMAC-SHA256 challenge pairing, and serves a zero-install WebCodecs + Web Audio HTML5 client over HTTPS (:8766) for any PC or tablet browser, or connect natively Android-to-Android with multi-touch, keyboard, bidirectional clipboard, and chunked file drops. Automatically pauses remote input when a banking app is in the foreground.",
+        howToUse = "Open Studio -> Cast -> 'Remote Screen' or tap the Cast icon in a Device Workspace header to host or connect.",
+        sketchType = HelpSketchType.ROLES_BRIDGE
+    ),
+    VisualHelpItem(
+        id = "pxs_desktop_studio",
+        category = HelpCategory.ROLES,
+        title = "PXS 4-Modality Desktop, Virtual Trackpad & AR Glasses",
+        badge = "Studio & Workspace",
+        summary = "Switches cleanly between USB-C DisplayPort Cable Desktop, AnyScreen Web Desktop, DirectScreen floating window manager, and 3DoF USB-HID AR Glasses head tracking. Includes a rate-independent Virtual Trackpad, live CameraX Smart Webcam auto-zoom tracker, and Lenovo ZUI / Samsung DeX AOSP Desktop Developer Options launcher.",
+        howToUse = "Tap the Desktop icon in a Device Workspace header or open Studio -> Cast -> 'PXS Desktop'.",
+        sketchType = HelpSketchType.STUDIO_SYNC_GROUP
+    ),
+    VisualHelpItem(
+        id = "zero_trust_safety_numbers",
+        category = HelpCategory.ROLES,
+        title = "Hardware mTLS, Cert Pinning & 40-Digit Safety Numbers",
+        badge = "Workspace Header",
+        summary = "Generates an AndroidKeyStore ECDSA P-256 device certificate with mutual TLS pinning and MITM key-change alerts. Every paired device displays a canonical 40-digit Safety Number and scannable QR verification code alongside rotating 60-second HKDF Blind Tags and LinkSeal AEAD anti-replay framing.",
+        howToUse = "Tap the Verified Shield icon in any Device Workspace header to compare or scan Safety Numbers and mark trusted.",
+        sketchType = HelpSketchType.BACKPACK_SHIELD
+    ),
+    VisualHelpItem(
+        id = "offline_e2e_mesh_chat",
+        category = HelpCategory.COMMS,
+        title = "Dual-Radio E2E Offline Mesh Chat (BLE L2CAP + Wi-Fi Aware)",
+        badge = "Comms -> Mesh Tab",
+        summary = "Sends Ed25519-signed, forward-secret X3DH + Symmetric Chain Ratchet encrypted messages and 8 kHz IMA-ADPCM PTT voice clips without internet or routers using Pairless BLE Insecure L2CAP CoC, Wi-Fi Aware NAN, and SyncBridge LAN/BT relay with StoreDigest epidemic sync (up to 7 hops), LRU deduplication, and 3-second typing indicators.",
+        howToUse = "Open Phone/Comms -> tap the 'Mesh' segment tab to chat or send playable PTT voice clips across nearby devices.",
+        sketchType = HelpSketchType.CALL_SMS_RELAY
     )
 )
 
@@ -184,6 +229,7 @@ fun VisualHelpGuideModal(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .then(if (!isExpandedScreen) Modifier.statusBarsPadding() else Modifier)
                                 .padding(horizontal = 20.dp, vertical = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
@@ -194,7 +240,8 @@ fun VisualHelpGuideModal(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
                                     Surface(
                                         shape = CircleShape,
@@ -209,18 +256,11 @@ fun VisualHelpGuideModal(
                                             )
                                         }
                                     }
-                                    Column {
-                                        Text(
-                                            "Visual Button & Feature Guide",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.ExtraBold
-                                        )
-                                        Text(
-                                            "Interactive sketches showing how every SyncBridge button works",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
+                                    Text(
+                                        "Button & Feature Guide",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
                                 }
                                 FilledTonalIconButton(
                                     onClick = onDismiss,
@@ -621,18 +661,12 @@ fun ConnectionHealthKeepAliveCard(
                             )
                         }
                     }
-                    Column {
-                        Text(
-                            "Connection Health & Deep-Sleep Monitor",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Text(
-                            "Auto-Heal always active • Tap for TX/RX counters",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        "Connection Health & Deep-Sleep Monitor",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
                 Icon(
                     imageVector = Icons.Default.Info,

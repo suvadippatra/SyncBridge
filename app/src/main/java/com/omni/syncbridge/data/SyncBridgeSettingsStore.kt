@@ -9,6 +9,7 @@ import com.omni.syncbridge.PacketCodec
 import com.omni.syncbridge.PowerSavingModules
 import com.omni.syncbridge.SavedPeerRecord
 import com.omni.syncbridge.TopologyMode
+import com.omni.syncbridge.audioaccessory.SavedAudioAccessory
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,6 +67,9 @@ class SyncBridgeSettingsStore(context: Context) {
 
     private val _savedPeers = MutableStateFlow(readSavedPeers())
     val savedPeers: StateFlow<List<SavedPeerRecord>> = _savedPeers.asStateFlow()
+
+    private val _savedAudioAccessories = MutableStateFlow(readSavedAudioAccessories())
+    val savedAudioAccessories: StateFlow<List<SavedAudioAccessory>> = _savedAudioAccessories.asStateFlow()
 
     private val _defaultPeerId = MutableStateFlow(
         if (_topologyMode.value == TopologyMode.SIMULTANEOUS) {
@@ -501,6 +505,48 @@ class SyncBridgeSettingsStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    fun saveAudioAccessory(accessory: SavedAudioAccessory) {
+        val normalized = accessory.copy(macAddress = accessory.macAddress.uppercase())
+        val current = _savedAudioAccessories.value.toMutableList()
+        val idx = current.indexOfFirst { it.macAddress.equals(normalized.macAddress, ignoreCase = true) }
+        if (idx >= 0) {
+            current[idx] = normalized
+        } else {
+            current.add(normalized)
+        }
+        _savedAudioAccessories.value = current
+        persistSavedAudioAccessories(current)
+    }
+
+    fun renameAudioAccessory(macAddress: String, newAlias: String) {
+        val clean = newAlias.trim()
+        val updated = _savedAudioAccessories.value.map {
+            if (it.macAddress.equals(macAddress, ignoreCase = true)) it.copy(customAlias = clean) else it
+        }
+        _savedAudioAccessories.value = updated
+        persistSavedAudioAccessories(updated)
+    }
+
+    fun removeAudioAccessory(macAddress: String) {
+        val updated = _savedAudioAccessories.value.filterNot {
+            it.macAddress.equals(macAddress, ignoreCase = true)
+        }
+        _savedAudioAccessories.value = updated
+        persistSavedAudioAccessories(updated)
+    }
+
+    private fun persistSavedAudioAccessories(items: List<SavedAudioAccessory>) {
+        val encoded = runCatching { PacketCodec.json.encodeToString(items) }.getOrDefault("[]")
+        prefs.edit().putString(KEY_SAVED_AUDIO_ACCESSORIES, encoded).apply()
+    }
+
+    private fun readSavedAudioAccessories(): List<SavedAudioAccessory> {
+        val raw = prefs.getString(KEY_SAVED_AUDIO_ACCESSORIES, "[]").orEmpty()
+        return runCatching {
+            PacketCodec.json.decodeFromString<List<SavedAudioAccessory>>(raw)
+        }.getOrDefault(emptyList())
+    }
+
     fun setConnectionPriority(priority: ConnectionPriority) {
         _connectionPriority.value = priority
         prefs.edit().putString(KEY_CONNECTION_PRIORITY, priority.name).apply()
@@ -667,6 +713,7 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_AUDIO_EQ_PRESET = "audio_eq_preset"
         private const val KEY_BACKGROUND_AUTO_RECONNECT_DEFAULT = "background_auto_reconnect_default"
         private const val KEY_WAKE_ON_DEMAND_COMMANDS_ENABLED = "wake_on_demand_commands_enabled"
+        private const val KEY_SAVED_AUDIO_ACCESSORIES = "saved_audio_accessories_json"
 
         fun detectFormFactor(smallestScreenWidthDp: Int): DeviceFormFactor =
             if (smallestScreenWidthDp >= 600) DeviceFormFactor.TABLET else DeviceFormFactor.PHONE

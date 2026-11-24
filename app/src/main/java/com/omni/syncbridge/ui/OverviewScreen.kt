@@ -42,23 +42,23 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.TabletMac
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Earbuds
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +72,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.omni.syncbridge.BtConnectionStatus
 import com.omni.syncbridge.ConnectionLifecycleState
 import com.omni.syncbridge.DiscoveredBtDevice
@@ -91,12 +93,13 @@ private data class MergedPeerDevice(
     val isDefault: Boolean
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OverviewScreen(
     uiState: SyncBridgeUiState,
     connectedPeers: List<PeerDeviceState>,
     onTriggerPeerScan: () -> Unit,
+    onTriggerWifiScan: () -> Unit = onTriggerPeerScan,
     onConnectBluetoothDevice: (String) -> Unit,
     onDisconnectBluetoothDevice: (String) -> Unit,
     onConnectLanPeer: (com.omni.syncbridge.DiscoveredLanPeer) -> Unit = {},
@@ -121,7 +124,11 @@ fun OverviewScreen(
     onDeclinePairing: () -> Unit = {},
     onOpenQrWithMode: (com.omni.syncbridge.QrTransportMode) -> Unit = { onOpenQrPairing() },
     activityLogEntries: List<ActivityLogEntry> = emptyList(),
-    onClearActivityLog: () -> Unit = {}
+    onClearActivityLog: () -> Unit = {},
+    onStartAudioAccessoryScan: () -> Unit = {},
+    onAddAudioAccessory: (com.omni.syncbridge.audioaccessory.BluetoothAudioCandidate) -> Unit = {},
+    onOpenAudioAccessoryWorkspace: (String) -> Unit = {},
+    onRemoveAudioAccessory: (String) -> Unit = {}
 ) {
     var showAddDeviceSheet by remember { mutableStateOf(false) }
     var showActivityLog by remember { mutableStateOf(false) }
@@ -247,84 +254,96 @@ fun OverviewScreen(
                             discoveredBtDevices = uiState.discoveredBtDevices,
                             discoveredLanPeers = uiState.discoveredLanPeers,
                             onSelectTopologyMode = { mode -> onSetTopologyMode(mode) },
-                            onStartScan = { onTriggerPeerScan() },
+                            onStartBluetoothScan = { onTriggerPeerScan() },
+                            onStartWifiScan = { onTriggerWifiScan() },
+                            connectingPeerId = uiState.isConnectingPeerId,
                             onConnectBtPeer = { btDev -> onInitiateBtPairing(btDev) },
                             onConnectLanPeer = { lanPeer -> onInitiateLanPairing(lanPeer) },
                             onOpenQrModal = { qrMode ->
                                 showAddDeviceSheet = false
                                 onOpenQrWithMode(qrMode)
                             },
-                            onDismiss = { showAddDeviceSheet = false }
+                            onDismiss = { showAddDeviceSheet = false },
+                            detectedAudioCandidates = uiState.audioAccessoryHub.detectedCandidates,
+                            isAudioScanning = uiState.audioAccessoryHub.isScanning,
+                            onStartAudioScan = onStartAudioAccessoryScan,
+                            onAddAudioAccessory = onAddAudioAccessory
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val health = uiState.transportHealth
-                        val showHealOrQueue = health.isAutoHealing || health.pendingWakeCommandCount > 0
-                        if (showHealOrQueue) {
-                            val pillLabel = buildString {
-                                if (health.isAutoHealing) {
-                                    append(health.autoHealReason.ifBlank { "Auto-Heal Active" })
+                    val health = uiState.transportHealth
+                    val showHealOrQueue = health.isAutoHealing || health.pendingWakeCommandCount > 0
+                    val showActivityLogButton = uiState.hasConnectedInSession
+                    if (showHealOrQueue || showActivityLogButton) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (showHealOrQueue) {
+                                val pillLabel = buildString {
+                                    if (health.isAutoHealing) {
+                                        append(health.autoHealReason.ifBlank { "Auto-Heal Active" })
+                                    }
+                                    if (health.pendingWakeCommandCount > 0) {
+                                        if (isNotEmpty()) append(" · ")
+                                        append("Queue Active (${health.pendingWakeCommandCount})")
+                                    }
                                 }
-                                if (health.pendingWakeCommandCount > 0) {
-                                    if (isNotEmpty()) append(" · ")
-                                    append("Queue Active (${health.pendingWakeCommandCount})")
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .testTag("auto_heal_queue_status_pill")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Autorenew,
+                                            contentDescription = "Background Auto-Heal Status",
+                                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = pillLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
+                            } else {
+                                Spacer(modifier = Modifier.width(4.dp))
                             }
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.tertiaryContainer,
-                                modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .testTag("auto_heal_queue_status_pill")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+
+                            if (showActivityLogButton) {
+                                FilledTonalButton(
+                                    onClick = { showActivityLog = true },
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    modifier = Modifier.testTag("open_activity_log_button")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Autorenew,
-                                        contentDescription = "Background Auto-Heal Status",
-                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                        modifier = Modifier.size(15.dp)
+                                        imageVector = Icons.Default.History,
+                                        contentDescription = "Activity Log",
+                                        modifier = Modifier.size(16.dp)
                                     )
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = pillLabel,
-                                        style = MaterialTheme.typography.labelSmall,
+                                        text = if (activityLogEntries.isEmpty()) "Activity Log" else "Activity Log (${activityLogEntries.size})",
+                                        style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        softWrap = false
                                     )
                                 }
                             }
-                        } else {
-                            Spacer(modifier = Modifier.width(4.dp))
-                        }
-
-                        FilledTonalButton(
-                            onClick = { showActivityLog = true },
-                            shape = RoundedCornerShape(999.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("open_activity_log_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.History,
-                                contentDescription = "Activity Log",
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (activityLogEntries.isEmpty()) "Activity Log" else "Activity Log (${activityLogEntries.size})",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1
-                            )
                         }
                     }
                 }
@@ -434,8 +453,41 @@ fun OverviewScreen(
                 }
             }
 
-            // Minimalist Empty State when neither Connected nor Saved devices exist
-            if (connectedMergedDevices.isEmpty() && savedOfflineDevices.isEmpty()) {
+            // Section 3: Bluetooth Audio Accessories (Headphones / Neckbands / Earbuds)
+            item {
+                val savedAccessories = uiState.audioAccessoryHub.savedAccessories
+                AnimatedVisibility(
+                    visible = savedAccessories.isNotEmpty(),
+                    enter = expandVertically(
+                        expandFrom = Alignment.Top,
+                        animationSpec = tween(durationMillis = 280)
+                    ) + fadeIn(animationSpec = tween(durationMillis = 240)),
+                    exit = shrinkVertically(
+                        shrinkTowards = Alignment.Top,
+                        animationSpec = tween(durationMillis = 200)
+                    ) + fadeOut()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Bluetooth Audio",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        savedAccessories.forEach { saved ->
+                            val live = uiState.audioAccessoryHub.liveStatesByMac[saved.macAddress.uppercase()]
+                            BluetoothAudioAccessoryCard(
+                                saved = saved,
+                                liveState = live,
+                                onOpen = { onOpenAudioAccessoryWorkspace(saved.macAddress) },
+                                onRemove = { onRemoveAudioAccessory(saved.macAddress) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Minimalist Empty State when neither Connected, Saved, nor Bluetooth Audio devices exist
+            if (connectedMergedDevices.isEmpty() && savedOfflineDevices.isEmpty() && uiState.audioAccessoryHub.savedAccessories.isEmpty()) {
                 item {
                     Card(
                         shape = RoundedCornerShape(22.dp),
@@ -474,137 +526,169 @@ fun OverviewScreen(
 
     val activeSheetDevice = sheetTargetDevice
     if (activeSheetDevice != null) {
-        ModalBottomSheet(
+        Dialog(
             onDismissRequest = { sheetTargetDevice = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
-            Column(
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                tonalElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surface,
                 modifier = Modifier
-                    .widthIn(max = 520.dp)
+                    .padding(16.dp)
                     .fillMaxWidth()
-                    .align(Alignment.CenterHorizontally)
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
-                    .testTag("device_manage_sheet"),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .widthIn(max = 440.dp)
+                    .testTag("device_manage_sheet")
             ) {
-                Text(
-                    text = activeSheetDevice.displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-
-                HorizontalDivider()
-
-                if (isRenamingInSheet) {
-                    OutlinedTextField(
-                        value = renameDraft,
-                        onValueChange = { renameDraft = it },
-                        singleLine = true,
-                        shape = RoundedCornerShape(999.dp),
-                        label = { Text("Device Name") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("sheet_rename_input")
-                    )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        OutlinedButton(
-                            onClick = { isRenamingInSheet = false },
-                            shape = RoundedCornerShape(999.dp),
+                        Text(
+                            text = activeSheetDevice.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { sheetTargetDevice = null },
+                            modifier = Modifier.size(48.dp)
                         ) {
-                            Text("Cancel")
-                        }
-                        Button(
-                            onClick = {
-                                val clean = renameDraft.trim()
-                                if (clean.isNotEmpty()) {
-                                    onRenamePeer(activeSheetDevice.deviceId, clean)
-                                    sheetTargetDevice = null
-                                }
-                            },
-                            enabled = renameDraft.isNotBlank(),
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("sheet_rename_save")
-                        ) {
-                            Text("Save")
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close Device Menu"
+                            )
                         }
                     }
-                } else {
-                    if (uiState.topologyMode != TopologyMode.SIMULTANEOUS) {
+
+                    HorizontalDivider()
+
+                    if (isRenamingInSheet) {
+                        OutlinedTextField(
+                            value = renameDraft,
+                            onValueChange = { renameDraft = it },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            label = { Text("Device Name") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("sheet_rename_input")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { isRenamingInSheet = false },
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Cancel", maxLines = 1, softWrap = false)
+                            }
+                            Button(
+                                onClick = {
+                                    val clean = renameDraft.trim()
+                                    if (clean.isNotEmpty()) {
+                                        onRenamePeer(activeSheetDevice.deviceId, clean)
+                                        sheetTargetDevice = null
+                                    }
+                                },
+                                enabled = renameDraft.isNotBlank(),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("sheet_rename_save")
+                            ) {
+                                Text("Save", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    } else {
+                        if (uiState.topologyMode != TopologyMode.SIMULTANEOUS) {
+                            FilledTonalButton(
+                                onClick = {
+                                    onMakeDefaultPeer(if (activeSheetDevice.isDefault) "" else activeSheetDevice.deviceId)
+                                    sheetTargetDevice = null
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("sheet_make_default"),
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (activeSheetDevice.isDefault) "Clear Default" else "Make Default",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
                         FilledTonalButton(
                             onClick = {
-                                onMakeDefaultPeer(if (activeSheetDevice.isDefault) "" else activeSheetDevice.deviceId)
-                                sheetTargetDevice = null
+                                renameDraft = activeSheetDevice.displayName
+                                isRenamingInSheet = true
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("sheet_make_default"),
+                                .height(48.dp)
+                                .testTag("sheet_rename_device"),
                             shape = RoundedCornerShape(999.dp)
                         ) {
-                            Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(if (activeSheetDevice.isDefault) "Clear Default" else "Make Default")
+                            Text("Rename", maxLines = 1, softWrap = false)
                         }
-                    }
 
-                    FilledTonalButton(
-                        onClick = {
-                            renameDraft = activeSheetDevice.displayName
-                            isRenamingInSheet = true
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("sheet_rename_device"),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Rename")
-                    }
+                        if (activeSheetDevice.livePeer != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    onDisconnectPeerKeepSaved(activeSheetDevice.deviceId)
+                                    sheetTargetDevice = null
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("sheet_disconnect_keep_saved"),
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Icon(Icons.Default.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Disconnect", maxLines = 1, softWrap = false)
+                            }
+                        }
 
-                    if (activeSheetDevice.livePeer != null) {
-                        OutlinedButton(
+                        Button(
                             onClick = {
-                                onDisconnectPeerKeepSaved(activeSheetDevice.deviceId)
+                                onRemoveSavedPeer(activeSheetDevice.deviceId)
                                 sheetTargetDevice = null
                             },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("sheet_disconnect_keep_saved"),
+                                .height(48.dp)
+                                .testTag("sheet_remove_device"),
                             shape = RoundedCornerShape(999.dp)
                         ) {
-                            Icon(Icons.Default.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Disconnect for Now")
+                            Text("Remove", maxLines = 1, softWrap = false)
                         }
-                    }
-
-                    Button(
-                        onClick = {
-                            onRemoveSavedPeer(activeSheetDevice.deviceId)
-                            sheetTargetDevice = null
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("sheet_remove_device"),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Remove Device")
                     }
                 }
-
-                Spacer(modifier = Modifier.height(10.dp))
             }
         }
     }
@@ -622,7 +706,14 @@ private fun MergedPeerDeviceCard(
     val live = item.livePeer
     val isConnected = live != null
     val isTablet = live?.isTablet == true
-    val transportLabel = if (live != null) badgeForTransport(live.activeTransport) else "Saved"
+    val roleHint = (live?.topologyMode ?: item.savedPeer?.topologyMode)?.label
+    val statusRoleText = buildString {
+        append(if (isConnected) "Connected" else "Saved Offline")
+        if (!roleHint.isNullOrBlank()) {
+            append(" · ")
+            append(roleHint)
+        }
+    }
 
     ElevatedCard(
         modifier = Modifier
@@ -646,8 +737,60 @@ private fun MergedPeerDeviceCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Row 1: Form-factor icon + Full-width device name + Overflow menu
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (isConnected) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isTablet) Icons.Default.TabletMac else Icons.Default.PhoneAndroid,
+                            contentDescription = if (isTablet) "Tablet" else "Phone",
+                            tint = if (isConnected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                IconButton(
+                    onClick = onLongPressManage,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("peer_menu_${item.deviceId}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Manage Device"
+                    )
+                }
+            }
+
+            // Row 2: Role & status pill + Optional DEFAULT badge + Single-line Connect/Open action
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -655,60 +798,19 @@ private fun MergedPeerDeviceCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Surface(
-                        shape = CircleShape,
+                        shape = RoundedCornerShape(999.dp),
                         color = if (isConnected) {
-                            MaterialTheme.colorScheme.primaryContainer
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
                         } else {
                             MaterialTheme.colorScheme.surfaceVariant
-                        },
-                        modifier = Modifier.size(44.dp)
+                        }
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (isTablet) Icons.Default.TabletMac else Icons.Default.PhoneAndroid,
-                                contentDescription = if (isTablet) "Tablet" else "Phone",
-                                tint = if (isConnected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                        }
-                    }
-
-                    Column(modifier = Modifier.weight(1f)) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = item.displayName,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (item.isDefault && topologyMode != TopologyMode.SIMULTANEOUS) {
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = MaterialTheme.colorScheme.primary
-                                ) {
-                                    Text(
-                                        text = "DEFAULT",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                        }
-                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -721,50 +823,76 @@ private fun MergedPeerDeviceCard(
                                 contentDescription = null,
                                 modifier = Modifier.size(13.dp),
                                 tint = if (isConnected) {
-                                    MaterialTheme.colorScheme.primary
+                                    MaterialTheme.colorScheme.onPrimaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
                             )
-                            val roleHint = item.savedPeer?.topologyMode?.label ?: live?.topologyMode?.label
                             Text(
-                                text = if (!isConnected && !roleHint.isNullOrBlank()) {
-                                    "$transportLabel · $roleHint"
-                                } else {
-                                    transportLabel
-                                },
+                                text = statusRoleText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isConnected) {
-                                    MaterialTheme.colorScheme.primary
+                                    MaterialTheme.colorScheme.onPrimaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (item.isDefault && topologyMode != TopologyMode.SIMULTANEOUS) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primary
+                        ) {
+                            Text(
+                                text = "DEFAULT",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
                     }
                 }
 
+                Spacer(modifier = Modifier.width(8.dp))
+
                 if (!isConnected) {
                     FilledTonalButton(
                         onClick = onReconnectSavedPeer,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         shape = RoundedCornerShape(999.dp),
                         modifier = Modifier.testTag("reconnect_saved_peer_${item.deviceId}")
                     ) {
-                        Text("Connect", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "Connect",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
-                    Spacer(modifier = Modifier.width(4.dp))
-                }
-
-                IconButton(
-                    onClick = onLongPressManage,
-                    modifier = Modifier.testTag("peer_menu_${item.deviceId}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Manage Device"
-                    )
+                } else {
+                    FilledTonalButton(
+                        onClick = onTapOpenWorkspace,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.testTag("open_connected_peer_${item.deviceId}")
+                    ) {
+                        Text(
+                            text = "Open",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
 
@@ -826,6 +954,116 @@ private fun TelemetryChip(
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Medium
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun BluetoothAudioAccessoryCard(
+    saved: com.omni.syncbridge.audioaccessory.SavedAudioAccessory,
+    liveState: com.omni.syncbridge.audioaccessory.AudioAccessoryLiveState?,
+    onOpen: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val isConnected = liveState?.connectionState == com.omni.syncbridge.audioaccessory.AudioAccessoryConnectionState.CONNECTED
+    val batteryLabel = when (val b = liveState?.battery) {
+        is com.omni.syncbridge.audioaccessory.BatteryTelemetry.SingleUnit -> "${b.levelPercent}%"
+        is com.omni.syncbridge.audioaccessory.BatteryTelemetry.TriUnit ->
+            listOfNotNull(
+                b.leftPercent?.let { "L $it%" },
+                b.rightPercent?.let { "R $it%" },
+                b.casePercent?.let { "C $it%" }
+            ).joinToString(" · ").ifBlank { null }
+        else -> null
+    }
+
+    ElevatedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .combinedClickable(
+                onClick = onOpen,
+                onLongClick = onRemove
+            )
+            .testTag("audio_accessory_card_${saved.macAddress}"),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = if (isConnected) {
+                MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            }
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = if (isConnected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.size(42.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (saved.formFactor == com.omni.syncbridge.audioaccessory.AudioFormFactor.TWS_EARBUDS) {
+                            Icons.Default.Earbuds
+                        } else {
+                            Icons.Default.Headphones
+                        },
+                        contentDescription = saved.formFactor.label,
+                        tint = if (isConnected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = saved.effectiveName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isConnected) "Connected" else saved.formFactor.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (batteryLabel != null) {
+                        Text(
+                            text = "· $batteryLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            FilledTonalButton(
+                onClick = onOpen,
+                shape = RoundedCornerShape(999.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .height(44.dp)
+                    .testTag("open_audio_accessory_${saved.macAddress}")
+            ) {
+                Text("Control", maxLines = 1, softWrap = false)
+            }
         }
     }
 }

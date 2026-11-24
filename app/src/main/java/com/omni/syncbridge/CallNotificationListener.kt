@@ -106,6 +106,9 @@ class CallNotificationListener : NotificationListenerService() {
 
         if (pkg == applicationContext.packageName || pkg.isBlank()) return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if ((notification.flags and Notification.FLAG_LOCAL_ONLY) != 0 &&
+            extras.getBoolean("syncbridge_mirrored_local_only", false)
+        ) return
 
         if (!::settingsStore.isInitialized) {
             settingsStore = SyncBridgeSettingsStore(applicationContext)
@@ -346,17 +349,37 @@ class CallNotificationListener : NotificationListenerService() {
         }
 
         fun triggerCachedDialerAnswer(): Boolean {
-            val pi = latestDialerAnswerIntent ?: return false
-            return runCatching {
-                pi.send()
-                true
-            }.getOrDefault(false)
+            val pi = latestDialerAnswerIntent
+            if (pi != null) {
+                val sent = runCatching {
+                    pi.send()
+                    true
+                }.getOrDefault(false)
+                if (sent) return true
+            }
+            return AutoBypassAccessibilityService.clickButtonByLabel(listOf("Answer", "Accept"))
         }
 
         fun triggerCachedDialerHangup(): Boolean {
-            val pi = latestDialerHangupIntent ?: return false
+            val pi = latestDialerHangupIntent
+            if (pi != null) {
+                val sent = runCatching {
+                    pi.send()
+                    true
+                }.getOrDefault(false)
+                if (sent) return true
+            }
+            return AutoBypassAccessibilityService.clickButtonByLabel(listOf("Decline", "Reject", "End call", "Hang up"))
+        }
+
+        fun muteLocalRingerStream(context: Context): Boolean {
             return runCatching {
-                pi.send()
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return false
+                am.adjustStreamVolume(
+                    android.media.AudioManager.STREAM_RING,
+                    android.media.AudioManager.ADJUST_MUTE,
+                    0
+                )
                 true
             }.getOrDefault(false)
         }
@@ -577,10 +600,12 @@ class CallNotificationListener : NotificationListenerService() {
                     val notif = sbn.notification ?: return@mapNotNull null
                     if (pkg.isBlank() || pkg == ownPkg) return@mapNotNull null
                     if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return@mapNotNull null
+                    if ((notif.flags and Notification.FLAG_LOCAL_ONLY) != 0) return@mapNotNull null
                     if (isTruecallerPackage(pkg) || isDialerPackage(pkg)) return@mapNotNull null
                     if (!settingsStore.isNotificationAllowed(pkg)) return@mapNotNull null
 
                     val extras = notif.extras ?: Bundle.EMPTY
+                    if (extras.getBoolean("syncbridge_mirrored_local_only", false)) return@mapNotNull null
                     val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
                     val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
                     val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()

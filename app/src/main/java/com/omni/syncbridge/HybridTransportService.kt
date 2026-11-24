@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -73,11 +74,17 @@ class HybridTransportService : Service() {
         ensureNotificationChannel()
     }
 
+    private var isInForeground = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopTransportEngine()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                if (isInForeground) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    isInForeground = false
+                }
+                getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -120,17 +127,28 @@ class HybridTransportService : Service() {
                     defaultHub
                 }
                 val backpackMode = intent?.getBooleanExtra(EXTRA_BACKPACK_MODE, false) ?: false
-                startForegroundWithType(
-                    buildNotification(
-                        title = "SyncBridge · Ready",
-                        statusText = "Waiting for nearby devices"
-                    )
-                )
                 if (!router.health.value.isStarted) {
                     router.start(hubMode = hubMode, backpackMode = backpackMode)
                 } else {
                     router.setRole(hubMode)
                     router.setBackpackMode(backpackMode)
+                }
+                val hasActiveConnection = router.peers.value.isNotEmpty() || backpackMode
+                if (hasActiveConnection) {
+                    val (title, body) = formatCleanNotificationStatus(
+                        peerNames = router.peers.value.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
+                        hasWifiLink = router.health.value.tcpConnectedCount > 0 || router.health.value.wifiDirectStatus.isGroupFormed,
+                        hasBluetoothLink = router.health.value.bluetoothConnectedCount > 0,
+                        isBackpackMode = backpackMode
+                    )
+                    startForegroundWithType(buildNotification(title = title, statusText = body))
+                    isInForeground = true
+                } else {
+                    if (isInForeground) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        isInForeground = false
+                    }
+                    getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
                 }
                 _isServiceRunning.value = true
                 observeRouterForNotification()
@@ -143,10 +161,14 @@ class HybridTransportService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder {
-        // Only auto-start the foreground transport service if initial permission onboarding is complete!
         if (!router.health.value.isStarted && router.settingsStore.hasCompletedPermissionOnboarding.value) {
             val defaultHub = router.settingsStore.resolveIsHubRole()
-            start(applicationContext, hubMode = defaultHub)
+            router.start(hubMode = defaultHub, backpackMode = false)
+            _isServiceRunning.value = true
+            observeRouterForNotification()
+            observeStudioGroupForBackgroundNotifications()
+            observeIncomingPairingForBackgroundNotification()
+            observeActiveWorkForPowerLocks()
         }
         return binder
     }
@@ -191,10 +213,11 @@ class HybridTransportService : Service() {
                 router.audioEngine.state,
                 router.powerTaskGateMonitor.state
             ) { peers, health, fileState, audioState, powerGate ->
+                val shouldShowNotification = peers.isNotEmpty() || health.isBackpackMode
                 val isTransferring = fileState.isUploading || fileState.isDownloading
                 val transferName = if (isTransferring) fileState.transferLabel else null
                 val transferPct = fileState.transferProgress?.let { (it * 100f).toInt().coerceIn(0, 100) }
-                formatCleanNotificationStatus(
+                val (title, body) = formatCleanNotificationStatus(
                     peerNames = peers.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
                     hasWifiLink = health.tcpConnectedCount > 0 || health.wifiDirectStatus.isGroupFormed,
                     hasBluetoothLink = health.bluetoothConnectedCount > 0,
@@ -204,11 +227,26 @@ class HybridTransportService : Service() {
                     activeTransferPercent = transferPct,
                     isSharingAudio = audioState.hasActiveMediaOrStream
                 )
+                Triple(shouldShowNotification, title, body)
             }
                 .distinctUntilChanged()
-                .collect { (title, body) ->
+                .collect { (shouldShowNotification, title, body) ->
                     val mgr = getSystemService(NotificationManager::class.java)
-                    mgr?.notify(NOTIFICATION_ID, buildNotification(title, body))
+                    if (shouldShowNotification) {
+                        val notification = buildNotification(title, body)
+                        if (!isInForeground) {
+                            startForegroundWithType(notification)
+                            isInForeground = true
+                        } else {
+                            mgr?.notify(NOTIFICATION_ID, notification)
+                        }
+                    } else {
+                        if (isInForeground) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            isInForeground = false
+                        }
+                        mgr?.cancel(NOTIFICATION_ID)
+                    }
                 }
         }
     }
@@ -341,9 +379,10 @@ class HybridTransportService : Service() {
         pairingNotificationJob?.cancel()
         pairingNotificationJob = serviceScope.launch {
             router.health
-                .collect { health ->
+                .map { it.pendingPairingSession }
+                .distinctUntilChanged()
+                .collect { session ->
                     val mgr = getSystemService(NotificationManager::class.java) ?: return@collect
-                    val session = health.pendingPairingSession
                     if (session != null && session.isIncoming) {
                         mgr.notify(
                             PAIRING_ALERT_NOTIFICATION_ID,
@@ -665,7 +704,7 @@ class HybridTransportService : Service() {
                 putExtra(EXTRA_BACKPACK_MODE, backpackMode)
             }
             runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (backpackMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)

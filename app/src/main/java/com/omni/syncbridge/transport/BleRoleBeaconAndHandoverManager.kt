@@ -21,7 +21,9 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.omni.syncbridge.BluetoothRfcommTransport
 import com.omni.syncbridge.TopologyMode
+import com.omni.syncbridge.security.BlindTagGenerator
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 
 /**
@@ -33,19 +35,24 @@ data class BleBeaconPeerInfo(
     val deviceName: String,
     val role: TopologyMode,
     val isTablet: Boolean,
-    val rssi: Int
+    val rssi: Int,
+    val l2capPsm: Int = 0,
+    val blindTagHex: String = "",
+    val isBlindTagVerified: Boolean = false
 )
 
 /**
  * Broadcasts and scans lightweight BLE Role Beacons (`BluetoothLeAdvertiser` + `BluetoothLeScanner`)
- * so the Bluetooth connection page can instantly filter for nearby devices running SyncBridge in the
- * opposite role (`Host` vs `Receiver`) with real-time RSSI signal strength, without waiting 12 seconds
- * for Classic Bluetooth SDP queries or being blocked by Android `02:00:00:00:00:00` MAC masking.
+ * with dynamic BLE L2CAP CoC PSM + rotating 8-byte [BlindTagGenerator] privacy tags so nearby
+ * SyncBridge devices discover opposite roles and auto-establish offline mesh L2CAP sessions without
+ * waiting 12 seconds for Classic Bluetooth SDP queries.
  */
 @SuppressLint("MissingPermission")
 class BleRoleBeaconAndHandoverManager(
     private val context: Context,
-    private val onBeaconPeerDiscovered: (BleBeaconPeerInfo) -> Unit
+    private val onBeaconPeerDiscovered: (BleBeaconPeerInfo) -> Unit,
+    private val l2capPsmProvider: (() -> Int)? = null,
+    private val blindTagSecretProvider: (() -> ByteArray?)? = null
 ) {
     private val appContext = context.applicationContext
     private val bluetoothManager: BluetoothManager? =
@@ -61,6 +68,19 @@ class BleRoleBeaconAndHandoverManager(
     private var activeAdvertiser: BluetoothLeAdvertiser? = null
     private var activeScanner: BluetoothLeScanner? = null
 
+    private data class AdvertiseRequest(
+        val localDeviceId: String,
+        val localDeviceName: String,
+        val role: TopologyMode,
+        val isTablet: Boolean
+    )
+
+    @Volatile
+    private var lastAdvertiseRequest: AdvertiseRequest? = null
+
+    @Volatile
+    private var hasRetriedWithoutScanResponseName: Boolean = false
+
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             isAdvertising = true
@@ -69,6 +89,12 @@ class BleRoleBeaconAndHandoverManager(
         override fun onStartFailure(errorCode: Int) {
             isAdvertising = false
             Log.d(TAG, "BLE Role Beacon advertise failed with code=$errorCode")
+            if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && !hasRetriedWithoutScanResponseName) {
+                val req = lastAdvertiseRequest ?: return
+                hasRetriedWithoutScanResponseName = true
+                Log.d(TAG, "Retrying BLE Role Beacon advertise without scan response device name")
+                startAdvertisingInternal(req, includeScanResponseDeviceName = false)
+            }
         }
     }
 
@@ -99,13 +125,53 @@ class BleRoleBeaconAndHandoverManager(
         if (!adapter.isEnabled) return
         stopAdvertising()
 
-        val advertiser = runCatching { adapter.bluetoothLeAdvertiser }.getOrNull() ?: return
-        val payloadBytes = encodeServiceData(
-            deviceId = localDeviceId,
-            deviceName = localDeviceName,
+        val request = AdvertiseRequest(
+            localDeviceId = localDeviceId,
+            localDeviceName = localDeviceName,
             role = role,
             isTablet = isTablet
         )
+        lastAdvertiseRequest = request
+        hasRetriedWithoutScanResponseName = false
+        startAdvertisingInternal(request, includeScanResponseDeviceName = true)
+    }
+
+    fun refreshAdvertisingIfActive() {
+        val req = lastAdvertiseRequest ?: return
+        if (!isAdvertising) return
+        stopAdvertising()
+        hasRetriedWithoutScanResponseName = false
+        startAdvertisingInternal(req, includeScanResponseDeviceName = true)
+    }
+
+    private fun startAdvertisingInternal(
+        request: AdvertiseRequest,
+        includeScanResponseDeviceName: Boolean
+    ) {
+        val adapter = bluetoothAdapter ?: return
+        if (!adapter.isEnabled || !hasAdvertisePermission()) return
+        val advertiser = runCatching { adapter.bluetoothLeAdvertiser }.getOrNull() ?: return
+        val dynamicPsm = (l2capPsmProvider?.invoke() ?: 0).coerceIn(0, 65535)
+        val blindTag = blindTagSecretProvider?.invoke()
+            ?.takeIf { it.size >= 8 }
+            ?.let { BlindTagGenerator.computeBlindTag(it) }
+        val payloadBytes = if (dynamicPsm > 0 || blindTag != null) {
+            encodeServiceDataV2(
+                deviceId = request.localDeviceId,
+                deviceName = request.localDeviceName,
+                role = request.role,
+                isTablet = request.isTablet,
+                l2capPsm = dynamicPsm,
+                blindTag = blindTag
+            )
+        } else {
+            encodeServiceData(
+                deviceId = request.localDeviceId,
+                deviceName = request.localDeviceName,
+                role = request.role,
+                isTablet = request.isTablet
+            )
+        }
 
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
@@ -113,7 +179,7 @@ class BleRoleBeaconAndHandoverManager(
             .setConnectable(true)
             .build()
 
-        val serviceUuid = ParcelUuid(BluetoothRfcommTransport.CONTROL_UUID)
+        val serviceUuid = ParcelUuid(BEACON_SERVICE_UUID)
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .setIncludeTxPowerLevel(false)
@@ -121,7 +187,14 @@ class BleRoleBeaconAndHandoverManager(
             .build()
 
         runCatching {
-            advertiser.startAdvertising(settings, data, advertiseCallback)
+            if (includeScanResponseDeviceName) {
+                val scanResponse = AdvertiseData.Builder()
+                    .setIncludeDeviceName(true)
+                    .build()
+                advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback)
+            } else {
+                advertiser.startAdvertising(settings, data, advertiseCallback)
+            }
             activeAdvertiser = advertiser
         }.onFailure { e ->
             Log.d(TAG, "Unable to start BLE Role Beacon advertising: ${e.message}")
@@ -129,10 +202,12 @@ class BleRoleBeaconAndHandoverManager(
     }
 
     fun stopAdvertising() {
-        val advertiser = activeAdvertiser ?: return
-        runCatching {
-            if (hasAdvertisePermission()) {
-                advertiser.stopAdvertising(advertiseCallback)
+        val advertiser = activeAdvertiser
+        if (advertiser != null) {
+            runCatching {
+                if (hasAdvertisePermission()) {
+                    advertiser.stopAdvertising(advertiseCallback)
+                }
             }
         }
         activeAdvertiser = null
@@ -182,19 +257,37 @@ class BleRoleBeaconAndHandoverManager(
 
     private fun handleScanResult(result: ScanResult) {
         val record = result.scanRecord ?: return
-        val serviceUuid = ParcelUuid(BluetoothRfcommTransport.CONTROL_UUID)
-        val rawData = record.getServiceData(serviceUuid) ?: return
+        val beaconUuid = ParcelUuid(BEACON_SERVICE_UUID)
+        val legacyUuid = ParcelUuid(BluetoothRfcommTransport.CONTROL_UUID)
+        val rawData = record.getServiceData(beaconUuid)
+            ?: record.getServiceData(legacyUuid)
+            ?: return
         val mac = result.device?.address?.uppercase() ?: return
-        val fallbackName = runCatching { result.device?.name }.getOrNull()
-            ?: record.deviceName
-            ?: mac
+        val scanResponseName = record.deviceName?.trim()?.takeIf { it.isNotBlank() && !isRawMacAddress(it) }
+        val btDeviceName = runCatching { result.device?.name }.getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !isRawMacAddress(it) }
+        val fallbackName = scanResponseName ?: btDeviceName ?: ""
         val decoded = decodeServiceData(
             raw = rawData,
             macAddress = mac,
             fallbackName = fallbackName,
             rssi = result.rssi
         ) ?: return
-        onBeaconPeerDiscovered(decoded)
+        val verified = verifyBlindTagHex(decoded.blindTagHex)
+        onBeaconPeerDiscovered(decoded.copy(isBlindTagVerified = verified))
+    }
+
+    private fun verifyBlindTagHex(tagHex: String): Boolean {
+        val clean = tagHex.trim()
+        if (clean.length != BlindTagGenerator.TAG_BYTE_LENGTH * 2) return false
+        val secret = blindTagSecretProvider?.invoke()?.takeIf { it.size >= 8 } ?: return false
+        val tagBytes = runCatching {
+            ByteArray(BlindTagGenerator.TAG_BYTE_LENGTH) { idx ->
+                clean.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+            }
+        }.getOrNull() ?: return false
+        return BlindTagGenerator.verifyBlindTag(secret, tagBytes)
     }
 
     private fun hasAdvertisePermission(): Boolean {
@@ -233,13 +326,44 @@ class BleRoleBeaconAndHandoverManager(
         private const val TAG = "BleRoleBeaconManager"
         private const val MAGIC_BYTE_0: Byte = 0x4F // 'O'
         private const val MAGIC_BYTE_1: Byte = 0x53 // 'S'
+        val BEACON_SERVICE_UUID: java.util.UUID =
+            java.util.UUID.fromString("0000f455-0000-1000-8000-00805f9b34fb")
+
+        const val MAX_SERVICE_DATA_NAME_BYTES = 10
+        const val MAX_SERVICE_DATA_BYTES = 19
+        const val MAX_SERVICE_DATA_V2_BYTES = 22
+        private const val HEADER_FLAG_TABLET = 0x80
+        private const val HEADER_FLAG_V2_L2CAP_BLIND = 0x40
+
+        private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+        fun isRawMacAddress(value: String): Boolean {
+            val trimmed = value.trim()
+            return trimmed.isNotEmpty() && MAC_REGEX.matches(trimmed)
+        }
+
+        private fun truncateUtf8Bytes(text: String, maxBytes: Int): ByteArray {
+            val trimmed = text.trim()
+            val full = trimmed.toByteArray(StandardCharsets.UTF_8)
+            if (full.size <= maxBytes) return full
+            val sb = StringBuilder()
+            var byteCount = 0
+            for (ch in trimmed) {
+                val chBytes = ch.toString().toByteArray(StandardCharsets.UTF_8).size
+                if (byteCount + chBytes > maxBytes) break
+                sb.append(ch)
+                byteCount += chBytes
+            }
+            return sb.toString().toByteArray(StandardCharsets.UTF_8)
+        }
 
         /**
-         * Encodes compact BLE Service Data (max 20 bytes) so it fits inside standard BLE 31-byte AD packets:
+         * Encodes compact BLE Service Data v1 (max 19 bytes) using 16-bit Service Data UUID (0xF455)
+         * so total AD packet stays <= 29 bytes and fits safely inside standard BLE 31-byte packets:
          * - [0..1]: Magic 'O', 'S'
          * - [2]: Role (0 = HOST, 1 = RECEIVER, 2 = SIMULTANEOUS) + bit 7 for isTablet
          * - [3..8]: 6-byte ASCII truncated deviceId
-         * - [9..N]: Up to 10-byte UTF-8 short device name
+         * - [9..N]: Up to 10-byte UTF-8 short friendly name
          */
         fun encodeServiceData(
             deviceId: String,
@@ -252,13 +376,12 @@ class BleRoleBeaconAndHandoverManager(
                 TopologyMode.RECEIVER -> 1
                 TopologyMode.SIMULTANEOUS -> 2
             }
-            val tabletBit = if (isTablet) 0x80 else 0x00
+            val tabletBit = if (isTablet) HEADER_FLAG_TABLET else 0x00
             val headerByte = (roleBits or tabletBit).toByte()
 
             val cleanId = deviceId.removePrefix("node-").padEnd(6, '0').take(6)
             val idBytes = cleanId.toByteArray(StandardCharsets.US_ASCII)
-            val nameBytes = deviceName.trim().take(10).toByteArray(StandardCharsets.UTF_8)
-            val cappedName = if (nameBytes.size > 10) nameBytes.copyOf(10) else nameBytes
+            val cappedName = truncateUtf8Bytes(deviceName, MAX_SERVICE_DATA_NAME_BYTES)
 
             val buffer = ByteBuffer.allocate(3 + 6 + cappedName.size)
             buffer.put(MAGIC_BYTE_0)
@@ -266,6 +389,51 @@ class BleRoleBeaconAndHandoverManager(
             buffer.put(headerByte)
             buffer.put(idBytes, 0, 6)
             buffer.put(cappedName)
+            return buffer.array()
+        }
+
+        /**
+         * Encodes BLE Service Data v2 (max 22 bytes, total AD <= 29 bytes) embedding dynamic
+         * BLE L2CAP CoC PSM + rotating 8-byte BlindTag while full device name rides in Scan Response:
+         * - [0..1]: Magic 'O', 'S'
+         * - [2]: Role | tabletBit | 0x40 (v2 L2CAP + BlindTag flag)
+         * - [3..8]: 6-byte ASCII truncated deviceId
+         * - [9..10]: 2-byte big-endian unsigned dynamic L2CAP PSM
+         * - [11..18]: 8-byte rotating BlindTag (zero-padded if unavailable)
+         * - [19..21]: up to 3-byte UTF-8 short name prefix
+         */
+        fun encodeServiceDataV2(
+            deviceId: String,
+            deviceName: String,
+            role: TopologyMode,
+            isTablet: Boolean,
+            l2capPsm: Int,
+            blindTag: ByteArray?
+        ): ByteArray {
+            val roleBits = when (role) {
+                TopologyMode.HOST -> 0
+                TopologyMode.RECEIVER -> 1
+                TopologyMode.SIMULTANEOUS -> 2
+            }
+            val tabletBit = if (isTablet) HEADER_FLAG_TABLET else 0x00
+            val headerByte = (roleBits or tabletBit or HEADER_FLAG_V2_L2CAP_BLIND).toByte()
+
+            val cleanId = deviceId.removePrefix("node-").padEnd(6, '0').take(6)
+            val idBytes = cleanId.toByteArray(StandardCharsets.US_ASCII)
+            val tagBytes = ByteArray(BlindTagGenerator.TAG_BYTE_LENGTH)
+            if (blindTag != null && blindTag.isNotEmpty()) {
+                System.arraycopy(blindTag, 0, tagBytes, 0, blindTag.size.coerceAtMost(tagBytes.size))
+            }
+            val shortName = truncateUtf8Bytes(deviceName, 3)
+
+            val buffer = ByteBuffer.allocate(19 + shortName.size).order(ByteOrder.BIG_ENDIAN)
+            buffer.put(MAGIC_BYTE_0)
+            buffer.put(MAGIC_BYTE_1)
+            buffer.put(headerByte)
+            buffer.put(idBytes, 0, 6)
+            buffer.putShort((l2capPsm.coerceIn(0, 65535)).toShort())
+            buffer.put(tagBytes)
+            buffer.put(shortName)
             return buffer.array()
         }
 
@@ -279,25 +447,61 @@ class BleRoleBeaconAndHandoverManager(
             if (raw[0] != MAGIC_BYTE_0 || raw[1] != MAGIC_BYTE_1) return null
 
             val header = raw[2].toInt() and 0xFF
-            val isTablet = (header and 0x80) != 0
+            val isTablet = (header and HEADER_FLAG_TABLET) != 0
+            val isV2 = (header and HEADER_FLAG_V2_L2CAP_BLIND) != 0
             val role = when (header and 0x03) {
                 0 -> TopologyMode.HOST
                 1 -> TopologyMode.RECEIVER
                 else -> TopologyMode.SIMULTANEOUS
             }
             val shortId = String(raw, 3, 6, StandardCharsets.US_ASCII).trim()
-            val namePart = if (raw.size > 9) {
-                String(raw, 9, raw.size - 9, StandardCharsets.UTF_8).trim()
+
+            var l2capPsm = 0
+            var blindTagHex = ""
+            val namePart: String
+            if (isV2 && raw.size >= 19) {
+                l2capPsm = ((raw[9].toInt() and 0xFF) shl 8) or (raw[10].toInt() and 0xFF)
+                val tagSlice = raw.copyOfRange(11, 19)
+                if (tagSlice.any { it.toInt() != 0 }) {
+                    blindTagHex = tagSlice.joinToString("") { "%02x".format(it) }
+                }
+                namePart = if (raw.size > 19) {
+                    String(raw, 19, raw.size - 19, StandardCharsets.UTF_8).trim()
+                } else {
+                    ""
+                }
             } else {
-                ""
+                namePart = if (raw.size > 9) {
+                    String(raw, 9, raw.size - 9, StandardCharsets.UTF_8).trim()
+                } else {
+                    ""
+                }
+            }
+
+            val cleanFallback = fallbackName.trim().takeIf {
+                it.isNotBlank() && !isRawMacAddress(it) && !it.equals(macAddress, ignoreCase = true)
+            }
+            val cleanServiceName = namePart.takeIf {
+                it.isNotBlank() && !isRawMacAddress(it) && !it.equals(macAddress, ignoreCase = true)
+            }
+            val resolvedName = when {
+                isV2 && cleanFallback != null -> cleanFallback
+                cleanFallback != null && cleanServiceName != null &&
+                    cleanFallback.length > cleanServiceName.length &&
+                    cleanFallback.startsWith(cleanServiceName, ignoreCase = true) -> cleanFallback
+                cleanServiceName != null -> cleanServiceName
+                cleanFallback != null -> cleanFallback
+                else -> "SyncBridge ${role.label}"
             }
             return BleBeaconPeerInfo(
                 macAddress = macAddress.uppercase(),
                 peerDeviceId = if (shortId.isNotBlank()) "node-$shortId" else "",
-                deviceName = namePart.ifBlank { fallbackName },
+                deviceName = resolvedName,
                 role = role,
                 isTablet = isTablet,
-                rssi = rssi
+                rssi = rssi,
+                l2capPsm = l2capPsm,
+                blindTagHex = blindTagHex
             )
         }
     }

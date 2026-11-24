@@ -217,12 +217,20 @@ fun ConnectionAndRoleCategoryCard(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
                 )
-                AssistChip(
-                    onClick = {},
+                Surface(
                     shape = RoundedCornerShape(999.dp),
-                    label = { Text(formFactor.label, maxLines = 1) },
+                    color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier.testTag("form_factor_chip")
-                )
+                ) {
+                    Text(
+                        text = formFactor.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
             }
 
             val effectiveRole = if (topologyMode == TopologyMode.SIMULTANEOUS) TopologyMode.HOST else topologyMode
@@ -237,22 +245,6 @@ fun ConnectionAndRoleCategoryCard(
                 onOptionSelected = onTopologyModeChange,
                 rowTestTag = "settings_popup_device_role",
                 optionTagPrefix = "topology_mode"
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            SettingsPopupMenuRow(
-                title = "Transport Priority",
-                selectedValue = connectionPriority,
-                selectedLabel = connectionPriority.label,
-                options = listOf(
-                    ConnectionPriority.WIFI_HOTSPOT_FIRST to "Wi-Fi / Hotspot First",
-                    ConnectionPriority.WIFI_DIRECT_FIRST to "Wi-Fi Direct P2P",
-                    ConnectionPriority.BLUETOOTH_LOW_POWER to "Bluetooth Low Power"
-                ),
-                onOptionSelected = onConnectionPriorityChange,
-                rowTestTag = "settings_popup_transport_priority",
-                optionTagPrefix = "connection_priority"
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
@@ -539,41 +531,25 @@ fun PowerModulesCategoryCard(
                     .fillMaxWidth()
                     .testTag("low_battery_task_gate_card")
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Low-Battery Sync Gate (≤20%)",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = powerTaskGate.statusSummary,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = powerTaskGate.autoGateEnabled,
-                            onCheckedChange = onToggleLowBatteryGate,
-                            modifier = Modifier.testTag("low_battery_gate_switch")
-                        )
-                    }
                     Text(
-                        text = "${osCapabilities.androidReleaseLabel} (API ${osCapabilities.sdkInt}) · ${
-                            if (osCapabilities.restrictedFeatureNotes.isEmpty()) "All Android 8–16 features active"
-                            else osCapabilities.restrictedFeatureNotes.first()
-                        }",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.primary
+                        text = "Low-Battery Sync Gate (≤20%)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = powerTaskGate.autoGateEnabled,
+                        onCheckedChange = onToggleLowBatteryGate,
+                        modifier = Modifier.testTag("low_battery_gate_switch")
                     )
                 }
             }
@@ -848,13 +824,12 @@ fun MinimalistSwitchRow(
 }
 
 /**
- * Google Pixel Settings-style clean single-line category row (Icon + Title + Value Pill).
+ * Google Pixel Settings-style clean single-line category row (Icon + Title).
  */
 @Composable
 fun PixelSettingsCategoryRow(
     title: String,
     icon: ImageVector,
-    badgeText: String? = null,
     selected: Boolean = false,
     onClick: () -> Unit,
     rowTestTag: String
@@ -911,37 +886,16 @@ fun PixelSettingsCategoryRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-
-            if (!badgeText.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    }
-                ) {
-                    Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-            }
         }
     }
 }
 
 @Composable
 fun NetworkAndHotspotSettingsCard(
-    connectionPriority: ConnectionPriority,
     hotspotAutoWakeEnabled: Boolean,
     allowHotspotPasswordSharing: Boolean,
     backgroundAutoReconnectDefault: Boolean = true,
     wakeOnDemandCommandsEnabled: Boolean = true,
-    onConnectionPriorityChange: (ConnectionPriority) -> Unit,
     onHotspotAutoWakeChange: (Boolean) -> Unit,
     onAllowHotspotPasswordSharingChange: (Boolean) -> Unit,
     onBackgroundAutoReconnectChange: (Boolean) -> Unit = {},
@@ -958,21 +912,6 @@ fun NetworkAndHotspotSettingsCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            SettingsPopupMenuRow(
-                title = "Transport Priority",
-                selectedValue = connectionPriority,
-                selectedLabel = connectionPriority.label,
-                options = listOf(
-                    ConnectionPriority.WIFI_HOTSPOT_FIRST to "Wi-Fi / Hotspot First",
-                    ConnectionPriority.WIFI_DIRECT_FIRST to "Wi-Fi Direct P2P",
-                    ConnectionPriority.BLUETOOTH_LOW_POWER to "Bluetooth Low Power"
-                ),
-                onOptionSelected = onConnectionPriorityChange,
-                rowTestTag = "settings_popup_transport_priority",
-                optionTagPrefix = "connection_priority"
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             MinimalistSwitchRow(
                 icon = Icons.Outlined.Autorenew,
@@ -1078,11 +1017,9 @@ fun NotificationsAndOtpSettingsCard(
 
 @Composable
 fun ProAdvancedSettingsCard(
-    topologyMode: TopologyMode,
     pauseForBankingAppsEnabled: Boolean,
     allowReceiverStudioBroadcast: Boolean,
     requireFileAcceptConfirmation: Boolean,
-    onTopologyModeChange: (TopologyMode) -> Unit,
     onPauseForBankingAppsChange: (Boolean) -> Unit,
     onAllowReceiverStudioBroadcastChange: (Boolean) -> Unit,
     onRequireFileAcceptConfirmationChange: (Boolean) -> Unit
@@ -1098,21 +1035,6 @@ fun ProAdvancedSettingsCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            val effectiveRole = if (topologyMode == TopologyMode.SIMULTANEOUS) TopologyMode.HOST else topologyMode
-            SettingsPopupMenuRow(
-                title = "Default Operating Role",
-                selectedValue = effectiveRole,
-                selectedLabel = effectiveRole.label,
-                options = listOf(
-                    TopologyMode.HOST to "Host",
-                    TopologyMode.RECEIVER to "Receiver"
-                ),
-                onOptionSelected = onTopologyModeChange,
-                rowTestTag = "settings_popup_device_role",
-                optionTagPrefix = "topology_mode"
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             MinimalistSwitchRow(
                 icon = Icons.Default.Shield,

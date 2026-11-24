@@ -19,7 +19,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -34,6 +36,7 @@ import com.omni.syncbridge.PersonalDataSyncManager
 import com.omni.syncbridge.PersonalDataUiState
 import com.omni.syncbridge.SmsMessageEntry
 import com.omni.syncbridge.SmsThreadSummary
+import com.omni.syncbridge.ui.components.CompactSearchBar
 
 fun resolveThreadMessages(
     personalData: PersonalDataUiState,
@@ -62,87 +65,111 @@ fun SmsThreadsListView(
     onSyncSmsThreads: () -> Unit,
     onLoadOlder: () -> Unit
 ) {
-    if (smsThreads.isEmpty()) {
-        EmptyCommsPlaceholder(
-            title = "No SMS Conversations Yet",
-            subtitle = "Sync SMS threads from your SIM Host to read and reply to messages or copy bank OTPs.",
-            actionLabel = "Sync SMS Inbox",
-            actionTag = "sync_sms_button",
-            onAction = onSyncSmsThreads
-        )
-        return
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val filteredThreads = remember(smsThreads, searchQuery) {
+        val clean = searchQuery.trim()
+        if (clean.isEmpty()) smsThreads
+        else smsThreads.filter { thread ->
+            (thread.contactName?.contains(clean, ignoreCase = true) == true) ||
+                thread.address.contains(clean, ignoreCase = true) ||
+                thread.snippet.contains(clean, ignoreCase = true)
+        }
     }
 
     val listState = rememberLazyListState()
     var lastTriggeredSize by remember { mutableIntStateOf(-1) }
-    LaunchedEffect(hasMore, smsThreads.size) {
+    LaunchedEffect(hasMore, filteredThreads.size) {
         snapshotFlow {
             val total = listState.layoutInfo.totalItemsCount
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             hasMore && total > 0 && lastVisible >= total - 5
         }.collect { nearBottom ->
-            if (nearBottom && lastTriggeredSize != smsThreads.size) {
-                lastTriggeredSize = smsThreads.size
+            if (nearBottom && lastTriggeredSize != filteredThreads.size) {
+                lastTriggeredSize = filteredThreads.size
                 onLoadOlder()
             }
         }
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize().testTag("sms_threads_list"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        items(smsThreads, key = { it.threadId }) { thread ->
-            val displayName = if (!thread.contactName.isNullOrBlank()) thread.contactName else thread.address
-            val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
-            val isSelected = activeChatAddress == thread.address
+    Column(modifier = Modifier.fillMaxSize()) {
+        CompactSearchBar(
+            query = searchQuery,
+            onQueryChange = { searchQuery = it },
+            placeholder = "Search messages...",
+            testTag = "messages_search_input",
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+        )
 
-            Card(
-                modifier = Modifier.fillMaxWidth().clickable { onSelectThread(thread) }.testTag("sms_item_${thread.threadId}"),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
-                )
+        if (filteredThreads.isEmpty()) {
+            EmptyCommsPlaceholder(
+                title = if (smsThreads.isEmpty()) "No SMS Conversations Yet" else "No Matching Messages",
+                subtitle = if (smsThreads.isEmpty()) {
+                    "Sync SMS threads from your SIM Host to read and reply."
+                } else {
+                    "Try a different contact name, phone number, or keyword."
+                },
+                actionLabel = "Sync SMS Inbox",
+                actionTag = "sync_sms_button",
+                onAction = onSyncSmsThreads
+            )
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().testTag("sms_threads_list"),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(text = initial, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                        }
-                    }
+                items(filteredThreads, key = { it.threadId }) { thread ->
+                    val displayName = if (!thread.contactName.isNullOrBlank()) thread.contactName else thread.address
+                    val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
+                    val isSelected = activeChatAddress == thread.address
 
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(text = displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                            Text(text = formatShortTimestamp(thread.lastTimestampMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(text = thread.snippet, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
+                    Card(
+                        modifier = Modifier.fillMaxWidth().clickable { onSelectThread(thread) }.testTag("sms_item_${thread.threadId}"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(text = initial, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                }
+                            }
 
-                    if (thread.unreadCount > 0) {
-                        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp)) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(text = "${thread.unreadCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(text = displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                    Text(text = formatShortTimestamp(thread.lastTimestampMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(text = thread.snippet, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+
+                            if (thread.unreadCount > 0) {
+                                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp)) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(text = "${thread.unreadCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
 
-        if (hasMore) {
-            item {
-                OutlinedButton(
-                    onClick = onLoadOlder,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("load_older_sms_button")
-                ) { Text("Load Older Conversations") }
+                if (hasMore) {
+                    item {
+                        OutlinedButton(
+                            onClick = onLoadOlder,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("load_older_sms_button")
+                        ) { Text("Load Older Conversations") }
+                    }
+                }
             }
         }
     }
