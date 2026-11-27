@@ -52,7 +52,8 @@ class RemoteScreenWebSocketServer(
     private val localIpProvider: () -> String?,
     private val clipboardManager: ClipboardAndQuickShareManager? = null,
     private val tlsContextProvider: (() -> SSLContext?)? = null,
-    private val localCertFingerprintProvider: () -> String = { "" }
+    private val localCertFingerprintProvider: () -> String = { "" },
+    private val onTrafficRecorded: (txBytes: Long, rxBytes: Long) -> Unit = { _, _ -> }
 ) {
     private val _state = MutableStateFlow(RemoteScreenHostUiState())
     val state: StateFlow<RemoteScreenHostUiState> = _state.asStateFlow()
@@ -211,8 +212,15 @@ class RemoteScreenWebSocketServer(
             put("type", "clipboard")
             put("text", text)
         }.toString()
+        val msgBytes = msg.toByteArray(Charsets.UTF_8).size.toLong()
+        var sentCount = 0
         authenticatedClients.forEach { conn ->
-            if (conn.isOpen) runCatching { conn.send(msg) }
+            if (conn.isOpen && runCatching { conn.send(msg) }.isSuccess) {
+                sentCount++
+            }
+        }
+        if (sentCount > 0) {
+            onTrafficRecorded(msgBytes * sentCount, 0L)
         }
     }
 
@@ -225,10 +233,16 @@ class RemoteScreenWebSocketServer(
         if (BankingAppPauseGuard.isPaused.value) return
         val framed = packBinaryFrame(frameType, payload, timestampMs)
         val buffer = ByteBuffer.wrap(framed)
+        var sentCount = 0
         authenticatedClients.forEach { conn ->
             if (conn.isOpen) {
-                runCatching { conn.send(buffer.duplicate()) }
+                if (runCatching { conn.send(buffer.duplicate()) }.isSuccess) {
+                    sentCount++
+                }
             }
+        }
+        if (sentCount > 0) {
+            onTrafficRecorded(framed.size.toLong() * sentCount, 0L)
         }
     }
 
@@ -387,6 +401,7 @@ class RemoteScreenWebSocketServer(
         }
 
         override fun onMessage(conn: WebSocket, message: String) {
+            onTrafficRecorded(0L, message.length.toLong())
             val json = runCatching { JSONObject(message) }.getOrNull() ?: return
             val type = json.optString("type").lowercase().trim()
 

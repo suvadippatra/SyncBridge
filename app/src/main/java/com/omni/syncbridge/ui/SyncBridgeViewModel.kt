@@ -128,7 +128,9 @@ data class SyncBridgeUiState(
         com.omni.syncbridge.security.SecurityTrustUiState(),
     val offlineMesh: com.omni.syncbridge.mesh.OfflineMeshUiState =
         com.omni.syncbridge.mesh.OfflineMeshUiState(),
-    val securityDialogPeerId: String? = null
+    val securityDialogPeerId: String? = null,
+    val networkTelemetry: com.omni.syncbridge.transport.NetworkTelemetryDashboardState =
+        com.omni.syncbridge.transport.NetworkTelemetryDashboardState()
 )
 
 /**
@@ -254,6 +256,21 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 activeWalkieTalkieController().playOfflineMeshVoiceClip(adpcm)
             }
         ).also { it.start() }
+    }
+    private val fallbackNetworkTelemetrySampler by lazy {
+        com.omni.syncbridge.transport.NetworkTelemetrySampler(scope = viewModelScope).also { sampler ->
+            sampler.start(
+                peersProvider = { _connectedPeers.value },
+                wsHostActiveProvider = { _uiState.value.remoteScreenHost.isHosting },
+                wsHostClientsProvider = { _uiState.value.remoteScreenHost.connectedClients },
+                wsViewerConnectedProvider = { _uiState.value.remoteScreenViewer.isConnected },
+                txPacketsProvider = { _uiState.value.transportHealth.txPacketCount },
+                rxPacketsProvider = { _uiState.value.transportHealth.rxPacketCount },
+                activeFileTransferBytesProvider = {
+                    _uiState.value.fileExplorer.transferRecords.sumOf { it.bytesTransferred.coerceAtLeast(0L) }
+                }
+            )
+        }
     }
 
     val workspaceController = PerPeerWorkspaceController(viewModelScope, { boundRouter ?: HybridTransportService.activeRouter }, { activePersonalDataManager() }, { activeFileServer() })
@@ -447,6 +464,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     _uiState.update { it.copy(offlineMesh = meshState) }
                 }
             }
+            launch {
+                fallbackNetworkTelemetrySampler.state.collect { telemetry ->
+                    _uiState.update { it.copy(networkTelemetry = telemetry) }
+                }
+            }
         }
     }
 
@@ -478,6 +500,8 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                                 isConnectingPeerId = stillConnecting
                             )
                         }
+                    } else if (_uiState.value.backpackScopeMode != BackpackScopeMode.OFF) {
+                        setBackpackScopeMode(BackpackScopeMode.OFF)
                     }
                     val peerIpMap = p.mapNotNull { peer ->
                         val ip = peer.ipAddress
@@ -578,6 +602,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             launch {
                 router.offlineMeshCoordinator.state.collect { meshState ->
                     _uiState.update { it.copy(offlineMesh = meshState) }
+                }
+            }
+            launch {
+                router.networkTelemetrySampler.state.collect { telemetry ->
+                    _uiState.update { it.copy(networkTelemetry = telemetry) }
                 }
             }
         }
@@ -893,6 +922,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         shareQuickFiles(uris)
     }
     fun clearQuickShareHosting() = activeClipboardQuickShareManager().clearHostedQuickShareItems()
+    fun toggleStandaloneFtpServer(): Boolean = activeClipboardQuickShareManager().toggleFtpServer()
+    fun setStandaloneFtpServerEnabled(enabled: Boolean): Boolean = activeClipboardQuickShareManager().setFtpServerEnabled(enabled)
+    fun shareFilesViaBluetoothOpp(uris: List<Uri>): Boolean = activeClipboardQuickShareManager().shareFilesViaBluetoothOpp(uris)
+    fun shareViaSystemAppChooser(uris: List<Uri> = emptyList(), text: String? = null): Boolean =
+        activeClipboardQuickShareManager().shareViaSystemAppChooser(uris, text)
     fun sendClipboardNow(customText: String? = null): Boolean = activeClipboardQuickShareManager().sendLocalClipboardToPeers(customText)
     fun setAutoSyncClipboard(enabled: Boolean) = activeClipboardQuickShareManager().setAutoSyncClipboard(enabled)
     fun copyClipboardHistoryEntry(text: String) = activeClipboardQuickShareManager().copyHistoryItemToClipboard(text)

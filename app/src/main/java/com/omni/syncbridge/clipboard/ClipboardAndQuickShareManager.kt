@@ -58,6 +58,7 @@ data class ClipboardAndQuickShareUiState(
     val hostedQuickShareItems: List<QuickShareHostedItem> = emptyList(),
     val incomingQuickShareOffers: List<ControlPacket.QuickShareOfferPacket> = emptyList(),
     val activeQuickShareToken: String? = null,
+    val ftpServerState: StandaloneFtpServerState = StandaloneFtpServerState(),
     val statusNote: String = "Ready for Quick Share & Clipboard Sync"
 ) {
     val activeShareUrl: String
@@ -104,6 +105,30 @@ class ClipboardAndQuickShareManager(
     val state: StateFlow<ClipboardAndQuickShareUiState> = _state.asStateFlow()
     val uiState: StateFlow<ClipboardAndQuickShareUiState> get() = state
 
+    val ftpServer: StandaloneFtpShareServer = StandaloneFtpShareServer(
+        context = context.applicationContext,
+        scope = scope,
+        localIpv4Provider = { localIpv4Provider() ?: localIpProvider() },
+        hostedItemsProvider = { _state.value.hostedQuickShareItems }
+    )
+
+    init {
+        scope.launch {
+            ftpServer.state.collect { ftpSt ->
+                _state.update { current ->
+                    current.copy(
+                        ftpServerState = ftpSt,
+                        statusNote = if (ftpSt.statusMessage.isNotBlank() && ftpSt.isRunning) {
+                            ftpSt.statusMessage
+                        } else {
+                            current.statusNote
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     @Volatile
     private var lastAppliedClipHash: String = ""
 
@@ -127,11 +152,46 @@ class ClipboardAndQuickShareManager(
     }
 
     fun stop() {
+        ftpServer.stopServer()
         if (!listenerRegistered) return
         listenerRegistered = false
         runCatching {
             clipboardManager?.removePrimaryClipChangedListener(clipListener)
         }
+    }
+
+    fun toggleFtpServer(): Boolean {
+        val active = ftpServer.toggleServer()
+        if (active) {
+            onEnsureHttpServerStarted()
+        }
+        return active
+    }
+
+    fun setFtpServerEnabled(enabled: Boolean): Boolean {
+        return if (enabled) {
+            onEnsureHttpServerStarted()
+            ftpServer.startServer()
+        } else {
+            ftpServer.stopServer()
+            false
+        }
+    }
+
+    fun shareFilesViaBluetoothOpp(uris: List<Uri>): Boolean {
+        val launched = StandaloneFtpShareServer.launchDirectBluetoothFileShare(context, uris)
+        if (launched) {
+            _state.update { it.copy(statusNote = "Opened Bluetooth OPP file transfer (${uris.size} file(s))") }
+        }
+        return launched
+    }
+
+    fun shareViaSystemAppChooser(uris: List<Uri> = emptyList(), text: String? = null): Boolean {
+        val launched = StandaloneFtpShareServer.launchSystemAppToAppShare(context, uris, text)
+        if (launched) {
+            _state.update { it.copy(statusNote = "Opened Android App-to-App Share Sheet") }
+        }
+        return launched
     }
 
     fun setAutoSyncClipboardEnabled(enabled: Boolean) {
@@ -539,9 +599,10 @@ class ClipboardAndQuickShareManager(
                 current.copy(
                     hostedQuickShareItems = merged,
                     activeQuickShareToken = latestToken ?: current.activeQuickShareToken,
-                    statusNote = "Ready to share ${newlyCreated.size} file(s) · SHA-256 verified"
+                    statusNote = "Ready to share ${newlyCreated.size} file(s) · HTTP & FTP ready"
                 )
             }
+            ftpServer.refreshStateUrl()
         }
     }
 

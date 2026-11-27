@@ -83,6 +83,7 @@ import com.omni.syncbridge.SavedPeerRecord
 import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.TransportType
 import com.omni.syncbridge.data.ActivityLogEntry
+import com.omni.syncbridge.ui.components.RechartsConnectionDashboardCard
 import java.util.Locale
 
 private data class MergedPeerDevice(
@@ -347,6 +348,15 @@ fun OverviewScreen(
                         }
                     }
                 }
+            }
+
+            // Recharts-inspired Real-Time Throughput & Latency Visual Connection Dashboard
+            item {
+                RechartsConnectionDashboardCard(
+                    telemetry = uiState.networkTelemetry,
+                    compactMode = false,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             // Section 1: Connected Devices (Emerges from top to bottom ONLY when at least 1 device is connected)

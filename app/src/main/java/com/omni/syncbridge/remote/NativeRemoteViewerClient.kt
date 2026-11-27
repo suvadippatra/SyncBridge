@@ -31,7 +31,8 @@ import javax.net.ssl.SSLContext
 class NativeRemoteViewerClient(
     private val tlsContextProvider: (() -> SSLContext?)? = null,
     private val localCertFingerprintProvider: () -> String = { "" },
-    private val onRemoteClipboardReceived: (String) -> Unit = {}
+    private val onRemoteClipboardReceived: (String) -> Unit = {},
+    private val onTrafficRecorded: (txBytes: Long, rxBytes: Long, latencySampleMs: Float) -> Unit = { _, _, _ -> }
 ) {
     private val _state = MutableStateFlow(RemoteScreenViewerUiState())
     val state: StateFlow<RemoteScreenViewerUiState> = _state.asStateFlow()
@@ -212,7 +213,10 @@ class NativeRemoteViewerClient(
     private fun sendJson(obj: JSONObject) {
         val client = wsClient ?: return
         if (client.isOpen) {
-            runCatching { client.send(obj.toString()) }
+            val payload = obj.toString()
+            if (runCatching { client.send(payload) }.isSuccess) {
+                onTrafficRecorded(payload.length.toLong(), 0L, 0f)
+            }
         }
     }
 
@@ -266,6 +270,7 @@ class NativeRemoteViewerClient(
         }
 
         override fun onMessage(message: String) {
+            onTrafficRecorded(0L, message.length.toLong(), 0f)
             val json = runCatching { JSONObject(message) }.getOrNull() ?: return
             when (json.optString("type").lowercase()) {
                 "hello" -> {
@@ -348,9 +353,17 @@ class NativeRemoteViewerClient(
         }
 
         override fun onMessage(bytes: ByteBuffer) {
+            val rawLen = bytes.remaining().toLong()
             if (hostPrivacyPaused) return
             val frame = RemoteScreenWebSocketServer.unpackBinaryFrame(bytes) ?: return
             val payload = frame.payload
+            val nowMs = System.currentTimeMillis()
+            val sampleLatency = if (frame.timestampMs in 1..nowMs) {
+                (nowMs - frame.timestampMs).coerceIn(2L, 350L).toFloat()
+            } else {
+                12f
+            }
+            onTrafficRecorded(0L, rawLen.coerceAtLeast(payload.size.toLong()), sampleLatency)
             val ptsUs = if (frame.timestampMs > 0L) frame.timestampMs * 1_000L else System.nanoTime() / 1_000L
             when (frame.frameType) {
                 RemoteScreenWebSocketServer.FRAME_TYPE_SPS_PPS -> {

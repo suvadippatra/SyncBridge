@@ -97,13 +97,19 @@ class TransportRouter(
             onIncomingVoiceClipReady = { adpcm -> walkieTalkieController.playOfflineMeshVoiceClip(adpcm) }
         )
     }
+    val networkTelemetrySampler: NetworkTelemetrySampler by lazy {
+        NetworkTelemetrySampler(scope = scope)
+    }
     val remoteScreenHost: com.omni.syncbridge.remote.RemoteScreenWebSocketServer by lazy {
         com.omni.syncbridge.remote.RemoteScreenWebSocketServer(
             context = context.applicationContext,
             localIpProvider = { lanTransport.getPrimaryLocalIpv4() },
             clipboardManager = clipboardAndQuickShareManager,
             tlsContextProvider = { deviceTlsKeystore.buildMutualTlsContext() },
-            localCertFingerprintProvider = { deviceTlsKeystore.getLocalCertFingerprintHex() }
+            localCertFingerprintProvider = { deviceTlsKeystore.getLocalCertFingerprintHex() },
+            onTrafficRecorded = { tx, rx ->
+                networkTelemetrySampler.recordWebSocketFrameBytes(txDeltaBytes = tx, rxDeltaBytes = rx)
+            }
         )
     }
     val nativeRemoteViewer: com.omni.syncbridge.remote.NativeRemoteViewerClient by lazy {
@@ -112,6 +118,10 @@ class TransportRouter(
             localCertFingerprintProvider = { deviceTlsKeystore.getLocalCertFingerprintHex() },
             onRemoteClipboardReceived = { clipText ->
                 clipboardAndQuickShareManager.onExternalTextClipboardReceived(clipText, "Remote Host")
+            },
+            onTrafficRecorded = { tx, rx, rttMs ->
+                networkTelemetrySampler.recordWebSocketFrameBytes(txDeltaBytes = tx, rxDeltaBytes = rx)
+                if (rttMs > 0f) networkTelemetrySampler.recordLatencySampleMs(rttMs)
             }
         )
     }
@@ -614,6 +624,17 @@ class TransportRouter(
         observeSubStates()
         startHeartbeatLoop()
         startWatchdogLoop()
+        networkTelemetrySampler.start(
+            peersProvider = { _peers.value },
+            wsHostActiveProvider = { remoteScreenHost.state.value.isHosting },
+            wsHostClientsProvider = { remoteScreenHost.state.value.connectedClients },
+            wsViewerConnectedProvider = { nativeRemoteViewer.state.value.isConnected },
+            txPacketsProvider = { txPacketCounter.get() },
+            rxPacketsProvider = { rxPacketCounter.get() },
+            activeFileTransferBytesProvider = {
+                fileAndStreamServer.state.value.transferRecords.sumOf { it.bytesTransferred.coerceAtLeast(0L) }
+            }
+        )
         refreshHealthInternal(
             if (btLowPowerOnlyOnStartup) "Bluetooth Low-Power Mode active (Wi-Fi & HTTP port 45457 dormant)"
             else "Hybrid transports active"
@@ -625,6 +646,7 @@ class TransportRouter(
     }
 
     fun stop() {
+        networkTelemetrySampler.stop()
         watchdogHealer.cancelAll()
         stateCollectorsJob?.cancel()
         stateCollectorsJob = null
@@ -724,7 +746,12 @@ class TransportRouter(
                 }
                 true
             }.getOrDefault(false)
-            if (ok) sentAny = true else activeBtAudioStreams.remove(peerKey)
+            if (ok) {
+                sentAny = true
+                networkTelemetrySampler.recordTransportBytes(txDeltaBytes = framedPayload.size.toLong())
+            } else {
+                activeBtAudioStreams.remove(peerKey)
+            }
         }
         return sentAny
     }

@@ -119,10 +119,13 @@ import com.omni.syncbridge.TransportType
 import com.omni.syncbridge.network.CompanionInternetVpnService
 import com.omni.syncbridge.security.BankingAppPauseGuard
 import com.omni.syncbridge.service.AudioCaptureForegroundService
+import com.omni.syncbridge.transport.NetworkTelemetryDashboardState
 import com.omni.syncbridge.ui.cast.CastReceiverFullScreen
+import com.omni.syncbridge.ui.components.RechartsConnectionDashboardCard
 import com.omni.syncbridge.ui.onboarding.PermissionOnboardingScreen
 import com.omni.syncbridge.ui.onboarding.PreConnectPermissionSheet
 import com.omni.syncbridge.ui.onboarding.PreConnectScope
+import androidx.compose.material3.Switch
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -151,6 +154,7 @@ fun OmniSyncAppUI(
         mutableStateOf(PrimaryTab.DEVICES)
     }
     var showPeerQuickSheet by remember { mutableStateOf(false) }
+    var showBackpackQuickSheet by remember { mutableStateOf(false) }
     var showQrPairingModal by remember { mutableStateOf(false) }
     var qrModalTransportMode by remember { mutableStateOf(com.omni.syncbridge.QrTransportMode.WIFI) }
     var previousConnectedCount by remember { mutableIntStateOf(connectedPeers.size) }
@@ -163,10 +167,13 @@ fun OmniSyncAppUI(
         }
     }
 
-    // Auto-dismiss QR pairing modal when a new peer connects
+    // Auto-dismiss QR pairing modal when a new peer connects, and auto-close Backpack sheet on disconnect
     LaunchedEffect(connectedPeers.size) {
         if (showQrPairingModal && connectedPeers.size > previousConnectedCount) {
             showQrPairingModal = false
+        }
+        if (connectedPeers.isEmpty() && showBackpackQuickSheet) {
+            showBackpackQuickSheet = false
         }
         previousConnectedCount = connectedPeers.size
     }
@@ -352,12 +359,10 @@ fun OmniSyncAppUI(
                             onOpenPeerQuickSheet = { showPeerQuickSheet = true },
                             onOpenQuickShare = { viewModel.openQuickShareSheet() },
                             onQuickBackpackToggle = {
-                                if (uiState.backpackScopeMode != BackpackScopeMode.OFF) {
+                                if (connectedPeers.isNotEmpty()) {
+                                    showBackpackQuickSheet = true
+                                } else if (uiState.backpackScopeMode != BackpackScopeMode.OFF) {
                                     viewModel.setBackpackScopeMode(BackpackScopeMode.OFF)
-                                } else if (connectedPeers.isNotEmpty() || uiState.savedPeers.isNotEmpty()) {
-                                    showPeerQuickSheet = true
-                                } else {
-                                    viewModel.setBackpackScopeMode(BackpackScopeMode.LOCAL)
                                 }
                             }
                         )
@@ -1245,9 +1250,14 @@ fun OmniSyncAppUI(
             com.omni.syncbridge.ui.modals.QuickShareAndClipboardSheet(
                 state = uiState.clipboardQuickShare,
                 isLowBatteryGated = uiState.powerTaskGate.isLowBatteryGated,
+                hasConnectedPeers = connectedPeers.isNotEmpty(),
+                localIpv4 = uiState.localNode.ipAddress,
                 onDismiss = { viewModel.closeQuickShareSheet() },
                 onPickQuickShareFiles = { uris -> viewModel.shareQuickFiles(uris) },
                 onClearHostedQuickShare = { viewModel.clearQuickShareHosting() },
+                onToggleFtpServer = { viewModel.toggleStandaloneFtpServer() },
+                onShareViaBluetoothOpp = { uris -> viewModel.shareFilesViaBluetoothOpp(uris) },
+                onShareViaSystemApp = { uris, text -> viewModel.shareViaSystemAppChooser(uris, text) },
                 onSendClipboardNow = { text -> viewModel.sendClipboardNow(text) },
                 onToggleAutoClipboardSync = { enabled -> viewModel.setAutoSyncClipboard(enabled) },
                 onCopyHistoryItem = { text -> viewModel.copyClipboardHistoryEntry(text) }
@@ -1292,7 +1302,7 @@ fun OmniSyncAppUI(
                     modifier = Modifier
                         .padding(16.dp)
                         .fillMaxWidth()
-                        .widthIn(max = 440.dp)
+                        .widthIn(max = 460.dp)
                 ) {
                     PeerAndBackpackQuickSheet(
                         localNode = uiState.localNode,
@@ -1302,6 +1312,7 @@ fun OmniSyncAppUI(
                         activeTransport = activeTransport,
                         backpackScopeMode = uiState.backpackScopeMode,
                         selectedHotspotBand = uiState.selectedHotspotBand,
+                        networkTelemetry = uiState.networkTelemetry,
                         onClose = { showPeerQuickSheet = false },
                         onSelectDefaultPeer = { peerId ->
                             viewModel.setDefaultSavedPeer(peerId)
@@ -1313,6 +1324,19 @@ fun OmniSyncAppUI(
                         onOpenQuickShare = {
                             showPeerQuickSheet = false
                             viewModel.openQuickShareSheet()
+                        },
+                        onOpenQrPairing = {
+                            showPeerQuickSheet = false
+                            showQrPairingModal = true
+                        },
+                        onScanNearbyDevices = {
+                            showPeerQuickSheet = false
+                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                viewModel.startBluetoothDiscoveryScan()
+                            }
+                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                viewModel.startWifiDiscoveryScan()
+                            }
                         },
                         onSelectHotspotBand = { viewModel.setHotspotBand(it) },
                         onSelectBackpackScope = { mode ->
@@ -1348,6 +1372,39 @@ fun OmniSyncAppUI(
                                 showPeerQuickSheet = false
                             }
                         }
+                    )
+                }
+            }
+        }
+
+        if (showBackpackQuickSheet && connectedPeers.isNotEmpty()) {
+            Dialog(
+                onDismissRequest = { showBackpackQuickSheet = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 6.dp,
+                    modifier = Modifier
+                        .padding(16.dp)
+                        .fillMaxWidth()
+                        .widthIn(max = 440.dp)
+                        .testTag("backpack_mode_quick_sheet")
+                ) {
+                    BackpackModeQuickSheet(
+                        peers = connectedPeers,
+                        defaultPeerId = uiState.defaultPeerId,
+                        backpackScopeMode = uiState.backpackScopeMode,
+                        speakerFirewallEnabled = uiState.backpackSpeakerFirewallEnabled,
+                        onSelectBackpackScope = { mode ->
+                            viewModel.setBackpackScopeMode(mode)
+                            showBackpackQuickSheet = false
+                        },
+                        onToggleSpeakerFirewall = { enabled ->
+                            viewModel.setBackpackSpeakerFirewallEnabled(enabled)
+                        },
+                        onClose = { showBackpackQuickSheet = false }
                     )
                 }
             }
@@ -1768,19 +1825,21 @@ private fun UltraSlimTopAppBar(
                 )
             }
 
-            IconButton(
-                onClick = onQuickBackpackToggle,
-                modifier = Modifier.testTag("top_bar_backpack_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Backpack,
-                    contentDescription = "Backpack Mode (Pocket & Bag Screen Guard)",
-                    tint = if (backpackScopeMode != BackpackScopeMode.OFF) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
+            if (peers.isNotEmpty()) {
+                IconButton(
+                    onClick = onQuickBackpackToggle,
+                    modifier = Modifier.testTag("top_bar_backpack_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Backpack,
+                        contentDescription = "Backpack Mode (Pocket & Bag Screen Guard)",
+                        tint = if (backpackScopeMode != BackpackScopeMode.OFF) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
             }
         }
     )
@@ -1890,10 +1949,13 @@ private fun PeerAndBackpackQuickSheet(
     activeTransport: TransportType,
     backpackScopeMode: BackpackScopeMode,
     selectedHotspotBand: HotspotBand,
+    networkTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState(),
     onClose: () -> Unit,
     onSelectDefaultPeer: (String) -> Unit,
     onWakeOrReconnectPeer: (String?) -> Unit,
     onOpenQuickShare: () -> Unit,
+    onOpenQrPairing: () -> Unit = {},
+    onScanNearbyDevices: () -> Unit = {},
     onSelectHotspotBand: (HotspotBand) -> Unit,
     onSelectBackpackScope: (BackpackScopeMode) -> Unit,
     onWakeHotspot: () -> Unit,
@@ -1931,7 +1993,7 @@ private fun PeerAndBackpackQuickSheet(
                     text = when {
                         primaryPeer != null -> "Connected · ${transportLabel(activeTransport)}"
                         savedDefaultPeer != null -> "Offline · Saved Default"
-                        else -> "Standby"
+                        else -> "Standby · Ready to Pair"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1990,6 +2052,14 @@ private fun PeerAndBackpackQuickSheet(
             }
         }
 
+        // Embedded Recharts-inspired Live Throughput & Latency Visual Chart Dashboard
+        RechartsConnectionDashboardCard(
+            telemetry = networkTelemetry,
+            compactMode = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        // Primary Quick Actions Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2031,6 +2101,52 @@ private fun PeerAndBackpackQuickSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+
+        if (peers.isEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenQrPairing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_sheet_pair_qr_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCode2,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Pair via QR",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onScanNearbyDevices,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_sheet_scan_nearby_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Hub,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Scan Nearby",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -2106,13 +2222,198 @@ private fun PeerAndBackpackQuickSheet(
             }
         }
 
-        HorizontalDivider()
+        if (peers.isNotEmpty()) {
+            HorizontalDivider()
 
-        Text(
-            text = "Backpack Mode (Silent Speaker Firewall + Thermal Guard)",
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold
-        )
+            Text(
+                text = "Remote Hotspot Control & Network Band (via Bluetooth)",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HotspotBand.entries.forEach { band ->
+                    val selected = selectedHotspotBand == band
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectHotspotBand(band) },
+                        label = {
+                            Text(
+                                text = band.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
+                            )
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("quick_sheet_band_${band.name.lowercase()}")
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onWakeHotspot,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_sheet_wake_hotspot_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.WifiTethering,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Turn On (${selectedHotspotBand.label})",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onStopHotspot,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_sheet_stop_hotspot_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = "Turn Off Hotspot",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun BackpackModeQuickSheet(
+    peers: List<PeerDeviceState>,
+    defaultPeerId: String,
+    backpackScopeMode: BackpackScopeMode,
+    speakerFirewallEnabled: Boolean,
+    onSelectBackpackScope: (BackpackScopeMode) -> Unit,
+    onToggleSpeakerFirewall: (Boolean) -> Unit,
+    onClose: () -> Unit
+) {
+    val primaryPeer = peers.firstOrNull { it.deviceId == defaultPeerId || it.isDefaultPeer } ?: peers.firstOrNull()
+    val peerDisplayName = primaryPeer?.customAliasName?.takeIf { it.isNotBlank() }
+        ?: primaryPeer?.deviceName
+        ?: "Connected Peer"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Backpack,
+                    contentDescription = "Backpack Mode",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Backpack & Thermal Guard",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.testTag("backpack_sheet_close_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close Backpack Sheet"
+                )
+            }
+        }
+
+        if (primaryPeer != null) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = peerDisplayName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.BatteryChargingFull,
+                                contentDescription = "Battery",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "${primaryPeer.batteryPct}%",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Thermostat,
+                                contentDescription = "Thermal",
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = String.format(Locale.US, "%.1f°C", primaryPeer.tempCelsius),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2150,77 +2451,44 @@ private fun PeerAndBackpackQuickSheet(
             }
         }
 
-        HorizontalDivider()
-
-        Text(
-            text = "Remote Hotspot Control & Network Band (via Bluetooth)",
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            HotspotBand.entries.forEach { band ->
-                val selected = selectedHotspotBand == band
-                FilterChip(
-                    selected = selected,
-                    onClick = { onSelectHotspotBand(band) },
-                    label = {
-                        Text(
-                            text = band.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1
-                        )
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("quick_sheet_band_${band.name.lowercase()}")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Silent Speaker Firewall",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = speakerFirewallEnabled,
+                    onCheckedChange = onToggleSpeakerFirewall,
+                    modifier = Modifier.testTag("backpack_firewall_switch")
                 )
             }
         }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilledTonalButton(
-                onClick = onWakeHotspot,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("quick_sheet_wake_hotspot_button"),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.WifiTethering,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Turn On (${selectedHotspotBand.label})",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            OutlinedButton(
-                onClick = onStopHotspot,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("quick_sheet_stop_hotspot_button"),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text(
-                    text = "Turn Off Hotspot",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
     }
 }
 

@@ -7,7 +7,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,22 +26,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * 5 Distinct Story Animations for the 5 Permission Onboarding Cards (fixes Screenshot 1):
- * 1. `bluetooth_wifi`: Expanding sonar discovery rings from Phone to Tablet + lock-on glow.
- * 2. `calls_contacts`: Vibrating SIM phone with ringing arcs -> sliding caller card -> live voice wave.
- * 3. `sms_otp`: Sequential chat bubbles + 6-digit OTP boxes filling one by one + checkmark pulse.
- * 4. `storage_files`: Host folder dispatching media/file tiles along a curved Bézier path into Tablet player.
- * 5. `notif_battery`: Swinging notification bell + stacked notification cards + charging battery shield.
+ * 5 Distinct Story Animations for the 5 Permission Onboarding Tiles:
+ * - Uses the tile's own tonal surface texture (subtle radial/linear M3 tint over `surfaceContainerHigh`)
+ *   with zero black window background.
+ * - Mathematically bounded coordinates so sender wavelets, halos, and device frames never clip.
+ * - Cohesive Material 3 Notification Mirror & Battery Shield scene matching the device-to-device vibe.
  */
 @Composable
 fun OnboardingScene(
@@ -51,19 +54,33 @@ fun OnboardingScene(
     val tertiary = MaterialTheme.colorScheme.tertiary
     val secondary = MaterialTheme.colorScheme.secondary
     val outline = MaterialTheme.colorScheme.outline
+    val tileSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
 
     Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(24.dp),
+        color = tileSurfaceColor.copy(alpha = 0.55f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = primary.copy(alpha = 0.16f)
+        ),
         modifier = modifier
             .fillMaxWidth()
-            .height(126.dp)
-            .clip(RoundedCornerShape(22.dp))
+            .height(148.dp)
+            .clip(RoundedCornerShape(24.dp))
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 18.dp, vertical = 12.dp),
+                .background(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            primary.copy(alpha = 0.11f),
+                            tertiary.copy(alpha = 0.05f),
+                            Color.Transparent
+                        )
+                    )
+                )
+                .padding(horizontal = 20.dp, vertical = 16.dp),
             contentAlignment = Alignment.Center
         ) {
             when (stepId) {
@@ -71,7 +88,7 @@ fun OnboardingScene(
                 "calls_contacts" -> RingingCallHandoffScene(primary, tertiary, secondary, isActive)
                 "sms_otp" -> SmsOtpAutoCopyScene(primary, tertiary, outline, isActive)
                 "storage_files" -> CurvedFileStreamScene(primary, tertiary, secondary, isActive)
-                else -> BellAndBatteryShieldScene(primary, tertiary, secondary, isActive)
+                else -> BellAndBatteryShieldScene(primary, tertiary, secondary, outline, isActive)
             }
         }
     }
@@ -96,31 +113,38 @@ private fun DiscoverySonarScene(
     )
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val safePadX = 24.dp.toPx()
-        val safePadY = 8.dp.toPx()
-        val leftX = safePadX + (size.width - safePadX * 2f) * 0.12f
-        val rightX = safePadX + (size.width - safePadX * 2f) * 0.88f
+        val safeMarginX = 28.dp.toPx()
+        val safeMarginY = 14.dp.toPx()
+        val usableW = (size.width - safeMarginX * 2f).coerceAtLeast(60.dp.toPx())
+        val leftX = safeMarginX + usableW * 0.10f
+        val rightX = safeMarginX + usableW * 0.90f
         val midX = (leftX + rightX) / 2f
         val cy = size.height / 2f
-        val maxHalfHeight = (size.height / 2f - safePadY).coerceAtLeast(16.dp.toPx())
+        val maxHalfHeight = (size.height / 2f - safeMarginY).coerceAtLeast(18.dp.toPx())
 
-        val phoneHalfH = minOf(20.dp.toPx(), maxHalfHeight - 4.dp.toPx())
-        val phoneHalfW = 12.dp.toPx()
-        val tabletHalfH = minOf(23.dp.toPx(), maxHalfHeight - 2.dp.toPx())
-        val tabletHalfW = 17.dp.toPx()
+        val phoneHalfH = minOf(19.dp.toPx(), maxHalfHeight * 0.72f)
+        val phoneHalfW = 11.dp.toPx()
+        val tabletHalfH = minOf(22.dp.toPx(), maxHalfHeight * 0.80f)
+        val tabletHalfW = 16.dp.toPx()
 
-        // Bounded soft halo around Left Host Phone (never exceeds vertical canvas bounds)
-        val haloPulse = 0.85f + 0.15f * sin(phase * 2 * Math.PI).toFloat()
-        val maxHaloR = minOf(26.dp.toPx(), maxHalfHeight - 2.dp.toPx())
+        // Strictly bounded circular halo around Left Sender Phone (guaranteed <= maxHalfHeight * 0.88f)
+        val haloPulse = 0.86f + 0.14f * sin(phase * 2 * Math.PI).toFloat()
+        val maxHaloR = minOf(23.dp.toPx(), maxHalfHeight * 0.85f, leftX - 4.dp.toPx())
         drawCircle(
-            color = primary.copy(alpha = 0.12f),
+            color = primary.copy(alpha = 0.14f),
             radius = maxHaloR * haloPulse,
             center = Offset(leftX, cy)
         )
+        drawCircle(
+            color = primary.copy(alpha = 0.24f),
+            radius = maxHaloR * 0.72f * haloPulse,
+            center = Offset(leftX, cy),
+            style = Stroke(width = 1.4.dp.toPx())
+        )
 
-        // Left Host Phone silhouette
+        // Left Sender Phone silhouette
         drawRoundRect(
-            color = primary.copy(alpha = 0.22f),
+            color = primary.copy(alpha = 0.20f),
             topLeft = Offset(leftX - phoneHalfW, cy - phoneHalfH),
             size = Size(phoneHalfW * 2f, phoneHalfH * 2f),
             cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
@@ -134,32 +158,35 @@ private fun DiscoverySonarScene(
         )
         drawCircle(
             color = primary,
-            radius = 2.2.dp.toPx(),
+            radius = 2.dp.toPx(),
             center = Offset(leftX, cy - phoneHalfH + 5.dp.toPx())
         )
 
-        // 3 Directional Sonar Arcs radiating from Phone toward Tablet
-        // Clamped so vertical height `arcRadius * sin(28 deg)` never exceeds `maxHalfHeight`
-        val beamStartX = leftX + phoneHalfW + 4.dp.toPx()
-        val beamEndX = rightX - tabletHalfW - 6.dp.toPx()
+        // 3 Uncropped Circular Wavelet Arcs radiating from Phone toward Tablet
+        // Using a narrow 44-degree sweep (-22..+22 deg) and bounding r * sin(22 deg) <= maxHalfHeight * 0.82f
+        val beamStartX = leftX + phoneHalfW + 6.dp.toPx()
+        val beamEndX = rightX - tabletHalfW - 8.dp.toPx()
         val spanW = (beamEndX - beamStartX).coerceAtLeast(24.dp.toPx())
-        val maxSafeArcRadius = minOf(spanW * 0.92f, (maxHalfHeight - 3.dp.toPx()) / 0.48f)
+        val maxVerticalSafeR = (maxHalfHeight * 0.82f) / 0.42f
+        val maxSafeArcRadius = minOf(spanW * 0.82f, maxVerticalSafeR)
 
         for (i in 0..2) {
             val p = (phase + i * 0.33f) % 1f
-            val r = (10.dp.toPx() + (maxSafeArcRadius - 10.dp.toPx()) * p).coerceAtLeast(8.dp.toPx())
+            val minR = 10.dp.toPx()
+            val r = (minR + (maxSafeArcRadius - minR) * p).coerceAtLeast(minR)
+            val arcCenterX = beamStartX - r * 0.22f
             drawArc(
-                color = primary.copy(alpha = (1f - p) * 0.72f),
-                startAngle = -26f,
-                sweepAngle = 52f,
+                color = primary.copy(alpha = (1f - p) * 0.78f),
+                startAngle = -22f,
+                sweepAngle = 44f,
                 useCenter = false,
-                topLeft = Offset(beamStartX - r * 0.35f, cy - r),
+                topLeft = Offset(arcCenterX - r, cy - r),
                 size = Size(r * 2f, r * 2f),
-                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round)
+                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
             )
         }
 
-        // Subtle guide line + traveling handshake packet between Phone and Tablet
+        // Circular dotted carrier line + traveling handshake orb between Phone and Tablet
         drawLine(
             color = outline.copy(alpha = 0.25f),
             start = Offset(beamStartX, cy),
@@ -167,30 +194,33 @@ private fun DiscoverySonarScene(
             strokeWidth = 1.6.dp.toPx(),
             cap = StrokeCap.Round
         )
+
+        // Center Circular Signal Node
+        drawCircle(
+            color = primary.copy(alpha = 0.15f),
+            radius = 12.dp.toPx(),
+            center = Offset(midX, cy)
+        )
+
         val packetX = beamStartX + spanW * phase
         drawCircle(
-            color = Color(0xFF00E676).copy(alpha = 0.28f),
+            color = tertiary.copy(alpha = 0.30f),
             radius = 8.dp.toPx(),
             center = Offset(packetX, cy)
         )
         drawCircle(
-            color = Color(0xFF00E676),
-            radius = 4.dp.toPx(),
+            color = tertiary,
+            radius = 4.2.dp.toPx(),
             center = Offset(packetX, cy)
         )
 
-        // Center Verified Link Pill Badge
-        val pillW = 34.dp.toPx()
-        val pillH = 16.dp.toPx()
-        drawRoundRect(
-            color = primary.copy(alpha = 0.16f),
-            topLeft = Offset(midX - pillW / 2f, cy - pillH / 2f),
-            size = Size(pillW, pillH),
-            cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx())
+        // Right Receiver Tablet silhouette with circular resonance ring
+        val glow = (0.50f + 0.50f * sin(phase * 2 * Math.PI).toFloat()).coerceIn(0.4f, 1f)
+        drawCircle(
+            color = tertiary.copy(alpha = 0.14f * glow),
+            radius = minOf(24.dp.toPx(), maxHalfHeight * 0.86f),
+            center = Offset(rightX, cy)
         )
-
-        // Right Receiver Tablet silhouette that glows when wave locks on
-        val glow = (0.45f + 0.55f * sin(phase * 2 * Math.PI).toFloat()).coerceIn(0.35f, 1f)
         drawRoundRect(
             color = tertiary.copy(alpha = 0.20f * glow),
             topLeft = Offset(rightX - tabletHalfW, cy - tabletHalfH),
@@ -205,8 +235,8 @@ private fun DiscoverySonarScene(
             style = Stroke(width = 2.4.dp.toPx())
         )
         drawCircle(
-            color = outline.copy(alpha = 0.45f),
-            radius = 2.5.dp.toPx(),
+            color = tertiary.copy(alpha = 0.7f),
+            radius = 2.4.dp.toPx(),
             center = Offset(rightX, cy + tabletHalfH - 5.dp.toPx())
         )
     }
@@ -221,10 +251,10 @@ private fun RingingCallHandoffScene(
 ) {
     val transition = rememberInfiniteTransition(label = "call_scene")
     val shake by transition.animateFloat(
-        initialValue = -9f,
-        targetValue = if (isActive) 9f else 0f,
+        initialValue = -7f,
+        targetValue = if (isActive) 7f else 0f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 200, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "phone_shake"
@@ -241,34 +271,40 @@ private fun RingingCallHandoffScene(
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val leftX = size.width * 0.16f
-        val rightX = size.width * 0.82f
+        val rightX = size.width * 0.84f
         val cy = size.height / 2f
 
-        // Shaking SIM Phone on Left
+        // Circular halo around ringing SIM phone
+        drawCircle(
+            color = primary.copy(alpha = 0.14f),
+            radius = 24.dp.toPx(),
+            center = Offset(leftX, cy)
+        )
+
         rotate(degrees = shake, pivot = Offset(leftX, cy)) {
             drawRoundRect(
-                color = primary.copy(alpha = 0.2f),
-                topLeft = Offset(leftX - 13.dp.toPx(), cy - 22.dp.toPx()),
-                size = Size(26.dp.toPx(), 44.dp.toPx()),
+                color = primary.copy(alpha = 0.22f),
+                topLeft = Offset(leftX - 12.dp.toPx(), cy - 20.dp.toPx()),
+                size = Size(24.dp.toPx(), 40.dp.toPx()),
                 cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
             )
             drawRoundRect(
                 color = primary,
-                topLeft = Offset(leftX - 13.dp.toPx(), cy - 22.dp.toPx()),
-                size = Size(26.dp.toPx(), 44.dp.toPx()),
+                topLeft = Offset(leftX - 12.dp.toPx(), cy - 20.dp.toPx()),
+                size = Size(24.dp.toPx(), 40.dp.toPx()),
                 cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                style = Stroke(width = 2.dp.toPx())
+                style = Stroke(width = 2.2.dp.toPx())
             )
         }
 
         // Animated Live Voice Waveform across center bridge
-        val startWaveX = size.width * 0.30f
-        val endWaveX = size.width * 0.68f
+        val startWaveX = size.width * 0.31f
+        val endWaveX = size.width * 0.69f
         val barCount = 9
         val spacing = (endWaveX - startWaveX) / barCount
         for (i in 0 until barCount) {
             val angle = (wavePhase * 2 * Math.PI) + (i * 0.65)
-            val amp = (6.dp.toPx() + 14.dp.toPx() * kotlin.math.abs(sin(angle)).toFloat())
+            val amp = (5.dp.toPx() + 13.dp.toPx() * abs(sin(angle)).toFloat())
             val bx = startWaveX + i * spacing
             drawLine(
                 color = if (i % 2 == 0) primary else tertiary,
@@ -279,16 +315,16 @@ private fun RingingCallHandoffScene(
             )
         }
 
-        // Answering Green Handset Badge on Right
-        val pulseR = 18.dp.toPx() + 4.dp.toPx() * sin(wavePhase * 2 * Math.PI).toFloat()
+        // Answering Circular Handset Orb on Right
+        val pulseR = 17.dp.toPx() + 3.5.dp.toPx() * sin(wavePhase * 2 * Math.PI).toFloat()
         drawCircle(
-            color = Color(0xFF22C55E).copy(alpha = 0.24f),
+            color = tertiary.copy(alpha = 0.22f),
             radius = pulseR + 5.dp.toPx(),
             center = Offset(rightX, cy)
         )
         drawCircle(
-            color = Color(0xFF22C55E),
-            radius = 16.dp.toPx(),
+            color = tertiary,
+            radius = 15.dp.toPx(),
             center = Offset(rightX, cy)
         )
         drawCircle(
@@ -332,13 +368,13 @@ private fun SmsOtpAutoCopyScene(
                 color = if (filled) primary.copy(alpha = 0.22f) else outline.copy(alpha = 0.12f),
                 topLeft = Offset(x, cy - boxHeight / 2f),
                 size = Size(boxWidth, boxHeight),
-                cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx())
+                cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx())
             )
             drawRoundRect(
                 color = if (filled) primary else outline.copy(alpha = 0.45f),
                 topLeft = Offset(x, cy - boxHeight / 2f),
                 size = Size(boxWidth, boxHeight),
-                cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
+                cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
                 style = Stroke(width = if (filled) 2.dp.toPx() else 1.2.dp.toPx())
             )
             if (filled) {
@@ -373,147 +409,272 @@ private fun CurvedFileStreamScene(
     Canvas(modifier = Modifier.fillMaxSize()) {
         val startX = size.width * 0.16f
         val endX = size.width * 0.84f
-        val cy = size.height * 0.62f
-        val arcPeakY = (cy - 32.dp.toPx()).coerceAtLeast(14.dp.toPx())
+        val cy = size.height * 0.60f
+        val arcPeakY = (cy - 26.dp.toPx()).coerceAtLeast(16.dp.toPx())
 
-        // Left Folder icon shape
+        drawCircle(
+            color = primary.copy(alpha = 0.14f),
+            radius = 23.dp.toPx(),
+            center = Offset(startX, cy - 2.dp.toPx())
+        )
         drawRoundRect(
-            color = primary.copy(alpha = 0.25f),
-            topLeft = Offset(startX - 18.dp.toPx(), cy - 16.dp.toPx()),
-            size = Size(36.dp.toPx(), 28.dp.toPx()),
+            color = primary.copy(alpha = 0.24f),
+            topLeft = Offset(startX - 17.dp.toPx(), cy - 15.dp.toPx()),
+            size = Size(34.dp.toPx(), 26.dp.toPx()),
             cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
         )
         drawRoundRect(
             color = primary,
-            topLeft = Offset(startX - 18.dp.toPx(), cy - 16.dp.toPx()),
-            size = Size(36.dp.toPx(), 28.dp.toPx()),
+            topLeft = Offset(startX - 17.dp.toPx(), cy - 15.dp.toPx()),
+            size = Size(34.dp.toPx(), 26.dp.toPx()),
             cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
             style = Stroke(width = 2.dp.toPx())
         )
 
-        // Curved trajectory path
         val curve = Path().apply {
-            moveTo(startX + 20.dp.toPx(), cy)
+            moveTo(startX + 19.dp.toPx(), cy)
             quadraticTo(
                 size.width * 0.5f,
                 arcPeakY,
-                endX - 22.dp.toPx(),
+                endX - 21.dp.toPx(),
                 cy
             )
         }
         drawPath(
             path = curve,
-            color = primary.copy(alpha = 0.25f),
+            color = primary.copy(alpha = 0.28f),
             style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
         )
 
-        // 3 Flying File Tiles along the parabolic arc
         for (idx in 0..2) {
             val t = (flight + idx * 0.33f) % 1f
             val oneMinusT = 1f - t
-            val p0x = startX + 20.dp.toPx()
+            val p0x = startX + 19.dp.toPx()
             val p1x = size.width * 0.5f
-            val p2x = endX - 22.dp.toPx()
+            val p2x = endX - 21.dp.toPx()
             val px = oneMinusT * oneMinusT * p0x + 2 * oneMinusT * t * p1x + t * t * p2x
             val py = oneMinusT * oneMinusT * cy + 2 * oneMinusT * t * arcPeakY + t * t * cy
 
-            drawRoundRect(
+            drawCircle(
+                color = (if (idx % 2 == 0) primary else tertiary).copy(alpha = 0.25f),
+                radius = 10.dp.toPx(),
+                center = Offset(px, py)
+            )
+            drawCircle(
                 color = if (idx % 2 == 0) primary else tertiary,
-                topLeft = Offset(px - 7.dp.toPx(), py - 9.dp.toPx()),
-                size = Size(14.dp.toPx(), 18.dp.toPx()),
-                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                radius = 5.5.dp.toPx(),
+                center = Offset(px, py)
             )
         }
 
-        // Right Media Player Screen
+        drawCircle(
+            color = tertiary.copy(alpha = 0.14f),
+            radius = 24.dp.toPx(),
+            center = Offset(endX, cy - 2.dp.toPx())
+        )
         drawRoundRect(
             color = secondary.copy(alpha = 0.22f),
-            topLeft = Offset(endX - 20.dp.toPx(), cy - 18.dp.toPx()),
-            size = Size(40.dp.toPx(), 32.dp.toPx()),
+            topLeft = Offset(endX - 19.dp.toPx(), cy - 17.dp.toPx()),
+            size = Size(38.dp.toPx(), 30.dp.toPx()),
             cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx())
         )
         drawRoundRect(
             color = tertiary,
-            topLeft = Offset(endX - 20.dp.toPx(), cy - 18.dp.toPx()),
-            size = Size(40.dp.toPx(), 32.dp.toPx()),
+            topLeft = Offset(endX - 19.dp.toPx(), cy - 17.dp.toPx()),
+            size = Size(38.dp.toPx(), 30.dp.toPx()),
             cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
             style = Stroke(width = 2.2.dp.toPx())
         )
     }
 }
 
+/**
+ * Redesigned Step 5 (`notif_battery`) Animation (fixes Screenshot 3):
+ * - Matches the device-to-device Material 3 aesthetic of Steps 1-4.
+ * - Left: Sender phone with pulsing circular notification bell badge & concentric wave rings.
+ * - Center: Floating Material 3 Notification Pill Card (with circular avatar dot + two crisp message lines)
+ *   gliding smoothly along an orbital circular bridge.
+ * - Right: Companion Tablet / Backpack Shield with animated circular power aura and vertical/segmented
+ *   M3 battery core pulsing with unrestricted energy.
+ */
 @Composable
 private fun BellAndBatteryShieldScene(
     primary: Color,
     tertiary: Color,
     secondary: Color,
+    outline: Color,
     isActive: Boolean
 ) {
     val transition = rememberInfiniteTransition(label = "bell_battery_scene")
-    val swing by transition.animateFloat(
-        initialValue = -16f,
-        targetValue = if (isActive) 16f else 0f,
+    val flowPhase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = if (isActive) 1f else 0.55f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "bell_swing"
-    )
-    val charge by transition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = if (isActive) 1f else 0.8f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
+            animation = tween(durationMillis = 2500, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "battery_charge"
+        label = "notif_flow_phase"
+    )
+    val pulse by transition.animateFloat(
+        initialValue = 0.88f,
+        targetValue = if (isActive) 1.12f else 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "notif_pulse"
     )
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val leftX = size.width * 0.22f
-        val midX = size.width * 0.50f
-        val rightX = size.width * 0.80f
+        val safePadX = 24.dp.toPx()
+        val usableW = (size.width - safePadX * 2f).coerceAtLeast(80.dp.toPx())
+        val leftX = safePadX + usableW * 0.10f
+        val rightX = safePadX + usableW * 0.90f
         val cy = size.height / 2f
 
-        // Swinging Bell Circle on Left
-        rotate(degrees = swing, pivot = Offset(leftX, cy - 10.dp.toPx())) {
+        // 1. Left Host Phone with Circular Notification Bell Halo
+        drawCircle(
+            color = primary.copy(alpha = 0.15f),
+            radius = 22.dp.toPx() * pulse,
+            center = Offset(leftX, cy)
+        )
+        val phoneW = 22.dp.toPx()
+        val phoneH = 38.dp.toPx()
+        drawRoundRect(
+            color = primary.copy(alpha = 0.22f),
+            topLeft = Offset(leftX - phoneW / 2f, cy - phoneH / 2f),
+            size = Size(phoneW, phoneH),
+            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+        )
+        drawRoundRect(
+            color = primary,
+            topLeft = Offset(leftX - phoneW / 2f, cy - phoneH / 2f),
+            size = Size(phoneW, phoneH),
+            cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+            style = Stroke(width = 2.2.dp.toPx())
+        )
+        // Floating circular notification badge on top-right corner of phone
+        val badgeCenter = Offset(leftX + phoneW / 2f, cy - phoneH / 2f + 4.dp.toPx())
+        drawCircle(
+            color = tertiary,
+            radius = 5.5.dp.toPx() * pulse,
+            center = badgeCenter
+        )
+
+        // 2. Center Orbital Circular Bridge + Gliding Material 3 Notification Pill Card
+        val bridgeStartX = leftX + phoneW / 2f + 8.dp.toPx()
+        val bridgeEndX = rightX - 24.dp.toPx()
+        val bridgeSpan = (bridgeEndX - bridgeStartX).coerceAtLeast(36.dp.toPx())
+
+        // Soft circular orbit nodes along the bridge
+        for (idx in 0..4) {
+            val dotX = bridgeStartX + bridgeSpan * (idx / 4f)
             drawCircle(
-                color = primary.copy(alpha = 0.22f),
-                radius = 18.dp.toPx(),
-                center = Offset(leftX, cy)
-            )
-            drawCircle(
-                color = primary,
-                radius = 10.dp.toPx(),
-                center = Offset(leftX, cy)
+                color = outline.copy(alpha = 0.28f),
+                radius = 2.2.dp.toPx(),
+                center = Offset(dotX, cy)
             )
         }
 
-        // Stacked Notification Cards in Center
-        for (i in 0..1) {
-            val yOff = (i - 0.5f) * 18.dp.toPx()
-            drawRoundRect(
-                color = secondary.copy(alpha = 0.35f),
-                topLeft = Offset(midX - 28.dp.toPx(), cy + yOff - 6.dp.toPx()),
-                size = Size(56.dp.toPx(), 12.dp.toPx()),
-                cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
-            )
-        }
+        // Gliding M3 Notification Pill Card
+        val cardW = minOf(74.dp.toPx(), bridgeSpan * 0.64f)
+        val cardH = 30.dp.toPx()
+        val travelSpan = (bridgeSpan - cardW).coerceAtLeast(8.dp.toPx())
+        val cardLeft = bridgeStartX + travelSpan * flowPhase
+        val bobY = sin(flowPhase * 2 * Math.PI).toFloat() * 3.dp.toPx()
+        val cardTop = cy - cardH / 2f + bobY
 
-        // Charging Battery Gauge on Right
-        val batW = 36.dp.toPx()
-        val batH = 20.dp.toPx()
+        // Soft glow behind gliding notification card
+        drawCircle(
+            color = primary.copy(alpha = 0.16f),
+            radius = cardW * 0.45f,
+            center = Offset(cardLeft + cardW / 2f, cy + bobY)
+        )
+        drawRoundRect(
+            color = primary.copy(alpha = 0.24f),
+            topLeft = Offset(cardLeft, cardTop),
+            size = Size(cardW, cardH),
+            cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx())
+        )
+        drawRoundRect(
+            color = primary,
+            topLeft = Offset(cardLeft, cardTop),
+            size = Size(cardW, cardH),
+            cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx()),
+            style = Stroke(width = 1.8.dp.toPx())
+        )
+        // Avatar circle inside notification card
+        val avatarX = cardLeft + 11.dp.toPx()
+        val avatarY = cardTop + cardH / 2f
+        drawCircle(
+            color = tertiary,
+            radius = 5.5.dp.toPx(),
+            center = Offset(avatarX, avatarY)
+        )
+        // Two crisp notification text lines inside the pill card
+        val lineStartX = avatarX + 10.dp.toPx()
+        val lineMaxEndX = (cardLeft + cardW - 8.dp.toPx()).coerceAtLeast(lineStartX + 8.dp.toPx())
+        drawLine(
+            color = primary,
+            start = Offset(lineStartX, avatarY - 3.5.dp.toPx()),
+            end = Offset(lineStartX + (lineMaxEndX - lineStartX) * 0.72f, avatarY - 3.5.dp.toPx()),
+            strokeWidth = 2.6.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = secondary.copy(alpha = 0.85f),
+            start = Offset(lineStartX, avatarY + 4.dp.toPx()),
+            end = Offset(lineMaxEndX, avatarY + 4.dp.toPx()),
+            strokeWidth = 2.2.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+
+        // 3. Right Unrestricted Battery & Circular Energy Ring
+        drawCircle(
+            color = tertiary.copy(alpha = 0.16f),
+            radius = 23.dp.toPx() * pulse,
+            center = Offset(rightX, cy)
+        )
+        drawCircle(
+            color = tertiary.copy(alpha = 0.35f),
+            radius = 19.dp.toPx(),
+            center = Offset(rightX, cy),
+            style = Stroke(width = 1.8.dp.toPx())
+        )
+
+        // Vertical Rounded Battery Capsule inside the circular shield
+        val batW = 18.dp.toPx()
+        val batH = 26.dp.toPx()
+        val batTop = cy - batH / 2f + 1.dp.toPx()
+        // Battery top terminal nub
         drawRoundRect(
             color = tertiary,
-            topLeft = Offset(rightX - batW / 2f, cy - batH / 2f),
+            topLeft = Offset(rightX - 4.dp.toPx(), batTop - 3.5.dp.toPx()),
+            size = Size(8.dp.toPx(), 3.dp.toPx()),
+            cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx())
+        )
+        // Battery outer body
+        drawRoundRect(
+            color = tertiary.copy(alpha = 0.20f),
+            topLeft = Offset(rightX - batW / 2f, batTop),
+            size = Size(batW, batH),
+            cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+        )
+        drawRoundRect(
+            color = tertiary,
+            topLeft = Offset(rightX - batW / 2f, batTop),
             size = Size(batW, batH),
             cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
             style = Stroke(width = 2.dp.toPx())
         )
+        // Animated rising charge level inside battery capsule
+        val chargeFraction = 0.45f + 0.50f * (0.5f + 0.5f * sin(flowPhase * 2 * Math.PI).toFloat())
+        val innerMaxH = batH - 6.dp.toPx()
+        val fillH = (innerMaxH * chargeFraction).coerceIn(4.dp.toPx(), innerMaxH)
         drawRoundRect(
-            color = Color(0xFF22C55E),
-            topLeft = Offset(rightX - batW / 2f + 3.dp.toPx(), cy - batH / 2f + 3.dp.toPx()),
-            size = Size((batW - 6.dp.toPx()) * charge, batH - 6.dp.toPx()),
+            color = tertiary,
+            topLeft = Offset(rightX - batW / 2f + 3.dp.toPx(), batTop + batH - 3.dp.toPx() - fillH),
+            size = Size(batW - 6.dp.toPx(), fillH),
             cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
         )
     }
