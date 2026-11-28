@@ -110,7 +110,8 @@ fun SettingsAndHelpScreen(
     onAutoPlayOpenGroupAudioChange: (Boolean) -> Unit = {},
     onLowBatteryGateChange: (Boolean) -> Unit = {},
     onBackgroundAutoReconnectChange: (Boolean) -> Unit = {},
-    onWakeOnDemandCommandsChange: (Boolean) -> Unit = {}
+    onWakeOnDemandCommandsChange: (Boolean) -> Unit = {},
+    onShowDeviceLatencyTelemetryChange: (Boolean) -> Unit = {}
 ) {
     var showVisualHelpModal by rememberSaveable { mutableStateOf(false) }
     var activeSubPage by rememberSaveable {
@@ -163,10 +164,12 @@ fun SettingsAndHelpScreen(
                     allowHotspotPasswordSharing = uiState.allowHotspotPasswordSharing,
                     backgroundAutoReconnectDefault = uiState.backgroundAutoReconnectDefault,
                     wakeOnDemandCommandsEnabled = uiState.wakeOnDemandCommandsEnabled,
+                    showDeviceLatencyTelemetry = uiState.showDeviceLatencyTelemetry,
                     onHotspotAutoWakeChange = onHotspotAutoWakeChange,
                     onAllowHotspotPasswordSharingChange = onAllowHotspotPasswordSharingChange,
                     onBackgroundAutoReconnectChange = onBackgroundAutoReconnectChange,
-                    onWakeOnDemandCommandsChange = onWakeOnDemandCommandsChange
+                    onWakeOnDemandCommandsChange = onWakeOnDemandCommandsChange,
+                    onShowDeviceLatencyTelemetryChange = onShowDeviceLatencyTelemetryChange
                 )
             }
 

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.outlined.Call
@@ -896,10 +897,12 @@ fun NetworkAndHotspotSettingsCard(
     allowHotspotPasswordSharing: Boolean,
     backgroundAutoReconnectDefault: Boolean = true,
     wakeOnDemandCommandsEnabled: Boolean = true,
+    showDeviceLatencyTelemetry: Boolean = false,
     onHotspotAutoWakeChange: (Boolean) -> Unit,
     onAllowHotspotPasswordSharingChange: (Boolean) -> Unit,
     onBackgroundAutoReconnectChange: (Boolean) -> Unit = {},
-    onWakeOnDemandCommandsChange: (Boolean) -> Unit = {}
+    onWakeOnDemandCommandsChange: (Boolean) -> Unit = {},
+    onShowDeviceLatencyTelemetryChange: (Boolean) -> Unit = {}
 ) {
     Surface(
         modifier = Modifier
@@ -912,6 +915,16 @@ fun NetworkAndHotspotSettingsCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+
+            MinimalistSwitchRow(
+                icon = Icons.Default.Timeline,
+                title = "Show Device Latency",
+                checked = showDeviceLatencyTelemetry,
+                onCheckedChange = onShowDeviceLatencyTelemetryChange,
+                switchTestTag = "show_device_latency_telemetry_switch"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             MinimalistSwitchRow(
                 icon = Icons.Outlined.Autorenew,

@@ -17,8 +17,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
+import android.util.Base64
 import com.omni.syncbridge.security.BlindTagGenerator
 import com.omni.syncbridge.security.PairingChallengeAuth
+import com.omni.syncbridge.security.XChaCha20Poly1305Engine
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStreamReader
@@ -324,6 +326,43 @@ class LanDiscoveryAndTcpTransport(
         }
     }
 
+    private fun activeTcpCipherKey32(): ByteArray? {
+        val secret = pairingSecretProvider?.invoke()?.takeIf { it.isNotBlank() } ?: return null
+        return XChaCha20Poly1305Engine.deriveKey32(
+            secretMaterial = secret.toByteArray(StandardCharsets.UTF_8),
+            contextInfo = TCP_PACKET_SEAL_CONTEXT
+        )
+    }
+
+    private fun sealLineForWire(rawJson: String, conn: PeerTcpConnection, packet: ControlPacket): String {
+        if (!conn.isAuthenticated || isPairingControlPacket(packet) || packet is ControlPacket.HandshakeHelloPacket) {
+            return rawJson
+        }
+        val key32 = activeTcpCipherKey32() ?: return rawJson
+        val sealed = XChaCha20Poly1305Engine.seal(
+            key32 = key32,
+            plaintext = rawJson.toByteArray(StandardCharsets.UTF_8),
+            associatedData = TCP_PACKET_SEAL_AAD
+        )
+        val encoded = Base64.encodeToString(sealed, Base64.NO_WRAP or Base64.URL_SAFE)
+        return "$XCHACHA_LINE_PREFIX$encoded"
+    }
+
+    private fun openLineFromWire(rawLine: String): String? {
+        if (!rawLine.startsWith(XCHACHA_LINE_PREFIX)) return rawLine
+        val key32 = activeTcpCipherKey32() ?: return null
+        val payloadB64 = rawLine.removePrefix(XCHACHA_LINE_PREFIX).trim()
+        val sealedBytes = runCatching {
+            Base64.decode(payloadB64, Base64.NO_WRAP or Base64.URL_SAFE)
+        }.getOrNull() ?: return null
+        val opened = XChaCha20Poly1305Engine.open(
+            key32 = key32,
+            sealedBytes = sealedBytes,
+            associatedData = TCP_PACKET_SEAL_AAD
+        ) ?: return null
+        return String(opened, StandardCharsets.UTF_8)
+    }
+
     fun sendPacket(targetPeerId: String?, packet: ControlPacket): Boolean {
         val raw = PacketCodec.encodePacket(packet)
         if (targetPeerId != null) {
@@ -333,14 +372,16 @@ class LanDiscoveryAndTcpTransport(
                 }
                 ?: (if (activeConnections.size == 1) activeConnections.values.firstOrNull() else null)
                 ?: return false
-            val sent = conn.sendLine(raw)
+            val wireLine = sealLineForWire(raw, conn, packet)
+            val sent = conn.sendLine(wireLine)
             if (!sent) removeConnection(conn.peerId, expectedConn = conn)
             return sent
         }
         if (activeConnections.isEmpty()) return false
         var anySent = false
         activeConnections.forEach { (id, conn) ->
-            if (conn.sendLine(raw)) {
+            val wireLine = sealLineForWire(raw, conn, packet)
+            if (conn.sendLine(wireLine)) {
                 anySent = true
             } else {
                 removeConnection(id, expectedConn = conn)
@@ -484,7 +525,12 @@ class LanDiscoveryAndTcpTransport(
         socket: Socket,
         connRef: PeerTcpConnection
     ): String {
-        val packet = runCatching { PacketCodec.decodePacket(line) }.getOrNull() ?: return currentKey
+        val decodedLine = openLineFromWire(line)
+        if (decodedLine == null) {
+            Log.w(TAG, "Dropped tampered or undecryptable XChaCha20 TCP frame from $remoteIp")
+            return currentKey
+        }
+        val packet = runCatching { PacketCodec.decodePacket(decodedLine) }.getOrNull() ?: return currentKey
         if (packet is ControlPacket.UnknownControlPacket) return currentKey
 
         // Handle cert-bound HMAC-SHA256 SecurityChallenge / SecurityProof packets transparently
@@ -917,6 +963,9 @@ class LanDiscoveryAndTcpTransport(
         private const val STEADY_BEACON_MS = 10_000L
         private const val IDLE_BEACON_MS = 25_000L
         private const val LAN_DISCOVERY_STALE_MS = 45_000L
+        private const val XCHACHA_LINE_PREFIX = "XCHACHA1:"
+        private const val TCP_PACKET_SEAL_CONTEXT = "syncbridge-lan-tcp-v1"
+        private val TCP_PACKET_SEAL_AAD = "omnisync-tcp-frame-v1".toByteArray(StandardCharsets.UTF_8)
 
         fun isPairingControlPacket(packet: ControlPacket): Boolean =
             packet is ControlPacket.PairRequestPacket ||

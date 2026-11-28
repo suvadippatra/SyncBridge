@@ -10,6 +10,8 @@ import com.omni.syncbridge.RemoteDirectoryListing
 import com.omni.syncbridge.RemoteFileAndStreamServer
 import com.omni.syncbridge.RemoteFileEntry
 import com.omni.syncbridge.UploadResultResponse
+import com.omni.syncbridge.security.ResourceKind
+import com.omni.syncbridge.security.ResourceTokenSealer
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.serialization.encodeToString
 import java.io.ByteArrayInputStream
@@ -41,17 +43,22 @@ class AuthenticatedNanoHttpServer(
     private val onInsufficientStorageError: (fileName: String, requiredBytes: Long, availableBytes: Long) -> Unit = { _, _, _ -> }
 ) : NanoHTTPD(hostname, port) {
 
+    private val mediaStoreEngine = OmniMediaStoreIndexEngine(appContext)
+
     override fun serve(session: IHTTPSession): Response = try {
         val uri = session.uri ?: "/"
         if (session.method == Method.GET && uri.startsWith("/quick/")) {
             val token = uri.removePrefix("/quick/").trim('/')
             handleQuickShareDownload(token)
+        } else if (session.method == Method.GET && uri == "/api/resource") {
+            val sealedId = session.parameters?.get("id")?.firstOrNull()
+            handleSealedResource(session, sealedId)
         } else if (!isAuthorized(session)) {
             newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
         } else {
             val qp: (String) -> String? = { key -> session.parameters?.get(key)?.firstOrNull() }
             when {
-                session.method == Method.GET && uri == "/api/list" -> handleList(qp("path"))
+                session.method == Method.GET && uri == "/api/list" -> handleList(qp("path"), qp("bucket"))
                 session.method == Method.GET && uri == "/api/download" -> handleDownload(qp("path"))
                 session.method == Method.POST && uri == "/api/upload" -> handleUpload(session, qp("path"), qp("filename"))
                 session.method == Method.GET && uri == "/api/stream" -> handleStream(session, qp("path"))
@@ -65,6 +72,28 @@ class AuthenticatedNanoHttpServer(
     } catch (e: Exception) {
         Log.w("AuthNanoHttpServer", "HTTP handler error: ${e.message}")
         newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Internal error")
+    }
+
+    /**
+     * XChaCha20-Poly1305 sealed resource endpoint (/api/resource?id=<sealed_token>).
+     * Serves FILE, THUMBNAIL, MMS_PART, CONTACT_PHOTO, and MEDIA_URI tokens without exposing raw paths.
+     */
+    private fun handleSealedResource(session: IHTTPSession, sealedToken: String?): Response {
+        if (sealedToken.isNullOrBlank()) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing sealed resource id")
+        }
+        val activeSecret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: "syncbridge-default-resource-secret"
+        val descriptor = ResourceTokenSealer.openResource(sealedToken = sealedToken, sessionSecret = activeSecret)
+            ?: ResourceTokenSealer.openResource(sealedToken = sealedToken, sessionSecret = "syncbridge-default-resource-secret")
+            ?: return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Invalid or expired resource token")
+
+        return when (descriptor.kind) {
+            ResourceKind.FILE -> handleStream(session, descriptor.targetPathOrUri)
+            ResourceKind.THUMBNAIL -> handleThumbnail(descriptor.targetPathOrUri)
+            ResourceKind.MMS_PART, ResourceKind.CONTACT_PHOTO, ResourceKind.MEDIA_URI -> {
+                handleProxyUri(session, descriptor.targetPathOrUri)
+            }
+        }
     }
 
     private fun handleQuickShareDownload(token: String): Response {
@@ -106,13 +135,42 @@ class AuthenticatedNanoHttpServer(
         return false
     }
 
-    private fun handleList(rawPath: String?): Response {
+    private fun handleList(rawPath: String?, rawBucket: String? = null): Response {
         val primaryRoot = rootProvider().canonicalFile
         val root = if (primaryRoot.listFiles() != null) {
             primaryRoot
         } else {
             RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).canonicalFile
         }
+        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: "syncbridge-default-resource-secret"
+        val bucketFilter = rawBucket?.let {
+            runCatching { MediaBucketFilter.valueOf(it.uppercase()) }.getOrNull()
+        } ?: MediaBucketFilter.ALL
+
+        if (bucketFilter != MediaBucketFilter.ALL) {
+            val stat = runCatching { StatFs(root.absolutePath) }.getOrNull()
+            val freeBytes = (stat?.availableBytes?.takeIf { it > 0L } ?: root.usableSpace).coerceAtLeast(1024L * 1024L)
+            val totalBytes = (stat?.totalBytes?.takeIf { it > 0L } ?: root.totalSpace).coerceAtLeast(freeBytes)
+            val bucketEntries = mediaStoreEngine.queryMediaBucketEntries(
+                bucketFilter = bucketFilter,
+                sessionSecret = secret
+            ).map { entry ->
+                val rel = runCatching {
+                    File(entry.path).canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
+                }.getOrDefault(entry.path)
+                entry.copy(path = rel)
+            }
+            val payload = RemoteDirectoryListing(
+                currentPath = "",
+                parentPath = null,
+                freeSpaceBytes = freeBytes,
+                totalSpaceBytes = totalBytes,
+                entries = bucketEntries,
+                mediaRevision = mediaStoreEngine.getMediaStoreRevision()
+            )
+            return newFixedLengthResponse(Response.Status.OK, "application/json", PacketCodec.json.encodeToString(payload))
+        }
+
         val targetDir = resolveSafeFile(root, rawPath)
         if (!targetDir.exists() || !targetDir.isDirectory) {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Directory not found")
@@ -124,19 +182,40 @@ class AuthenticatedNanoHttpServer(
         val children = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
             ?.map { file ->
                 val rel = file.canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
+                val isDir = file.isDirectory
+                val mime = if (isDir) "inode/directory" else RemoteFileAndStreamServer.guessMimeType(file.name)
+                val childCount = if (isDir) runCatching { file.list()?.size ?: 0 }.getOrDefault(0) else 0
+                val sealedRes = ResourceTokenSealer.sealResource(
+                    sessionSecret = secret,
+                    kind = ResourceKind.FILE,
+                    targetPathOrUri = rel,
+                    mimeType = mime
+                )
+                val sealedThumb = if (!isDir && (mime.startsWith("image/") || mime.startsWith("video/"))) {
+                    ResourceTokenSealer.sealResource(
+                        sessionSecret = secret,
+                        kind = ResourceKind.THUMBNAIL,
+                        targetPathOrUri = rel,
+                        mimeType = "image/webp"
+                    )
+                } else ""
                 RemoteFileEntry(
                     name = file.name,
                     path = rel,
-                    isDirectory = file.isDirectory,
-                    sizeBytes = if (file.isDirectory) 0L else file.length(),
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else file.length(),
                     lastModified = file.lastModified(),
-                    mimeType = if (file.isDirectory) "inode/directory" else RemoteFileAndStreamServer.guessMimeType(file.name)
+                    mimeType = mime,
+                    childCount = childCount,
+                    bucketName = targetDir.name,
+                    sealedResourceToken = sealedRes,
+                    sealedThumbnailToken = sealedThumb
                 )
             }.orEmpty()
 
         val curRel = targetDir.relativeToOrSelf(root).path.replace('\\', '/').let { if (it == ".") "" else it }
         val parRel = if (targetDir == root) null else targetDir.parentFile?.canonicalFile?.relativeToOrSelf(root)?.path?.replace('\\', '/')?.let { if (it == ".") "" else it }
-        val payload = RemoteDirectoryListing(curRel, parRel, freeBytes, totalBytes, children)
+        val payload = RemoteDirectoryListing(curRel, parRel, freeBytes, totalBytes, children, mediaStoreEngine.getMediaStoreRevision())
         return newFixedLengthResponse(Response.Status.OK, "application/json", PacketCodec.json.encodeToString(payload))
     }
 

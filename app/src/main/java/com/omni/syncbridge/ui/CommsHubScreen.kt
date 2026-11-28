@@ -2,6 +2,7 @@ package com.omni.syncbridge.ui
 
 import androidx.compose.runtime.Composable
 import com.omni.syncbridge.CallBridgeState
+import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.DataSyncScope
 import com.omni.syncbridge.PersonalDataUiState
 import com.omni.syncbridge.TopologyMode
@@ -27,6 +28,8 @@ fun CommsHubScreen(
     onSyncSmsThreads: () -> Unit,
     onLoadOlderPage: (DataSyncScope) -> Unit = {},
     onCopyOtp: (String) -> Unit = {},
+    onMutateContact: (ControlPacket.RemoteContactMutationCommand) -> Unit = {},
+    onDeleteCallLog: (Long) -> Unit = {},
     onSwitchToSmsTab: (() -> Unit)? = null,
     activeCommsSource: CommsSourceTarget = CommsSourceTarget.RemotePeer("", peerName),
     isLocalDefaultDialerOrSms: Boolean = false,
@@ -60,6 +63,8 @@ fun CommsHubScreen(
         onSyncSmsThreads = onSyncSmsThreads,
         onLoadOlderPage = onLoadOlderPage,
         onCopyOtp = onCopyOtp,
+        onMutateContact = onMutateContact,
+        onDeleteCallLog = onDeleteCallLog,
         onSwitchToSmsTab = onSwitchToSmsTab,
         activeCommsSource = activeCommsSource,
         isLocalDefaultDialerOrSms = isLocalDefaultDialerOrSms,

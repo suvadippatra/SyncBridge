@@ -16,14 +16,19 @@ import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallMissed
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.Message
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -36,7 +41,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.CallLogEntryType
 import com.omni.syncbridge.CallLogRecord
+import com.omni.syncbridge.ContactMutationOp
+import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.SyncedContactEntry
+import com.omni.syncbridge.ui.MinimalContactEditorDialog
 import com.omni.syncbridge.ui.components.CompactSearchBar
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,6 +59,7 @@ fun RecentsListView(
     onCallNumber: (String) -> Unit,
     onMessageNumber: (String, String?) -> Unit,
     onCopyNumber: (String) -> Unit,
+    onDeleteCallLog: (Long) -> Unit = {},
     onSyncCallHistory: () -> Unit,
     onLoadOlder: () -> Unit
 ) {
@@ -116,6 +125,7 @@ fun RecentsListView(
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (isMissed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
+                                    softWrap = false,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -135,6 +145,7 @@ fun RecentsListView(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
+                                        softWrap = false,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
@@ -147,21 +158,46 @@ fun RecentsListView(
                     }
 
                     AnimatedVisibility(visible = isExpanded) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(onClick = { onCallNumber(log.number) }, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilledTonalButton(
+                                onClick = { onCallNumber(log.number) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Call")
+                                Text("Call", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
-                            FilledTonalButton(onClick = { onMessageNumber(log.number, log.cachedName) }, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.AutoMirrored.Filled.Message, contentDescription = null, modifier = Modifier.size(16.dp))
+                            FilledTonalButton(
+                                onClick = { onMessageNumber(log.number, log.cachedName) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Message, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("SMS")
+                                Text("SMS", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
-                            FilledTonalButton(onClick = { onCopyNumber(log.number) }, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            FilledTonalButton(
+                                onClick = { onCopyNumber(log.number) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Copy")
+                                Text("Copy", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
+                            FilledTonalButton(
+                                onClick = { onDeleteCallLog(log.id) },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                ),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f).testTag("delete_call_log_${log.id}")
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Delete", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -174,7 +210,7 @@ fun RecentsListView(
                 OutlinedButton(
                     onClick = onLoadOlder,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("load_older_recents_button")
-                ) { Text("Load Older Call History") }
+                ) { Text("Load Older Call History", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
             }
         }
     }
@@ -189,14 +225,20 @@ fun ContactsListView(
     onSearchQueryChange: (String) -> Unit,
     onCallNumber: (String) -> Unit,
     onMessageNumber: (String, String?) -> Unit,
+    onMutateContact: (ControlPacket.RemoteContactMutationCommand) -> Unit = {},
     onSyncContacts: () -> Unit,
     onLoadOlder: () -> Unit
 ) {
+    var editingContact by remember { mutableStateOf<SyncedContactEntry?>(null) }
+    var showContactEditor by remember { mutableStateOf(false) }
+
     val filteredContacts = remember(contacts, searchQuery) {
         val sorted = contacts.sortedBy { c -> c.displayName.lowercase(Locale.getDefault()) }
         if (searchQuery.isBlank()) sorted
         else sorted.filter { c ->
-            c.displayName.contains(searchQuery, ignoreCase = true) || c.phoneNumber.contains(searchQuery)
+            c.displayName.contains(searchQuery, ignoreCase = true) ||
+                c.phoneNumber.contains(searchQuery) ||
+                c.organization?.contains(searchQuery, ignoreCase = true) == true
         }
     }
 
@@ -216,13 +258,36 @@ fun ContactsListView(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        CompactSearchBar(
-            query = searchQuery,
-            onQueryChange = onSearchQueryChange,
-            placeholder = "Search contacts...",
-            testTag = "contacts_search_input",
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CompactSearchBar(
+                query = searchQuery,
+                onQueryChange = onSearchQueryChange,
+                placeholder = "Search contacts...",
+                testTag = "contacts_search_input",
+                modifier = Modifier.weight(1f)
+            )
+            FilledTonalButton(
+                onClick = {
+                    editingContact = null
+                    showContactEditor = true
+                },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .height(42.dp)
+                    .testTag("create_remote_contact_button")
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("New", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
+        }
 
         if (filteredContacts.isEmpty()) {
             EmptyCommsPlaceholder(
@@ -241,8 +306,24 @@ fun ContactsListView(
             ) {
                 items(filteredContacts, key = { it.contactId }) { contact ->
                     val initial = contact.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
+                    val subtitleLine = buildString {
+                        append(contact.phoneNumber)
+                        if (!contact.organization.isNullOrBlank()) {
+                            append(" · ")
+                            append(contact.organization)
+                        } else if (contact.emails.isNotEmpty()) {
+                            append(" · ")
+                            append(contact.emails.first())
+                        }
+                    }
                     Card(
-                        modifier = Modifier.fillMaxWidth().testTag("contact_${contact.contactId}"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                editingContact = contact
+                                showContactEditor = true
+                            }
+                            .testTag("contact_${contact.contactId}"),
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                     ) {
@@ -258,12 +339,46 @@ fun ContactsListView(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(text = contact.displayName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(text = contact.phoneNumber, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = contact.displayName,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (contact.isStarred) {
+                                            Icon(
+                                                imageVector = Icons.Default.Star,
+                                                contentDescription = "Starred",
+                                                tint = MaterialTheme.colorScheme.tertiary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = subtitleLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                IconButton(
+                                    onClick = {
+                                        editingContact = contact
+                                        showContactEditor = true
+                                    },
+                                    modifier = Modifier.testTag("edit_contact_${contact.contactId}")
+                                ) {
+                                    Icon(Icons.Default.Edit, contentDescription = "Edit ${contact.displayName}", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                                }
                                 IconButton(onClick = { onMessageNumber(contact.phoneNumber, contact.displayName) }) {
                                     Icon(Icons.AutoMirrored.Filled.Message, contentDescription = "SMS ${contact.displayName}", tint = MaterialTheme.colorScheme.primary)
                                 }
@@ -278,12 +393,23 @@ fun ContactsListView(
                 if (hasMore) {
                     item {
                         OutlinedButton(onClick = onLoadOlder, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("load_older_contacts_button")) {
-                            Text("Load Older Contacts")
+                            Text("Load Older Contacts", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showContactEditor) {
+        MinimalContactEditorDialog(
+            initialContact = editingContact,
+            onDismiss = { showContactEditor = false },
+            onSubmitMutation = { cmd ->
+                onMutateContact(cmd)
+                showContactEditor = false
+            }
+        )
     }
 }
 

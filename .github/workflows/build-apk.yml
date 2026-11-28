@@ -50,7 +50,6 @@ jobs:
             echo "KEY_PASSWORD=${SECRET_KEY_PASS:-$SECRET_STORE_PASS}" >> "$GITHUB_ENV"
           elif [ -f "release-key.jks" ]; then
             echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/release-key.jks" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
             echo "KEY_ALIAS=key0" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=SyncBridgeRelease2026" >> "$GITHUB_ENV"
           else

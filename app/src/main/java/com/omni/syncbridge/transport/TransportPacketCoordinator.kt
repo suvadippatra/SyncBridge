@@ -401,6 +401,8 @@ class TransportPacketCoordinator(
             is ControlPacket.SendSmsCommand -> router.personalDataSyncManager.handleIncomingSendSmsCommand(rawPacket)
             is ControlPacket.DataSyncRequest -> router.personalDataSyncManager.handleDataSyncRequest(rawPacket)
             is ControlPacket.DeltaSyncRequestPacket -> router.personalDataSyncManager.handleDeltaSyncRequest(rawPacket)
+            is ControlPacket.RemoteContactMutationCommand -> router.personalDataSyncManager.handleRemoteContactMutationCommand(rawPacket)
+            is ControlPacket.RemoteCallLogDeleteCommand -> router.personalDataSyncManager.handleRemoteCallLogDeleteCommand(rawPacket)
             is ControlPacket.MirroredNotificationPacket -> {
                 val fallbackSource = peerKey.takeUnless {
                     it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)

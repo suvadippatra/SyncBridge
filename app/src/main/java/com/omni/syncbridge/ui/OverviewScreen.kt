@@ -350,13 +350,15 @@ fun OverviewScreen(
                 }
             }
 
-            // Recharts-inspired Real-Time Throughput & Latency Visual Connection Dashboard
-            item {
-                RechartsConnectionDashboardCard(
-                    telemetry = uiState.networkTelemetry,
-                    compactMode = false,
-                    modifier = Modifier.fillMaxWidth()
-                )
+            // Session Throughput & Latency card: NEVER shown when disconnected; respects Settings toggle
+            if (connectedMergedDevices.isNotEmpty() && uiState.showDeviceLatencyTelemetry) {
+                item {
+                    RechartsConnectionDashboardCard(
+                        telemetry = uiState.networkTelemetry,
+                        compactMode = false,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             // Section 1: Connected Devices (Emerges from top to bottom ONLY when at least 1 device is connected)

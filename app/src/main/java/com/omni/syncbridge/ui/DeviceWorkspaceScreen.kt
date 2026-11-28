@@ -20,14 +20,24 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.media3.exoplayer.ExoPlayer
 import com.omni.syncbridge.*
 import com.omni.syncbridge.data.NotificationFilterMode
+import com.omni.syncbridge.files.MediaBucketFilter
+import com.omni.syncbridge.transport.NetworkTelemetryDashboardState
 import com.omni.syncbridge.ui.comms.CommsWorkspaceMode
+import com.omni.syncbridge.ui.components.RechartsConnectionDashboardCard
 import com.omni.syncbridge.ui.onboarding.PreConnectScope
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun DeviceWorkspaceScreen(
@@ -62,10 +72,13 @@ fun DeviceWorkspaceScreen(
     onSyncSmsThreads: () -> Unit,
     onLoadOlderCommsPage: (DataSyncScope) -> Unit,
     onCopyOtp: (String) -> Unit,
+    onMutateContact: (ControlPacket.RemoteContactMutationCommand) -> Unit = {},
+    onDeleteCallLog: (Long) -> Unit = {},
     onSelectSimSlotIndex: (Int) -> Unit = {},
     onRefreshDirectory: () -> Unit,
     onOpenDirectory: (String) -> Unit,
     onNavigateUp: () -> Unit,
+    onSelectBucketFilter: (MediaBucketFilter) -> Unit = {},
     onPlayStreamEntry: (RemoteFileEntry) -> Unit,
     onCloseStreamEntry: () -> Unit,
     onDownloadEntry: (RemoteFileEntry) -> Unit,
@@ -99,11 +112,41 @@ fun DeviceWorkspaceScreen(
     isPeerSecurityVerified: Boolean = false,
     onOpenSecurityVerification: () -> Unit = {},
     onOpenRemoteScreenDialog: () -> Unit = {},
-    onOpenPxsDesktopStudio: () -> Unit = {}
+    onOpenPxsDesktopStudio: () -> Unit = {},
+    onSendRemoteInputJson: (String) -> Unit = {},
+    showDeviceLatencyTelemetry: Boolean = false,
+    networkTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState()
 ) {
     // 0 = Notifications, 1 = Calls, 2 = SMS, 3 = Files
     var selectedSubTab by remember { mutableIntStateOf(0) }
     var showDeviceSettings by remember { mutableStateOf(false) }
+    var showInlineLatencyChart by remember { mutableStateOf(false) }
+
+    val effectivePeerLatencyMs = remember(peer?.rttMs, networkTelemetry.currentLatencyMs) {
+        val peerRtt = peer?.rttMs?.toInt() ?: 0
+        if (peerRtt > 0) peerRtt else networkTelemetry.currentLatencyMs
+    }
+    val peerScopedTelemetry = remember(networkTelemetry, peer, effectivePeerLatencyMs) {
+        if (peer == null) {
+            networkTelemetry
+        } else {
+            val transportName = when (peer.activeTransport) {
+                TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
+                TransportType.HOTSPOT_AP -> "Hotspot AP"
+                TransportType.LAN_MDNS -> "LAN Wi-Fi"
+                TransportType.BLUETOOTH_RFCOMM -> "Bluetooth"
+                else -> networkTelemetry.activeProtocolLabel
+            }
+            networkTelemetry.copy(
+                currentLatencyMs = effectivePeerLatencyMs,
+                activeProtocolLabel = if (networkTelemetry.isWebSocketSessionActive) {
+                    networkTelemetry.activeProtocolLabel
+                } else {
+                    transportName
+                }
+            )
+        }
+    }
 
     val hasSimCard = peer?.hasSimCard ?: savedPeer?.hasSimCard ?: true
     val peerSdkVersion: Int? = peer?.takeIf { it.hasLiveTelemetry }?.capabilities?.androidSdkVersion?.takeIf { it > 0 }
@@ -160,7 +203,9 @@ fun DeviceWorkspaceScreen(
                 isPeerSecurityVerified = isPeerSecurityVerified,
                 onOpenSecurityVerification = onOpenSecurityVerification,
                 onOpenRemoteScreenDialog = onOpenRemoteScreenDialog,
-                onOpenPxsDesktopStudio = onOpenPxsDesktopStudio
+                onOpenPxsDesktopStudio = onOpenPxsDesktopStudio,
+                showDeviceLatencyTelemetry = showDeviceLatencyTelemetry,
+                effectiveLatencyMs = effectivePeerLatencyMs
             )
         },
         bottomBar = {
@@ -186,7 +231,7 @@ fun DeviceWorkspaceScreen(
                                 Icon(Icons.Default.Notifications, contentDescription = "Notifications")
                             }
                         },
-                        label = { Text("Notifications", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = { Text("Notifications", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                         modifier = Modifier.testTag("workspace_tab_notifs")
                     )
 
@@ -201,7 +246,7 @@ fun DeviceWorkspaceScreen(
                             },
                             icon = { Icon(Icons.Default.Phone, contentDescription = "Calls") },
                             label = {
-                                Text("Calls", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Calls", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             },
                             modifier = Modifier.testTag("workspace_tab_calls")
                         )
@@ -215,7 +260,7 @@ fun DeviceWorkspaceScreen(
                             },
                             icon = { Icon(Icons.Default.Sms, contentDescription = "SMS") },
                             label = {
-                                Text("SMS & OTP", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("SMS & OTP", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             },
                             modifier = Modifier.testTag("workspace_tab_sms")
                         )
@@ -229,7 +274,7 @@ fun DeviceWorkspaceScreen(
                             }
                         },
                         icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
-                        label = { Text("Files", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = { Text("Files", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                         modifier = Modifier.testTag("workspace_tab_files")
                     )
                 }
@@ -253,6 +298,8 @@ fun DeviceWorkspaceScreen(
                     hotspotState = hotspotState,
                     allowHotspotPasswordSharing = allowHotspotPasswordSharing,
                     allowReceiverStudioBroadcast = allowReceiverStudioBroadcast,
+                    showDeviceLatencyTelemetry = showDeviceLatencyTelemetry,
+                    peerTelemetry = peerScopedTelemetry,
                     onConnectBluetooth = onConnectBluetooth,
                     onEscalateWifiDirect = onEscalateWifiDirect,
                     onEscalateHotspot = onEscalateHotspot,
@@ -265,10 +312,27 @@ fun DeviceWorkspaceScreen(
                     onRenamePeer = onRenamePeer,
                     onDisconnectKeepSaved = onDisconnectKeepSaved,
                     onRemovePeerPermanently = onRemovePeerPermanently,
-                    onSetTopologyMode = onSetTopologyMode
+                    onSetTopologyMode = onSetTopologyMode,
+                    onSendRemoteInputJson = onSendRemoteInputJson
                 )
             } else {
-                when (selectedSubTab) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (showDeviceLatencyTelemetry && peer != null) {
+                        DeviceLatencyTelemetryStrip(
+                            telemetry = peerScopedTelemetry,
+                            expanded = showInlineLatencyChart,
+                            onToggleExpand = { showInlineLatencyChart = !showInlineLatencyChart },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        when (selectedSubTab) {
                     0 -> GatheredDeviceNotificationsView(
                         notifications = mirroredNotifications,
                         hostFilterMode = hostFilterMode,
@@ -293,6 +357,8 @@ fun DeviceWorkspaceScreen(
                         onSyncSmsThreads = onSyncSmsThreads,
                         onLoadOlderPage = onLoadOlderCommsPage,
                         onCopyOtp = onCopyOtp,
+                        onMutateContact = onMutateContact,
+                        onDeleteCallLog = onDeleteCallLog,
                         simSlotLabels = simSlotLabels,
                         selectedSimSlotIndex = selectedSimSlotIndex,
                         onSelectSimSlotIndex = onSelectSimSlotIndex,
@@ -316,6 +382,8 @@ fun DeviceWorkspaceScreen(
                         onSyncSmsThreads = onSyncSmsThreads,
                         onLoadOlderPage = onLoadOlderCommsPage,
                         onCopyOtp = onCopyOtp,
+                        onMutateContact = onMutateContact,
+                        onDeleteCallLog = onDeleteCallLog,
                         simSlotLabels = simSlotLabels,
                         selectedSimSlotIndex = selectedSimSlotIndex,
                         onSelectSimSlotIndex = onSelectSimSlotIndex
@@ -329,6 +397,7 @@ fun DeviceWorkspaceScreen(
                         onRefreshDirectory = onRefreshDirectory,
                         onOpenDirectory = onOpenDirectory,
                         onNavigateUp = onNavigateUp,
+                        onSelectBucketFilter = onSelectBucketFilter,
                         onPlayStreamEntry = onPlayStreamEntry,
                         onCloseStreamEntry = onCloseStreamEntry,
                         onDownloadEntry = onDownloadEntry,
@@ -341,6 +410,8 @@ fun DeviceWorkspaceScreen(
                         onCancelOrRemoveTransfer = onCancelOrRemoveTransfer,
                         onClearCompletedTransfers = onClearCompletedTransfers
                     )
+                        }
+                    }
                 }
             }
         }
@@ -367,7 +438,9 @@ private fun PersistentDeviceTopHeader(
     isPeerSecurityVerified: Boolean = false,
     onOpenSecurityVerification: () -> Unit = {},
     onOpenRemoteScreenDialog: () -> Unit = {},
-    onOpenPxsDesktopStudio: () -> Unit = {}
+    onOpenPxsDesktopStudio: () -> Unit = {},
+    showDeviceLatencyTelemetry: Boolean = false,
+    effectiveLatencyMs: Int = 0
 ) {
     val isWalkieActiveHere = walkieTalkieState.isActive &&
         (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
@@ -465,6 +538,25 @@ private fun PersistentDeviceTopHeader(
                             }
                             TelemetryBadge(linkLabel)
 
+                            if (showDeviceLatencyTelemetry) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.testTag("device_header_latency_badge")
+                                ) {
+                                    Text(
+                                        text = "${effectiveLatencyMs} ms",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+
                             if (peer.hasLiveTelemetry) {
                                 if (hasSimCard) {
                                     TelemetryBadge("SIM ${peer.cellularSignalBars}/4")
@@ -488,9 +580,9 @@ private fun PersistentDeviceTopHeader(
                                     TelemetryBadge(String.format(Locale.US, "🌡 %.0f°C", peer.tempCelsius))
                                 }
 
-                                if (isLegacyAndroid8Or9 && peerSdkVersion != null) {
-                                    TelemetryBadge("Android ${if (peerSdkVersion <= 27) "8" else "9"}")
-                                }
+                                EncryptedEngineBadge(capabilities = peer.capabilities)
+                            } else {
+                                EncryptedEngineBadge(capabilities = peer.capabilities)
                             }
                         }
                     }
@@ -647,6 +739,95 @@ private fun TelemetryBadge(text: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
+    }
+}
+
+@Composable
+private fun DeviceLatencyTelemetryStrip(
+    telemetry: NetworkTelemetryDashboardState,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val qualityColor = when {
+        telemetry.currentLatencyMs <= 0 -> MaterialTheme.colorScheme.outline
+        telemetry.currentLatencyMs < 30 -> Color(0xFF22C55E)
+        telemetry.currentLatencyMs < 85 -> Color(0xFFF59E0B)
+        else -> MaterialTheme.colorScheme.error
+    }
+    val speedLabel = if (telemetry.currentThroughputMbps >= 1f) {
+        String.format(Locale.US, "%.2f Mbps", telemetry.currentThroughputMbps)
+    } else {
+        "${(telemetry.currentThroughputMbps * 1000f).roundToInt()} kbps"
+    }
+
+    Column(
+        modifier = modifier.testTag("device_latency_telemetry_strip"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable(onClick = onToggleExpand)
+                .testTag("device_latency_strip_toggle")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(qualityColor)
+                    )
+                    Text(
+                        text = "${telemetry.currentLatencyMs} ms",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = "· ±${telemetry.currentJitterMs} ms · $speedLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Hide Chart" else "Show Chart",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            RechartsConnectionDashboardCard(
+                telemetry = telemetry,
+                compactMode = true,
+                title = "Link Latency & Speed",
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
 
@@ -883,6 +1064,8 @@ private fun PerDeviceSettingsPage(
     hotspotState: HotspotWakeState,
     allowHotspotPasswordSharing: Boolean,
     allowReceiverStudioBroadcast: Boolean,
+    showDeviceLatencyTelemetry: Boolean = false,
+    peerTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState(),
     onConnectBluetooth: () -> Unit,
     onEscalateWifiDirect: () -> Unit,
     onEscalateHotspot: (HotspotBand) -> Unit,
@@ -895,7 +1078,8 @@ private fun PerDeviceSettingsPage(
     onRenamePeer: (String) -> Unit,
     onDisconnectKeepSaved: () -> Unit,
     onRemovePeerPermanently: () -> Unit,
-    onSetTopologyMode: (TopologyMode) -> Unit = {}
+    onSetTopologyMode: (TopologyMode) -> Unit = {},
+    onSendRemoteInputJson: (String) -> Unit = {}
 ) {
     var btEnabledWhileWifi by remember(health.isBluetoothPausedOnHotspot) {
         mutableStateOf(!health.isBluetoothPausedOnHotspot)
@@ -927,6 +1111,16 @@ private fun PerDeviceSettingsPage(
             .testTag("per_device_settings_screen"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Per-Device Link Latency & Throughput Dashboard (only when enabled in Settings)
+        if (showDeviceLatencyTelemetry && peer != null) {
+            RechartsConnectionDashboardCard(
+                telemetry = peerTelemetry,
+                compactMode = true,
+                title = "Link Latency & Speed",
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
         // Connection & Link Mode
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
@@ -1220,6 +1414,13 @@ private fun PerDeviceSettingsPage(
                     )
                 }
             }
+        }
+
+        if (peer != null) {
+            ContinuousRemoteTouchPad(
+                engineMode = peer.capabilities.resolvedEngineMode,
+                onSendRemoteInputJson = onSendRemoteInputJson
+            )
         }
 
         // Device Identity & Actions

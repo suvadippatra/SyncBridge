@@ -129,6 +129,7 @@ data class SyncBridgeUiState(
     val offlineMesh: com.omni.syncbridge.mesh.OfflineMeshUiState =
         com.omni.syncbridge.mesh.OfflineMeshUiState(),
     val securityDialogPeerId: String? = null,
+    val showDeviceLatencyTelemetry: Boolean = false,
     val networkTelemetry: com.omni.syncbridge.transport.NetworkTelemetryDashboardState =
         com.omni.syncbridge.transport.NetworkTelemetryDashboardState()
 )
@@ -322,7 +323,8 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             autoPlayOpenGroupAudio = settingsStore.autoPlayOpenGroupAudio.value,
             localSpeakerMonitorEnabled = settingsStore.localSpeakerMonitorEnabled.value,
             backgroundAutoReconnectDefault = settingsStore.backgroundAutoReconnectDefault.value,
-            wakeOnDemandCommandsEnabled = settingsStore.wakeOnDemandCommandsEnabled.value
+            wakeOnDemandCommandsEnabled = settingsStore.wakeOnDemandCommandsEnabled.value,
+            showDeviceLatencyTelemetry = settingsStore.showDeviceLatencyTelemetry.value
         )
     )
     val uiState: StateFlow<SyncBridgeUiState> = _uiState.asStateFlow()
@@ -1024,6 +1026,25 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val port = if (peer != null && peer.httpStreamPort > 0) peer.httpStreamPort else activeFileServer().getListeningPort()
         workspaceController.openDirectory(peerId, host, port, path)
     }
+    fun selectBucketFilterForPeer(peerId: String, filter: com.omni.syncbridge.files.MediaBucketFilter) {
+        val peer = _connectedPeers.value.firstOrNull { it.deviceId == peerId }
+        val host = peer?.ipAddress ?: _uiState.value.fileExplorer.selectedPeerHost
+        val port = if (peer != null && peer.httpStreamPort > 0) peer.httpStreamPort else activeFileServer().getListeningPort()
+        workspaceController.selectBucketFilter(peerId, host, port, filter)
+    }
+    fun mutateContactForPeer(peerId: String, cmd: ControlPacket.RemoteContactMutationCommand) {
+        workspaceController.mutateContact(peerId, cmd)
+    }
+    fun deleteCallLogForPeer(peerId: String, callLogId: Long) {
+        workspaceController.deleteCallLogs(peerId, listOf(callLogId))
+    }
+    fun sendRemoteInputJsonForPeer(peerId: String, commandJson: String) {
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        router?.sendPacket(
+            ControlPacket.RemoteInputCommandPacket(commandJson = commandJson),
+            targetDeviceId = peerId.takeIf { it.isNotBlank() }
+        )
+    }
     fun downloadEntryForPeer(peerId: String, entry: RemoteFileEntry, dest: File? = null) {
         val peer = _connectedPeers.value.firstOrNull { it.deviceId == peerId }
         val host = peer?.ipAddress ?: _uiState.value.fileExplorer.selectedPeerHost
@@ -1581,6 +1602,10 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun toggleRemoteBackpackMode(peerId: String, enable: Boolean) { (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(ControlPacket.ModeToggleCommand(targetDeviceId = peerId, enableBackpackMode = enable), targetDeviceId = peerId) }
     fun setPauseForBankingAppsEnabled(e: Boolean) { settingsStore.setPauseForBankingAppsEnabled(e); BankingAppPauseGuard.setEnabled(e); _uiState.update { it.copy(pauseForBankingAppsEnabled = e) } }
     fun setDeveloperDiagnosticsEnabled(e: Boolean) { settingsStore.setDeveloperDiagnosticsEnabled(e); _uiState.update { it.copy(developerDiagnosticsEnabled = e) } }
+    fun setShowDeviceLatencyTelemetry(enabled: Boolean) {
+        settingsStore.setShowDeviceLatencyTelemetry(enabled)
+        _uiState.update { it.copy(showDeviceLatencyTelemetry = enabled) }
+    }
     fun setDismissedPreFlightBanner(d: Boolean) { settingsStore.setDismissedPreFlightBanner(d); _uiState.update { it.copy(dismissedPreFlightBanner = d) } }
     fun togglePowerModule(moduleKey: String, enabled: Boolean) {
         activePowerManager().updateModules(

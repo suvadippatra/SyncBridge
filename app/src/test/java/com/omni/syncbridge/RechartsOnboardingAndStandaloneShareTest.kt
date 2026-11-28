@@ -211,4 +211,130 @@ class RechartsOnboardingAndStandaloneShareTest {
             ftpServer.stopServer()
         }
     }
+
+    @Test
+    fun `devices tab never shows session throughput and latency card when no peer is connected`() {
+        val localNode = PeerDeviceState(
+            deviceId = "local-1",
+            deviceName = "Pixel 9",
+            batteryPct = 88,
+            tempCelsius = 31.0f,
+            isCharging = false,
+            isBackpackMode = false,
+            activeTransport = TransportType.NONE
+        )
+        val uiState = com.omni.syncbridge.ui.SyncBridgeUiState(
+            localNode = localNode,
+            showDeviceLatencyTelemetry = true
+        )
+
+        composeRule.setContent {
+            SyncBridgeTheme(themeMode = AppThemeMode.NIGHT, fontPreset = AppFontPreset.NORMAL) {
+                com.omni.syncbridge.ui.OverviewScreen(
+                    uiState = uiState,
+                    connectedPeers = emptyList(),
+                    onTriggerPeerScan = {},
+                    onConnectBluetoothDevice = {},
+                    onDisconnectBluetoothDevice = {},
+                    onDismissPreFlightBanner = {},
+                    onOpenBatteryOptimizationSettings = {},
+                    onOpenHotspotSettings = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("recharts_connection_dashboard_card").assertDoesNotExist()
+        composeRule.onNodeWithText("No paired devices yet").assertIsDisplayed()
+    }
+
+    @Test
+    fun `device workspace shows per-device latency strip only when enabled in settings`() {
+        val peer = PeerDeviceState(
+            deviceId = "peer-42",
+            deviceName = "Galaxy Tab S9",
+            batteryPct = 84,
+            tempCelsius = 32.5f,
+            isCharging = false,
+            isBackpackMode = false,
+            activeTransport = TransportType.WIFI_DIRECT,
+            rttMs = 14L,
+            hasLiveTelemetry = true
+        )
+        val telemetry = NetworkTelemetryDashboardState(
+            currentThroughputMbps = 2.45f,
+            currentLatencyMs = 14,
+            currentJitterMs = 2,
+            activeProtocolLabel = "Wi-Fi Direct"
+        )
+        val enabledState = androidx.compose.runtime.mutableStateOf(false)
+
+        composeRule.setContent {
+            SyncBridgeTheme(themeMode = AppThemeMode.NIGHT, fontPreset = AppFontPreset.NORMAL) {
+                com.omni.syncbridge.ui.DeviceWorkspaceScreen(
+                    peerId = peer.deviceId,
+                    peer = peer,
+                    savedPeer = null,
+                    isHubRole = true,
+                    health = TransportHealthState(),
+                    hotspotState = HotspotWakeState(),
+                    allowHotspotPasswordSharing = false,
+                    callState = CallBridgeState(),
+                    personalData = PersonalDataUiState(),
+                    dismissedCommsCapabilityNotice = true,
+                    fileState = FileExplorerUiState(),
+                    peers = listOf(peer),
+                    exoPlayer = null,
+                    playbackProgressFraction = 0f,
+                    mirroredNotifications = emptyList(),
+                    hostFilterMode = com.omni.syncbridge.data.NotificationFilterMode.CHOOSE_APPS,
+                    onBack = {},
+                    onDismissCommsNotice = {},
+                    onDialNumber = { _, _ -> },
+                    onSendSms = { _, _, _, _ -> },
+                    onSelectSmsThread = { _, _ -> },
+                    onSyncContacts = {},
+                    onSyncCallHistory = {},
+                    onSyncSmsThreads = {},
+                    onLoadOlderCommsPage = {},
+                    onCopyOtp = {},
+                    onRefreshDirectory = {},
+                    onOpenDirectory = {},
+                    onNavigateUp = {},
+                    onPlayStreamEntry = {},
+                    onCloseStreamEntry = {},
+                    onDownloadEntry = {},
+                    onRequestUploadFile = {},
+                    onTriggerTransportElevation = {},
+                    onCastEntryToStudio = {},
+                    onDismissNotification = {},
+                    onReplyNotification = { _, _ -> },
+                    onConnectBluetooth = {},
+                    onEscalateWifiDirect = {},
+                    onEscalateHotspot = {},
+                    onAskHostHotspotPassword = {},
+                    onToggleBtOnHotspot = {},
+                    onToggleRemoteBackpackMode = {},
+                    onSetAllowHotspotPasswordSharing = {},
+                    onOpenSettingsForNotifApps = {},
+                    showDeviceLatencyTelemetry = enabledState.value,
+                    networkTelemetry = telemetry
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        // Hidden when disabled in settings
+        composeRule.onNodeWithTag("device_latency_telemetry_strip").assertDoesNotExist()
+        composeRule.onNodeWithTag("device_header_latency_badge").assertDoesNotExist()
+
+        // Enable in settings -> strip and badge appear, tapping strip expands the chart
+        composeRule.runOnIdle { enabledState.value = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("device_header_latency_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("device_latency_telemetry_strip").assertIsDisplayed()
+        composeRule.onNodeWithTag("device_latency_strip_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("recharts_connection_dashboard_card").assertIsDisplayed()
+    }
 }

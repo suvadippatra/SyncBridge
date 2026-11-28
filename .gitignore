@@ -68,6 +68,7 @@ lint-results*.html
 # Local Scratch, Metadata & Analysis Files
 .aistudio/
 public/
+reference/
 metadata.json
 planning.md
 implementation_plan.md

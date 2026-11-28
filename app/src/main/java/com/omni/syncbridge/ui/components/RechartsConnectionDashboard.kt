@@ -80,7 +80,8 @@ enum class RechartsSeriesFilter(val label: String) {
 fun RechartsConnectionDashboardCard(
     telemetry: NetworkTelemetryDashboardState,
     modifier: Modifier = Modifier,
-    compactMode: Boolean = false
+    compactMode: Boolean = false,
+    title: String = "Throughput & Latency"
 ) {
     var selectedFilter by remember { mutableStateOf(RechartsSeriesFilter.DUAL) }
     var inspectedIndex by remember { mutableIntStateOf(-1) }
@@ -115,7 +116,7 @@ fun RechartsConnectionDashboardCard(
             // Top Header Row: Title + Active Session Protocol Pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
@@ -138,10 +139,11 @@ fun RechartsConnectionDashboardCard(
                         }
                     }
                     Text(
-                        text = "Session Throughput & Latency",
+                        text = title,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -180,19 +182,20 @@ fun RechartsConnectionDashboardCard(
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
             }
 
-            // 3 Live Metric Tiles (Throughput, RTT Latency, Peak / Jitter)
+            // 3 Live Metric Tiles (Speed, Latency, Jitter) — concise labels that never break or clip
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 TelemetryMetricPill(
-                    title = "Throughput",
+                    title = "Speed",
                     value = formatThroughputLabel(activePoint?.totalMbps ?: telemetry.currentThroughputMbps),
                     accentColor = throughputColor,
                     modifier = Modifier
@@ -200,7 +203,7 @@ fun RechartsConnectionDashboardCard(
                         .testTag("recharts_metric_throughput")
                 )
                 TelemetryMetricPill(
-                    title = "RTT Latency",
+                    title = "Latency",
                     value = "${(activePoint?.latencyMs?.roundToInt() ?: telemetry.currentLatencyMs)} ms",
                     accentColor = latencyColor,
                     modifier = Modifier
@@ -208,10 +211,8 @@ fun RechartsConnectionDashboardCard(
                         .testTag("recharts_metric_latency")
                 )
                 TelemetryMetricPill(
-                    title = "Jitter / Peak",
-                    value = "±${(activePoint?.jitterMs?.roundToInt() ?: telemetry.currentJitterMs)}ms · ${
-                        String.format(Locale.US, "%.1fM", telemetry.peakThroughputMbps)
-                    }",
+                    title = "Jitter",
+                    value = "±${(activePoint?.jitterMs?.roundToInt() ?: telemetry.currentJitterMs)} ms",
                     accentColor = rxColor,
                     modifier = Modifier
                         .weight(1f)
@@ -422,47 +423,80 @@ fun RechartsConnectionDashboardCard(
                 }
             }
 
-            // Bottom Legend & Series Filter Row
+            // Full-Width Equal-Weight Segmented Series Filter Bar (eliminates vertical chip wrapping)
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RechartsSeriesFilter.entries.forEach { mode ->
+                        val selected = selectedFilter == mode
+                        Surface(
+                            shape = RoundedCornerShape(11.dp),
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                Color.Transparent
+                            },
+                            onClick = { selectedFilter = mode },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("recharts_filter_${mode.name.lowercase()}")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dedicated Bottom Legend & Peak Readout Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.Center
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LegendDotItem(color = throughputColor, label = "TX/RX Mbps")
-                    LegendDotItem(color = latencyColor, label = "RTT ms")
+                    LegendDotItem(color = throughputColor, label = "TX/RX")
+                    LegendDotItem(color = latencyColor, label = "Latency")
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RechartsSeriesFilter.entries.forEach { mode ->
-                        val selected = selectedFilter == mode
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerLow
-                            },
-                            onClick = { selectedFilter = mode },
-                            modifier = Modifier.testTag("recharts_filter_${mode.name.lowercase()}")
-                        ) {
-                            Text(
-                                text = mode.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                }
+                Text(
+                    text = "Peak ${String.format(Locale.US, "%.1f", telemetry.peakThroughputMbps)} Mbps",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
         }
     }
@@ -481,7 +515,7 @@ private fun TelemetryMetricPill(
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Row(
@@ -499,6 +533,7 @@ private fun TelemetryMetricPill(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -508,6 +543,7 @@ private fun TelemetryMetricPill(
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
         }
@@ -532,7 +568,9 @@ private fun LegendDotItem(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

@@ -88,6 +88,7 @@ import com.omni.syncbridge.FileExplorerUiState
 import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.RemoteFileEntry
 import com.omni.syncbridge.files.FileTransferRecord
+import com.omni.syncbridge.files.MediaBucketFilter
 import com.omni.syncbridge.files.QueuedTransferStatus
 import com.omni.syncbridge.files.TransferDirection
 import com.omni.syncbridge.ui.components.CompactSearchBar
@@ -126,7 +127,8 @@ fun FileExplorerScreen(
     onApproveIncomingTransfer: (String) -> Unit = {},
     onCancelOrRemoveTransfer: (String) -> Unit = {},
     onClearCompletedTransfers: () -> Unit = {},
-    onRequestHostStorageAccess: () -> Unit = onRefreshDirectory
+    onRequestHostStorageAccess: () -> Unit = onRefreshDirectory,
+    onSelectBucketFilter: (MediaBucketFilter) -> Unit = {}
 ) {
     var selectedOtherFileForDownload by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var isDraggingStreamSlider by remember { mutableStateOf(false) }
@@ -248,6 +250,14 @@ fun FileExplorerScreen(
                 onQueryChange = { searchQuery = it },
                 placeholder = "Search files...",
                 testTag = "files_search_input"
+            )
+        }
+
+        // 1A-2. Indexed MediaStore Bucket Filter Row (All Files, Images, Videos, Audio, Documents)
+        item {
+            MediaBucketFilterRow(
+                selectedFilter = fileState.activeBucketFilter,
+                onSelectFilter = onSelectBucketFilter
             )
         }
 
@@ -1042,9 +1052,14 @@ private fun GoogleFilesStyleEntryRow(
             }
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
-                    val encPath = URLEncoder.encode(entry.path, StandardCharsets.UTF_8.name())
                     val tokenParam = if (!sessionToken.isNullOrBlank()) "&token=$sessionToken" else ""
-                    val url = URL("http://$peerHost:$peerPort/api/thumbnail?path=$encPath$tokenParam")
+                    val url = if (entry.sealedThumbnailToken.isNotBlank()) {
+                        val encId = URLEncoder.encode(entry.sealedThumbnailToken, StandardCharsets.UTF_8.name())
+                        URL("http://$peerHost:$peerPort/api/resource?id=$encId$tokenParam")
+                    } else {
+                        val encPath = URLEncoder.encode(entry.path, StandardCharsets.UTF_8.name())
+                        URL("http://$peerHost:$peerPort/api/thumbnail?path=$encPath$tokenParam")
+                    }
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         connectTimeout = 3_500
                         readTimeout = 5_000
@@ -1141,7 +1156,15 @@ private fun GoogleFilesStyleEntryRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    if (!entry.isDirectory && entry.sizeBytes > 0L) {
+                    if (entry.isDirectory && entry.childCount > 0) {
+                        Text(
+                            text = "${entry.childCount} items",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    } else if (!entry.isDirectory && entry.sizeBytes > 0L) {
                         Text(
                             text = formatBytes(entry.sizeBytes),
                             style = MaterialTheme.typography.labelSmall,

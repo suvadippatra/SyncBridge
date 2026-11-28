@@ -48,9 +48,16 @@ enum class LinkRole {
     RESPONDER
 }
 
+enum class LinkCipherSuite(val wireTag: Byte) {
+    AES_256_GCM(0x01),
+    XCHACHA20_POLY1305(0x02)
+}
+
 /**
  * Authenticated Link-Layer frame encryption with monotonic 64-bit sequence counter & anti-replay window.
- * Wire format: `[8-byte big-endian seq][AEAD ciphertext + 16-byte tag]` using AES-256-GCM.
+ * Supports dual-cipher operation:
+ * - [LinkCipherSuite.XCHACHA20_POLY1305] (24-byte extended directional nonce + 32-byte key + 16-byte Poly1305 tag)
+ * - [LinkCipherSuite.AES_256_GCM] (12-byte directional nonce + 32-byte key + 16-byte GCM tag)
  *
  * Derives distinct directional 256-bit subkeys (`i2r` vs `r2i`) bound to [sessionSalt] AND enforces
  * distinct 4-byte directional nonce prefixes (`sendDirectionTag != recvDirectionTag`) so two peers
@@ -59,11 +66,14 @@ enum class LinkRole {
 class LinkSeal(
     masterKey: ByteArray,
     role: LinkRole,
-    sessionSalt: ByteArray = ByteArray(0)
+    sessionSalt: ByteArray = ByteArray(0),
+    val preferredCipher: LinkCipherSuite = LinkCipherSuite.AES_256_GCM
 ) {
     private val sendDirectionTag: Int = if (role == LinkRole.INITIATOR) TAG_INITIATOR_TO_RESPONDER else TAG_RESPONDER_TO_INITIATOR
     private val recvDirectionTag: Int = if (role == LinkRole.INITIATOR) TAG_RESPONDER_TO_INITIATOR else TAG_INITIATOR_TO_RESPONDER
 
+    private val sendKeyBytes: ByteArray
+    private val recvKeyBytes: ByteArray
     private val sendKeySpec: SecretKeySpec
     private val recvKeySpec: SecretKeySpec
 
@@ -88,15 +98,39 @@ class LinkSeal(
             length = 32
         )
         if (role == LinkRole.INITIATOR) {
-            sendKeySpec = SecretKeySpec(i2rKey, "AES")
-            recvKeySpec = SecretKeySpec(r2iKey, "AES")
+            sendKeyBytes = i2rKey
+            recvKeyBytes = r2iKey
         } else {
-            sendKeySpec = SecretKeySpec(r2iKey, "AES")
-            recvKeySpec = SecretKeySpec(i2rKey, "AES")
+            sendKeyBytes = r2iKey
+            recvKeyBytes = i2rKey
         }
+        sendKeySpec = SecretKeySpec(sendKeyBytes, "AES")
+        recvKeySpec = SecretKeySpec(recvKeyBytes, "AES")
     }
 
     fun seal(plaintext: ByteArray, associatedData: ByteArray = ByteArray(0)): ByteArray {
+        return if (preferredCipher == LinkCipherSuite.XCHACHA20_POLY1305) {
+            sealXChaCha20(plaintext, associatedData)
+        } else {
+            sealAesGcm(plaintext, associatedData)
+        }
+    }
+
+    fun sealXChaCha20(plaintext: ByteArray, associatedData: ByteArray = ByteArray(0)): ByteArray {
+        val seq = txSeq.getAndIncrement()
+        if (seq < 0L || seq == Long.MAX_VALUE) {
+            throw GeneralSecurityException("LinkSeal sequence counter exhausted; rekey required")
+        }
+        val nonce24 = buildExtendedNonce24(sendDirectionTag, seq)
+        val sealed = XChaCha20Poly1305Engine.sealWithNonce(sendKeyBytes, nonce24, plaintext, associatedData)
+        val out = ByteArray(1 + 8 + sealed.size)
+        out[0] = MAGIC_XCHACHA_FRAME
+        ByteBuffer.wrap(out, 1, 8).order(ByteOrder.BIG_ENDIAN).putLong(seq)
+        System.arraycopy(sealed, 0, out, 9, sealed.size)
+        return out
+    }
+
+    fun sealAesGcm(plaintext: ByteArray, associatedData: ByteArray = ByteArray(0)): ByteArray {
         val seq = txSeq.getAndIncrement()
         if (seq < 0L || seq == Long.MAX_VALUE) {
             throw GeneralSecurityException("LinkSeal sequence counter exhausted; rekey required")
@@ -114,7 +148,18 @@ class LinkSeal(
     }
 
     fun open(sealedFrame: ByteArray, associatedData: ByteArray = ByteArray(0)): ByteArray? {
-        if (sealedFrame.size <= 24) return null // 8B seq + 16B tag minimum
+        if (sealedFrame.size <= 24) return null
+        if (sealedFrame[0] == MAGIC_XCHACHA_FRAME && sealedFrame.size >= 1 + 8 + XChaCha20Poly1305Engine.OVERHEAD_BYTES) {
+            val seq = ByteBuffer.wrap(sealedFrame, 1, 8).order(ByteOrder.BIG_ENDIAN).long
+            if (seq >= 0L) {
+                val inner = sealedFrame.copyOfRange(9, sealedFrame.size)
+                val opened = XChaCha20Poly1305Engine.open(recvKeyBytes, inner, associatedData)
+                if (opened != null) {
+                    if (!replayWindow.checkAndMark(seq)) return null
+                    return opened
+                }
+            }
+        }
         val seq = ByteBuffer.wrap(sealedFrame, 0, 8).order(ByteOrder.BIG_ENDIAN).long
         if (seq < 0L) return null
         val ct = sealedFrame.copyOfRange(8, sealedFrame.size)
@@ -127,7 +172,6 @@ class LinkSeal(
         } catch (_: GeneralSecurityException) {
             return null
         }
-        // Only commit replay window after AEAD tag verification succeeds
         if (!replayWindow.checkAndMark(seq)) return null
         return plaintext
     }
@@ -139,9 +183,19 @@ class LinkSeal(
             .array()
     }
 
+    private fun buildExtendedNonce24(directionTag: Int, seq: Long): ByteArray {
+        return ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN)
+            .putInt(directionTag)
+            .putInt(directionTag xor 0x58434841)
+            .putLong(seq)
+            .putLong(seq.inv())
+            .array()
+    }
+
     companion object {
         private const val TAG_INITIATOR_TO_RESPONDER: Int = 0x49325231 // "I2R1"
         private const val TAG_RESPONDER_TO_INITIATOR: Int = 0x52324931 // "R2I1"
+        private const val MAGIC_XCHACHA_FRAME: Byte = 0x58 // 'X'
     }
 }
 

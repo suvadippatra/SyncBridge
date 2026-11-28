@@ -1,0 +1,403 @@
+package com.omni.syncbridge.files
+
+import android.content.ContentUris
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.ThumbnailUtils
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Log
+import android.util.Size
+import android.webkit.MimeTypeMap
+import com.omni.syncbridge.RemoteFileEntry
+import com.omni.syncbridge.security.ResourceKind
+import com.omni.syncbridge.security.ResourceTokenSealer
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+/**
+ * Categorized media bucket filter for remote and local file indexing.
+ */
+enum class MediaBucketFilter(val label: String) {
+    ALL("All Files"),
+    IMAGES("Images"),
+    VIDEOS("Videos"),
+    AUDIO("Audio"),
+    DOCUMENTS("Documents")
+}
+
+/**
+ * Indexed MediaStore Files & Buckets Engine with XChaCha20-Poly1305 ResourceTokenSealer.
+ * Supports Android 8.0/8.1 (SDK 26..27) and Android 9..15 (SDK 28..35).
+ */
+class OmniMediaStoreIndexEngine(
+    private val context: Context
+) {
+    companion object {
+        private const val TAG = "OmniMediaStoreEngine"
+        private val DOCUMENT_EXTENSIONS = setOf(
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+            "txt", "md", "csv", "json", "xml", "zip", "rar", "7z", "apk"
+        )
+    }
+
+    /**
+     * Returns a fast revision fingerprint of MediaStore + external storage so peers can skip
+     * redundant re-indexing when no media has changed.
+     */
+    fun getMediaStoreRevision(): String {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val version = MediaStore.getVersion(context)
+                val gen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    MediaStore.getGeneration(context, MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    0L
+                }
+                "$version:$gen"
+            } else {
+                // Android 8.0..9 (SDK 26..28) fallback revision stamp
+                val root = Environment.getExternalStorageDirectory()
+                "legacy:${root.lastModified()}:${root.freeSpace / (1024 * 1024)}"
+            }
+        }.getOrDefault("rev:0")
+    }
+
+    /**
+     * Lists directory entries enriched with batch child counts (for subfolders) and
+     * XChaCha20-Poly1305 sealed resource tokens for files and thumbnails.
+     */
+    fun listDirectoryWithChildCounts(
+        directoryPath: String,
+        bucketFilter: MediaBucketFilter = MediaBucketFilter.ALL,
+        sessionSecret: String = "syncbridge-default-resource-secret"
+    ): List<RemoteFileEntry> {
+        if (bucketFilter != MediaBucketFilter.ALL) {
+            return queryMediaBucketEntries(
+                bucketFilter = bucketFilter,
+                sessionSecret = sessionSecret,
+                limit = 220
+            )
+        }
+
+        val rootDir = Environment.getExternalStorageDirectory()
+        val resolvedDir = when {
+            directoryPath.isBlank() || directoryPath == "/" -> rootDir
+            directoryPath.startsWith(rootDir.absolutePath) -> File(directoryPath)
+            else -> File(rootDir, directoryPath.removePrefix("/"))
+        }
+
+        if (!resolvedDir.exists() || !resolvedDir.isDirectory) return emptyList()
+        val children = resolvedDir.listFiles().orEmpty()
+
+        return children
+            .sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() })
+            .map { file ->
+                val isDir = file.isDirectory
+                val mime = if (isDir) "inode/directory" else resolveMimeType(file)
+                val childCount = if (isDir) {
+                    runCatching { file.list()?.size ?: 0 }.getOrDefault(0)
+                } else {
+                    0
+                }
+                val sealedFileToken = ResourceTokenSealer.sealResource(
+                    sessionSecret = sessionSecret,
+                    kind = ResourceKind.FILE,
+                    targetPathOrUri = file.absolutePath,
+                    mimeType = mime
+                )
+                val isThumbCapable = !isDir && (mime.startsWith("image/") || mime.startsWith("video/"))
+                val sealedThumbToken = if (isThumbCapable) {
+                    ResourceTokenSealer.sealResource(
+                        sessionSecret = sessionSecret,
+                        kind = ResourceKind.THUMBNAIL,
+                        targetPathOrUri = file.absolutePath,
+                        mimeType = "image/jpeg"
+                    )
+                } else {
+                    ""
+                }
+
+                RemoteFileEntry(
+                    name = file.name,
+                    path = file.absolutePath,
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else file.length(),
+                    lastModified = file.lastModified(),
+                    mimeType = mime,
+                    childCount = childCount,
+                    bucketName = file.parentFile?.name ?: "Storage",
+                    sealedResourceToken = sealedFileToken,
+                    sealedThumbnailToken = sealedThumbToken
+                )
+            }
+    }
+
+    /**
+     * Queries indexed MediaStore buckets (IMAGES, VIDEOS, AUDIO, DOCUMENTS) across the entire device.
+     */
+    @Suppress("DEPRECATION")
+    fun queryMediaBucketEntries(
+        bucketFilter: MediaBucketFilter,
+        sessionSecret: String = "syncbridge-default-resource-secret",
+        limit: Int = 220
+    ): List<RemoteFileEntry> {
+        val entries = mutableListOf<RemoteFileEntry>()
+        val filesUri = MediaStore.Files.getContentUri("external")
+
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.DATA,
+            MediaStore.Files.FileColumns.SIZE,
+            MediaStore.Files.FileColumns.DATE_MODIFIED,
+            MediaStore.Files.FileColumns.MIME_TYPE,
+            MediaStore.Files.FileColumns.MEDIA_TYPE
+        )
+
+        val selection: String? = when (bucketFilter) {
+            MediaBucketFilter.IMAGES ->
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}"
+            MediaBucketFilter.VIDEOS ->
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO}"
+            MediaBucketFilter.AUDIO ->
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO}"
+            MediaBucketFilter.DOCUMENTS -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_DOCUMENT} OR " +
+                        "${MediaStore.Files.FileColumns.MIME_TYPE} LIKE 'application/%' OR " +
+                        "${MediaStore.Files.FileColumns.MIME_TYPE} LIKE 'text/%')"
+                } else {
+                    "(${MediaStore.Files.FileColumns.MIME_TYPE} LIKE 'application/%' OR " +
+                        "${MediaStore.Files.FileColumns.MIME_TYPE} LIKE 'text/%')"
+                }
+            }
+            MediaBucketFilter.ALL -> null
+        }
+
+        runCatching {
+            context.contentResolver.query(
+                filesUri,
+                projection,
+                selection,
+                null,
+                "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val dataIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                val dateIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                val mimeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+
+                var count = 0
+                while (cursor.moveToNext() && count < limit) {
+                    val dataPath = (if (dataIdx >= 0) cursor.getString(dataIdx) else null)?.trim().orEmpty()
+                    if (dataPath.isBlank()) continue
+                    val file = File(dataPath)
+                    if (!file.exists() || file.isDirectory) continue
+
+                    val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)?.takeIf { it.isNotBlank() }
+                        ?: file.name
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else file.length()
+                    val modifiedSec = if (dateIdx >= 0) cursor.getLong(dateIdx) else (file.lastModified() / 1000L)
+                    val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)?.takeIf { it.isNotBlank() }
+                        ?: resolveMimeType(file)
+
+                    if (bucketFilter == MediaBucketFilter.DOCUMENTS) {
+                        val ext = file.extension.lowercase()
+                        if (ext !in DOCUMENT_EXTENSIONS && !mime.startsWith("application/pdf") && !mime.startsWith("text/")) {
+                            continue
+                        }
+                    }
+
+                    val sealedFileToken = ResourceTokenSealer.sealResource(
+                        sessionSecret = sessionSecret,
+                        kind = ResourceKind.FILE,
+                        targetPathOrUri = file.absolutePath,
+                        mimeType = mime
+                    )
+                    val isThumbCapable = mime.startsWith("image/") || mime.startsWith("video/")
+                    val sealedThumbToken = if (isThumbCapable) {
+                        ResourceTokenSealer.sealResource(
+                            sessionSecret = sessionSecret,
+                            kind = ResourceKind.THUMBNAIL,
+                            targetPathOrUri = file.absolutePath,
+                            mimeType = "image/jpeg"
+                        )
+                    } else {
+                        ""
+                    }
+
+                    entries.add(
+                        RemoteFileEntry(
+                            name = name,
+                            path = file.absolutePath,
+                            isDirectory = false,
+                            sizeBytes = size,
+                            lastModified = modifiedSec * 1000L,
+                            mimeType = mime,
+                            childCount = 0,
+                            bucketName = file.parentFile?.name ?: bucketFilter.label,
+                            sealedResourceToken = sealedFileToken,
+                            sealedThumbnailToken = sealedThumbToken
+                        )
+                    )
+                    count++
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "queryMediaBucketEntries fallback to filesystem scan: ${it.message}")
+        }
+
+        // Fallback filesystem scan if MediaStore returned empty (e.g. emulator or unindexed volume)
+        if (entries.isEmpty()) {
+            val root = Environment.getExternalStorageDirectory()
+            scanBucketFromFilesystem(root, bucketFilter, sessionSecret, entries, maxDepth = 3, limit = limit)
+        }
+
+        return entries
+    }
+
+    private fun scanBucketFromFilesystem(
+        dir: File,
+        filter: MediaBucketFilter,
+        sessionSecret: String,
+        out: MutableList<RemoteFileEntry>,
+        maxDepth: Int,
+        limit: Int
+    ) {
+        if (maxDepth < 0 || out.size >= limit || !dir.exists() || !dir.isDirectory) return
+        val files = dir.listFiles() ?: return
+        for (file in files) {
+            if (out.size >= limit) return
+            if (file.name.startsWith(".")) continue
+            if (file.isDirectory) {
+                scanBucketFromFilesystem(file, filter, sessionSecret, out, maxDepth - 1, limit)
+            } else {
+                val mime = resolveMimeType(file)
+                val matches = when (filter) {
+                    MediaBucketFilter.ALL -> true
+                    MediaBucketFilter.IMAGES -> mime.startsWith("image/")
+                    MediaBucketFilter.VIDEOS -> mime.startsWith("video/")
+                    MediaBucketFilter.AUDIO -> mime.startsWith("audio/")
+                    MediaBucketFilter.DOCUMENTS -> file.extension.lowercase() in DOCUMENT_EXTENSIONS || mime.startsWith("text/")
+                }
+                if (matches) {
+                    val sealedFileToken = ResourceTokenSealer.sealResource(
+                        sessionSecret = sessionSecret,
+                        kind = ResourceKind.FILE,
+                        targetPathOrUri = file.absolutePath,
+                        mimeType = mime
+                    )
+                    val isThumb = mime.startsWith("image/") || mime.startsWith("video/")
+                    val sealedThumbToken = if (isThumb) {
+                        ResourceTokenSealer.sealResource(
+                            sessionSecret = sessionSecret,
+                            kind = ResourceKind.THUMBNAIL,
+                            targetPathOrUri = file.absolutePath,
+                            mimeType = "image/jpeg"
+                        )
+                    } else {
+                        ""
+                    }
+                    out.add(
+                        RemoteFileEntry(
+                            name = file.name,
+                            path = file.absolutePath,
+                            isDirectory = false,
+                            sizeBytes = file.length(),
+                            lastModified = file.lastModified(),
+                            mimeType = mime,
+                            childCount = 0,
+                            bucketName = file.parentFile?.name ?: filter.label,
+                            sealedResourceToken = sealedFileToken,
+                            sealedThumbnailToken = sealedThumbToken
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Generates a compressed JPEG thumbnail across Android 8.0..15 (SDK 26..35)
+     * for images and videos referenced either by file path or content:// URI.
+     */
+    @Suppress("DEPRECATION")
+    fun loadThumbnailJpegBytes(
+        pathOrUri: String,
+        maxDimension: Int = 256
+    ): ByteArray? {
+        return runCatching {
+            val bitmap: Bitmap? = if (pathOrUri.startsWith("content://")) {
+                val uri = Uri.parse(pathOrUri)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    context.contentResolver.loadThumbnail(uri, Size(maxDimension, maxDimension), null)
+                } else {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream)
+                    }
+                }
+            } else {
+                val file = File(pathOrUri)
+                if (!file.exists() || !file.isFile) return null
+                val mime = resolveMimeType(file)
+                if (mime.startsWith("video/")) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ThumbnailUtils.createVideoThumbnail(file, Size(maxDimension, maxDimension), null)
+                    } else {
+                        ThumbnailUtils.createVideoThumbnail(
+                            file.absolutePath,
+                            MediaStore.Video.Thumbnails.MINI_KIND
+                        )
+                    }
+                } else if (mime.startsWith("image/")) {
+                    decodeSampledBitmapFromFile(file, maxDimension, maxDimension)
+                } else {
+                    null
+                }
+            }
+
+            bitmap?.let { bmp ->
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                out.toByteArray()
+            }
+        }.onFailure {
+            Log.w(TAG, "loadThumbnailJpegBytes error for $pathOrUri: ${it.message}")
+        }.getOrNull()
+    }
+
+    private fun decodeSampledBitmapFromFile(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, options)
+        var inSampleSize = 1
+        if (options.outHeight > reqHeight || options.outWidth > reqWidth) {
+            val halfHeight = options.outHeight / 2
+            val halfWidth = options.outWidth / 2
+            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
+        return BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+    }
+
+    fun resolveMimeType(file: File): String {
+        val ext = file.extension.lowercase()
+        if (ext.isEmpty()) return "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            "mkv" -> "video/x-matroska"
+            "flac" -> "audio/flac"
+            "opus" -> "audio/opus"
+            "json" -> "application/json"
+            "md", "txt", "log" -> "text/plain"
+            "apk" -> "application/vnd.android.package-archive"
+            else -> "application/octet-stream"
+        }
+    }
+}

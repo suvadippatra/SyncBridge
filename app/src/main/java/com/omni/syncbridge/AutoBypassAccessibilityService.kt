@@ -12,6 +12,8 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.omni.syncbridge.remote.StreamTouchInjector
+import com.omni.syncbridge.remote.TouchEdgeGesture
 import com.omni.syncbridge.security.BankingAppPauseGuard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +52,11 @@ class AutoBypassAccessibilityService : AccessibilityService() {
             notificationTimeout = 80L
         }
         BankingAppPauseGuard.refreshInstalledPaymentPackages(applicationContext)
+        streamTouchInjector?.shutdown()
+        streamTouchInjector = StreamTouchInjector(this) {
+            val (w, h) = resolvePhysicalDisplaySize(this)
+            w.toInt().coerceAtLeast(1) to h.toInt().coerceAtLeast(1)
+        }
         activeInstance = this
         _isConnected.value = true
     }
@@ -113,6 +120,8 @@ class AutoBypassAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        streamTouchInjector?.shutdown()
+        streamTouchInjector = null
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -192,6 +201,9 @@ class AutoBypassAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         private var activeInstance: AutoBypassAccessibilityService? = null
+
+        @Volatile
+        private var streamTouchInjector: StreamTouchInjector? = null
 
         @Volatile
         private var pendingQuickSettingsHotspotToggle: Boolean = false
@@ -310,78 +322,50 @@ class AutoBypassAccessibilityService : AccessibilityService() {
                     service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
                 }
 
-                "touch" -> synchronized(gestureLock) {
+                "touch" -> {
                     val action = json.optString("action", "up").lowercase()
-                    val x = resolveX(json.optDouble("x", 0.5))
-                    val y = resolveY(json.optDouble("y", 0.5))
-                    val nowMs = System.currentTimeMillis()
-                    if (activeDragStroke != null && (nowMs - lastDragTimestampMs) > STALE_DRAG_STROKE_MS) {
-                        activeDragStroke = null
-                    }
-                    when (action) {
-                        "down" -> {
-                            val path = Path().apply { moveTo(x, y) }
-                            lastDragX = x
-                            lastDragY = y
-                            lastDragTimestampMs = nowMs
-                            val stroke = GestureDescription.StrokeDescription(path, 0L, 24L, true)
-                            activeDragStroke = stroke
-                            service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
-                        }
-                        "move" -> {
-                            val prev = activeDragStroke
-                            val startX = if (prev != null) lastDragX else x
-                            val startY = if (prev != null) lastDragY else y
-                            val path = Path().apply {
-                                moveTo(startX, startY)
-                                lineTo(x, y)
-                            }
-                            lastDragX = x
-                            lastDragY = y
-                            lastDragTimestampMs = nowMs
-                            val nextStroke = if (prev != null) {
-                                runCatching { prev.continueStroke(path, 0L, 20L, true) }.getOrNull()
-                            } else {
-                                GestureDescription.StrokeDescription(path, 0L, 20L, true)
-                            }
-                            activeDragStroke = nextStroke
-                            if (nextStroke != null) {
-                                service.dispatchGesture(GestureDescription.Builder().addStroke(nextStroke).build(), null, null)
-                            } else false
-                        }
-                        "up", "cancel" -> {
-                            val prev = activeDragStroke
-                            activeDragStroke = null
-                            lastDragTimestampMs = 0L
-                            val path = Path().apply {
-                                moveTo(if (prev != null) lastDragX else x, if (prev != null) lastDragY else y)
-                                lineTo(x, y)
-                            }
-                            val endStroke = if (prev != null) {
-                                runCatching { prev.continueStroke(path, 0L, 16L, false) }.getOrNull()
-                            } else {
-                                GestureDescription.StrokeDescription(path, 0L, 20L, false)
-                            }
-                            if (endStroke != null) {
-                                service.dispatchGesture(GestureDescription.Builder().addStroke(endStroke).build(), null, null)
-                            } else false
-                        }
-                        else -> false
+                    val rawX = json.optDouble("x", 0.5).toFloat()
+                    val rawY = json.optDouble("y", 0.5).toFloat()
+                    val injector = streamTouchInjector
+                    if (injector != null) {
+                        injector.onStreamTouchEvent(action, rawX, rawY)
+                        true
+                    } else {
+                        false
                     }
                 }
 
                 "swipe" -> {
-                    val x1 = resolveX(json.optDouble("x1", 0.5))
-                    val y1 = resolveY(json.optDouble("y1", 0.6))
-                    val x2 = resolveX(json.optDouble("x2", 0.5))
-                    val y2 = resolveY(json.optDouble("y2", 0.3))
+                    val rawX1 = json.optDouble("x1", 0.5).toFloat()
+                    val rawY1 = json.optDouble("y1", 0.6).toFloat()
+                    val rawX2 = json.optDouble("x2", 0.5).toFloat()
+                    val rawY2 = json.optDouble("y2", 0.3).toFloat()
                     val durationMs = json.optLong("durationMs", 240L).coerceIn(40L, 1500L)
-                    val path = Path().apply {
-                        moveTo(x1, y1)
-                        lineTo(x2, y2)
+                    val normX1 = if (rawX1 in 0f..1f) rawX1 else (rawX1 / screenW).coerceIn(0f, 1f)
+                    val normY1 = if (rawY1 in 0f..1f) rawY1 else (rawY1 / screenH).coerceIn(0f, 1f)
+                    val normX2 = if (rawX2 in 0f..1f) rawX2 else (rawX2 / screenW).coerceIn(0f, 1f)
+                    val normY2 = if (rawY2 in 0f..1f) rawY2 else (rawY2 / screenH).coerceIn(0f, 1f)
+                    val bezelAction = TouchEdgeGesture.classifyNormalizedEdgeSwipe(
+                        startX = normX1,
+                        startY = normY1,
+                        endX = normX2,
+                        endY = normY2,
+                        durationMs = durationMs
+                    )
+                    if (bezelAction != null) {
+                        service.performGlobalAction(bezelAction.globalActionId)
+                    } else {
+                        val x1 = resolveX(rawX1.toDouble())
+                        val y1 = resolveY(rawY1.toDouble())
+                        val x2 = resolveX(rawX2.toDouble())
+                        val y2 = resolveY(rawY2.toDouble())
+                        val path = Path().apply {
+                            moveTo(x1, y1)
+                            lineTo(x2, y2)
+                        }
+                        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+                        service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
                     }
-                    val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-                    service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
                 }
 
                 "scroll" -> {

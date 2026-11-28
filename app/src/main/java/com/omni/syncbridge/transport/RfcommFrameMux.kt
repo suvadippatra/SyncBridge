@@ -1,6 +1,7 @@
 package com.omni.syncbridge.transport
 
 import com.google.crypto.tink.subtle.X25519
+import com.omni.syncbridge.security.LinkCipherSuite
 import com.omni.syncbridge.security.LinkRole
 import com.omni.syncbridge.security.LinkSeal
 import java.io.DataInputStream
@@ -114,7 +115,8 @@ object RfcommFrameMux {
         val seal = LinkSeal(
             masterKey = masterKey,
             role = if (isInitiator) LinkRole.INITIATOR else LinkRole.RESPONDER,
-            sessionSalt = combinedSalt
+            sessionSalt = combinedSalt,
+            preferredCipher = LinkCipherSuite.XCHACHA20_POLY1305
         )
         return RfcommSessionChannel.MultiplexedEncrypted(
             input = DataInputStream(pushback),

@@ -172,10 +172,22 @@ object BridgeModuleKeys {
  */
 fun computeBtSignalPercent(rssi: Int): Int = ((rssi + 95) * 100 / 65).coerceIn(0, 100)
 
+@Serializable
+enum class RemoteEngineMode(val shortBadge: String) {
+    OMNI_ANDROID_9_PLUS("Omni9+"),
+    OREO_ADAPTIVE_8("Oreo8+")
+}
+
+@Serializable
+enum class ActiveEncryptionSuite(val shortBadge: String) {
+    XCHACHA20_POLY1305_MTLS("XChaCha20 • mTLS"),
+    AES_256_GCM_MTLS("AES-GCM • mTLS")
+}
+
 /**
  * Capability matrix exchanged between nodes in handshake and heartbeats.
- * Includes exact Android OS SDK version, dual-SIM slot names, and whether Host allows
- * connected Receiver devices to initiate Studio broadcasts.
+ * Includes exact Android OS SDK version, dual-SIM slot names, negotiated Omni9+/Oreo8+ engine mode,
+ * and active dual-layer encryption suite.
  */
 @Serializable
 data class PeerCapabilityMatrix(
@@ -195,8 +207,21 @@ data class PeerCapabilityMatrix(
     val supportsDualSim: Boolean = false,
     val simSlotLabels: List<String> = emptyList(),
     val certFingerprintSha256: String = "",
-    val protocolVersion: Int = 3
-)
+    val protocolVersion: Int = 3,
+    val remoteEngineMode: RemoteEngineMode = if (androidSdkVersion >= 28) {
+        RemoteEngineMode.OMNI_ANDROID_9_PLUS
+    } else {
+        RemoteEngineMode.OREO_ADAPTIVE_8
+    },
+    val encryptionSuite: ActiveEncryptionSuite = ActiveEncryptionSuite.XCHACHA20_POLY1305_MTLS
+) {
+    val resolvedEngineMode: RemoteEngineMode
+        get() = if (androidSdkVersion >= 28) {
+            RemoteEngineMode.OMNI_ANDROID_9_PLUS
+        } else {
+            RemoteEngineMode.OREO_ADAPTIVE_8
+        }
+}
 
 /**
  * Real-time telemetry and capability snapshot of a peer Android device in the SyncBridge mesh.
@@ -320,6 +345,15 @@ enum class AudioRouteTarget {
 }
 
 @Serializable
+data class MmsPartAttachment(
+    val partId: Long,
+    val contentType: String,
+    val fileName: String = "",
+    val textContent: String = "",
+    val sealedResourceToken: String = ""
+)
+
+@Serializable
 data class SmsMessageEntry(
     val messageId: Long,
     val sender: String,
@@ -327,7 +361,11 @@ data class SmsMessageEntry(
     val timestampMs: Long,
     val isOutgoing: Boolean,
     val isRead: Boolean = true,
-    val simSlotIndex: Int = -1
+    val simSlotIndex: Int = -1,
+    val isMms: Boolean = false,
+    val mmsSubject: String? = null,
+    val mmsAttachments: List<MmsPartAttachment> = emptyList(),
+    val deliveryState: String = "SENT"
 )
 
 @Serializable
@@ -338,7 +376,8 @@ data class SmsThreadSummary(
     val snippet: String,
     val lastTimestampMs: Long,
     val unreadCount: Int = 0,
-    val recentMessages: List<SmsMessageEntry> = emptyList()
+    val recentMessages: List<SmsMessageEntry> = emptyList(),
+    val hasMms: Boolean = false
 )
 
 @Serializable
@@ -356,7 +395,15 @@ data class SyncedContactEntry(
     val displayName: String,
     val phoneNumber: String,
     val photoUri: String? = null,
-    val thumbnailBase64: String? = null
+    val thumbnailBase64: String? = null,
+    val additionalPhones: List<String> = emptyList(),
+    val emails: List<String> = emptyList(),
+    val organization: String? = null,
+    val postalAddress: String? = null,
+    val notes: String? = null,
+    val websites: List<String> = emptyList(),
+    val isStarred: Boolean = false,
+    val sealedPhotoToken: String? = null
 )
 
 @Serializable
@@ -376,8 +423,17 @@ data class CallLogRecord(
     val callType: CallLogEntryType,
     val timestampMs: Long,
     val durationSec: Long,
-    val simSlotIndex: Int = -1
+    val simSlotIndex: Int = -1,
+    val phoneAccountId: String? = null,
+    val sealedPhotoToken: String? = null
 )
+
+@Serializable
+enum class ContactMutationOp {
+    CREATE,
+    UPDATE,
+    DELETE
+}
 
 @Serializable
 enum class DataSyncScope {
@@ -921,6 +977,29 @@ sealed interface ControlPacket {
     data class RemoteInputCommandPacket(
         val senderDeviceId: String = "",
         val commandJson: String
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("remote_contact_mutation")
+    data class RemoteContactMutationCommand(
+        val operation: ContactMutationOp,
+        val contactId: String = "",
+        val displayName: String,
+        val phoneNumber: String,
+        val additionalPhones: List<String> = emptyList(),
+        val email: String = "",
+        val organization: String = "",
+        val postalAddress: String = "",
+        val notes: String = "",
+        val isStarred: Boolean = false,
+        val requestId: String = "contact-${System.nanoTime()}"
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("remote_call_log_delete")
+    data class RemoteCallLogDeleteCommand(
+        val callIds: List<Long>,
+        val requestId: String = "call-del-${System.nanoTime()}"
     ) : ControlPacket
 }
 

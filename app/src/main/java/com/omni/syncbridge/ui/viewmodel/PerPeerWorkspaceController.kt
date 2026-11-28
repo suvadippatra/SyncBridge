@@ -404,6 +404,68 @@ class PerPeerWorkspaceController(
         }
     }
 
+    fun selectBucketFilter(peerId: String, peerHost: String?, peerPort: Int, filter: com.omni.syncbridge.files.MediaBucketFilter) {
+        val cleanId = peerId.trim()
+        updateWorkspace(cleanId) {
+            it.copy(
+                isLoading = true,
+                fileState = it.fileState.copy(isLoading = true, activeBucketFilter = filter)
+            )
+        }
+        if (peerHost.isNullOrBlank()) {
+            val reqPath = if (filter == com.omni.syncbridge.files.MediaBucketFilter.ALL) "" else "__BUCKET__:${filter.name}"
+            routerProvider()?.sendPacket(
+                ControlPacket.BtFileListPacket(requestPath = reqPath),
+                targetDeviceId = cleanId,
+                preferLowPowerBt = true
+            )
+            return
+        }
+        scope.launch {
+            fileServerProvider()?.fetchRemoteDirectory(
+                peerHost = peerHost,
+                peerPort = peerPort,
+                remotePath = if (filter == com.omni.syncbridge.files.MediaBucketFilter.ALL) "" else "",
+                bucketFilter = filter
+            )?.onSuccess { listing ->
+                onDirectoryListingUpdated(cleanId, listing, peerHost, peerPort)
+            }?.onFailure { err ->
+                updateWorkspace(cleanId) {
+                    it.copy(
+                        isLoading = false,
+                        statusNote = err.message ?: "Bucket browse failed",
+                        fileState = it.fileState.copy(isLoading = false, lastError = err.message)
+                    )
+                }
+            }
+        }
+    }
+
+    fun mutateContact(peerId: String, command: ControlPacket.RemoteContactMutationCommand) {
+        val cleanId = peerId.trim()
+        personalDataManagerProvider()?.let { mgr ->
+            mgr.setActivePeerId(cleanId)
+            mgr.sendOrExecuteContactMutation(command, isHubRole = false)
+            onPersonalDataUpdated(cleanId, mgr.state.value)
+        } ?: run {
+            routerProvider()?.sendPacket(command, targetDeviceId = cleanId)
+        }
+    }
+
+    fun deleteCallLogs(peerId: String, callIds: List<Long>) {
+        val cleanId = peerId.trim()
+        personalDataManagerProvider()?.let { mgr ->
+            mgr.setActivePeerId(cleanId)
+            mgr.sendOrExecuteCallLogDelete(callIds, isHubRole = false)
+            onPersonalDataUpdated(cleanId, mgr.state.value)
+        } ?: run {
+            routerProvider()?.sendPacket(
+                ControlPacket.RemoteCallLogDeleteCommand(callIds = callIds),
+                targetDeviceId = cleanId
+            )
+        }
+    }
+
     /**
      * Fixes Mismatch R3: When requesting contacts, call logs, or SMS inside a remote peer's
      * workspace (`peerId`), always request the remote peer's data (`isHubRole = false`) even

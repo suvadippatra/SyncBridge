@@ -151,6 +151,12 @@ class SyncBridgeSettingsStore(context: Context) {
     val developerDiagnosticsEnabled: StateFlow<Boolean> =
         _developerDiagnosticsEnabled.asStateFlow()
 
+    private val _showDeviceLatencyTelemetry = MutableStateFlow(
+        prefs.getBoolean(KEY_SHOW_DEVICE_LATENCY_TELEMETRY, false)
+    )
+    val showDeviceLatencyTelemetry: StateFlow<Boolean> =
+        _showDeviceLatencyTelemetry.asStateFlow()
+
     private val _themeMode = MutableStateFlow(readEnum(KEY_THEME_MODE, AppThemeMode.NIGHT))
     val themeMode: StateFlow<AppThemeMode> = _themeMode.asStateFlow()
 
@@ -644,6 +650,11 @@ class SyncBridgeSettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_BACKPACK_SPEAKER_FIREWALL_ENABLED, enabled).apply()
     }
 
+    fun setShowDeviceLatencyTelemetry(enabled: Boolean) {
+        _showDeviceLatencyTelemetry.value = enabled
+        prefs.edit().putBoolean(KEY_SHOW_DEVICE_LATENCY_TELEMETRY, enabled).apply()
+    }
+
     private fun readPowerModules(): PowerSavingModules = PowerSavingModules(
         isTruecallerScraperEnabled = prefs.getBoolean(KEY_MOD_TRUECALLER_SCRAPER, false),
         isSingleHeadphoneBypassEnabled = prefs.getBoolean(KEY_MOD_SINGLE_HEADPHONE_BYPASS, false)
@@ -714,6 +725,7 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_BACKGROUND_AUTO_RECONNECT_DEFAULT = "background_auto_reconnect_default"
         private const val KEY_WAKE_ON_DEMAND_COMMANDS_ENABLED = "wake_on_demand_commands_enabled"
         private const val KEY_SAVED_AUDIO_ACCESSORIES = "saved_audio_accessories_json"
+        private const val KEY_SHOW_DEVICE_LATENCY_TELEMETRY = "show_device_latency_telemetry"
 
         fun detectFormFactor(smallestScreenWidthDp: Int): DeviceFormFactor =
             if (smallestScreenWidthDp >= 600) DeviceFormFactor.TABLET else DeviceFormFactor.PHONE

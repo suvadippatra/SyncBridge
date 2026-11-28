@@ -26,6 +26,9 @@ import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.omni.syncbridge.telephony.OmniContactsAndCallsEngine
+import com.omni.syncbridge.telephony.OmniSmsMmsEngine
+import com.omni.syncbridge.telephony.SmsProviderObserver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -117,6 +120,18 @@ class PersonalDataSyncManager(
     private val sentViaSyncBridgeCache = mutableListOf<SentSmsCacheEntry>()
     private val perPeerSnapshots = mutableMapOf<String, PeerPersonalDataSnapshot>()
 
+    val omniSmsMmsEngine = OmniSmsMmsEngine(context.applicationContext)
+    val omniContactsAndCallsEngine = OmniContactsAndCallsEngine(context.applicationContext)
+
+    private val smsProviderObserver = SmsProviderObserver(
+        context = context.applicationContext,
+        debounceMillis = 500L
+    ) { changedUris ->
+        if (smsSyncEnabled && changedUris.isNotEmpty()) {
+            syncSmsThreadsToPeers()
+        }
+    }
+
     private var smsReceiverRegistered = false
 
     @Volatile
@@ -153,14 +168,17 @@ class PersonalDataSyncManager(
     fun start() {
         ensureOtpNotificationChannel()
         registerSmsReceiver()
+        smsProviderObserver.register()
     }
 
     fun stop() {
         unregisterSmsReceiver()
+        smsProviderObserver.unregister()
     }
 
     fun destroy() {
         stop()
+        smsProviderObserver.shutdown()
         scope.cancel()
     }
 
@@ -407,6 +425,11 @@ class PersonalDataSyncManager(
         includeThumbnails: Boolean = !isBluetoothOnlyProvider()
     ): List<SyncedContactEntry> {
         if (!hasPermission(Manifest.permission.READ_CONTACTS)) return emptyList()
+        val rich = omniContactsAndCallsEngine.loadRichContacts(
+            maxContacts = maxContacts.coerceAtMost(800),
+            includeThumbnails = includeThumbnails
+        )
+        if (rich.isNotEmpty()) return rich
 
         val projection = arrayOf(
             ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
@@ -457,6 +480,81 @@ class PersonalDataSyncManager(
             }
         }
         return deduped.values.toList()
+    }
+
+    /**
+     * Executes a Contact Create/Update/Delete locally (when SIM Host) or dispatches
+     * [ControlPacket.RemoteContactMutationCommand] to the remote SIM Host.
+     */
+    fun sendOrExecuteContactMutation(
+        command: ControlPacket.RemoteContactMutationCommand,
+        isHubRole: Boolean
+    ): Boolean {
+        return if (isHubRole && hasPermission(Manifest.permission.WRITE_CONTACTS)) {
+            handleRemoteContactMutationCommand(command)
+        } else {
+            val sent = onSendPacket(command)
+            if (sent) {
+                // Optimistically update local contacts state for snappy UI
+                val current = _state.value.contacts.toMutableList()
+                when (command.operation) {
+                    ContactMutationOp.CREATE -> {
+                        val newEntry = SyncedContactEntry(
+                            contactId = command.contactId.ifBlank { "remote-${System.currentTimeMillis()}" },
+                            displayName = command.displayName.trim(),
+                            phoneNumber = command.phoneNumber.trim(),
+                            additionalPhones = command.additionalPhones,
+                            emails = if (command.email.isNotBlank()) listOf(command.email.trim()) else emptyList(),
+                            organization = command.organization.takeIf { it.isNotBlank() },
+                            postalAddress = command.postalAddress.takeIf { it.isNotBlank() },
+                            notes = command.notes.takeIf { it.isNotBlank() },
+                            isStarred = command.isStarred
+                        )
+                        current.add(0, newEntry)
+                    }
+                    ContactMutationOp.UPDATE -> {
+                        val idx = current.indexOfFirst { it.contactId == command.contactId }
+                        val updatedEntry = SyncedContactEntry(
+                            contactId = command.contactId,
+                            displayName = command.displayName.trim(),
+                            phoneNumber = command.phoneNumber.trim(),
+                            additionalPhones = command.additionalPhones,
+                            emails = if (command.email.isNotBlank()) listOf(command.email.trim()) else emptyList(),
+                            organization = command.organization.takeIf { it.isNotBlank() },
+                            postalAddress = command.postalAddress.takeIf { it.isNotBlank() },
+                            notes = command.notes.takeIf { it.isNotBlank() },
+                            isStarred = command.isStarred
+                        )
+                        if (idx >= 0) current[idx] = updatedEntry else current.add(0, updatedEntry)
+                    }
+                    ContactMutationOp.DELETE -> {
+                        current.removeAll { it.contactId == command.contactId }
+                    }
+                }
+                _state.value = _state.value.copy(
+                    contacts = current,
+                    lastStatusNote = "Sent contact ${command.operation.name.lowercase()} for ${command.displayName}"
+                )
+            }
+            sent
+        }
+    }
+
+    fun handleRemoteContactMutationCommand(command: ControlPacket.RemoteContactMutationCommand): Boolean {
+        val ok = omniContactsAndCallsEngine.executeContactMutation(command)
+        if (ok) {
+            scope.launch {
+                syncContactsToPeers(pageOffset = 0, pageSize = adaptivePageSize())
+            }
+            _state.value = _state.value.copy(
+                lastStatusNote = "Applied contact ${command.operation.name.lowercase()}: ${command.displayName}"
+            )
+        } else {
+            _state.value = _state.value.copy(
+                lastStatusNote = "Contact ${command.operation.name.lowercase()} failed (check WRITE_CONTACTS)"
+            )
+        }
+        return ok
     }
 
     fun syncContactsToPeers(
@@ -527,64 +625,43 @@ class PersonalDataSyncManager(
     // =========================================================================
 
     @SuppressLint("MissingPermission")
-    fun queryCallHistory(limit: Int = Int.MAX_VALUE): List<CallLogRecord> {
+    fun queryCallHistory(limit: Int = Int.MAX_VALUE, offset: Int = 0): List<CallLogRecord> {
         if (!hasPermission(Manifest.permission.READ_CALL_LOG)) return emptyList()
-
-        val projection = arrayOf(
-            CallLog.Calls._ID,
-            CallLog.Calls.NUMBER,
-            CallLog.Calls.CACHED_NAME,
-            CallLog.Calls.TYPE,
-            CallLog.Calls.DATE,
-            CallLog.Calls.DURATION
+        val paged = omniContactsAndCallsEngine.loadPagedCallLogs(
+            limit = limit.coerceIn(1, 300),
+            offset = offset.coerceAtLeast(0)
         )
+        return paged
+    }
 
-        val entries = ArrayList<CallLogRecord>(limit.coerceIn(16, 256))
-        runCatching {
-            context.contentResolver.query(
-                CallLog.Calls.CONTENT_URI,
-                projection,
-                null,
-                null,
-                "${CallLog.Calls.DATE} DESC"
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(CallLog.Calls._ID)
-                val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
-                val nameIdx = cursor.getColumnIndex(CallLog.Calls.CACHED_NAME)
-                val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
-                val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
-                val durIdx = cursor.getColumnIndex(CallLog.Calls.DURATION)
-
-                while (cursor.moveToNext() && entries.size < limit) {
-                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else entries.size.toLong()
-                    val number = if (numIdx >= 0) cursor.getString(numIdx).orEmpty() else "Unknown"
-                    val cachedName = if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } else null
-                    val rawType = if (typeIdx >= 0) cursor.getInt(typeIdx) else CallLog.Calls.INCOMING_TYPE
-                    val dateMs = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
-                    val durationSec = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
-
-                    val mappedType = when (rawType) {
-                        CallLog.Calls.INCOMING_TYPE -> CallLogEntryType.INCOMING
-                        CallLog.Calls.OUTGOING_TYPE -> CallLogEntryType.OUTGOING
-                        CallLog.Calls.MISSED_TYPE -> CallLogEntryType.MISSED
-                        CallLog.Calls.REJECTED_TYPE -> CallLogEntryType.REJECTED
-                        else -> CallLogEntryType.OTHER
-                    }
-
-                    entries.add(
-                        CallLogRecord(
-                            id = id,
-                            number = number.ifBlank { "Unknown" },
-                            cachedName = cachedName,
-                            callType = mappedType,
-                            timestampMs = dateMs,
-                            durationSec = durationSec
-                        )
-                    )
-                }
+    fun sendOrExecuteCallLogDelete(callIds: List<Long>, isHubRole: Boolean): Boolean {
+        val cleanIds = callIds.filter { it > 0L }.distinct()
+        if (cleanIds.isEmpty()) return false
+        return if (isHubRole && hasPermission(Manifest.permission.WRITE_CALL_LOG)) {
+            handleRemoteCallLogDeleteCommand(ControlPacket.RemoteCallLogDeleteCommand(callIds = cleanIds))
+        } else {
+            val sent = onSendPacket(ControlPacket.RemoteCallLogDeleteCommand(callIds = cleanIds))
+            if (sent) {
+                _state.value = _state.value.copy(
+                    callHistory = _state.value.callHistory.filterNot { it.id in cleanIds },
+                    lastStatusNote = "Deleted ${cleanIds.size} call log entry(s)"
+                )
             }
+            sent
         }
-        return entries
+    }
+
+    fun handleRemoteCallLogDeleteCommand(command: ControlPacket.RemoteCallLogDeleteCommand): Boolean {
+        val deletedCount = omniContactsAndCallsEngine.deleteCallLogEntries(command.callIds)
+        if (deletedCount > 0) {
+            scope.launch {
+                syncCallHistoryToPeers()
+            }
+            _state.value = _state.value.copy(
+                lastStatusNote = "Deleted $deletedCount call log entry(s)"
+            )
+        }
+        return deletedCount > 0
     }
 
     fun syncCallHistoryToPeers(
@@ -669,58 +746,13 @@ class PersonalDataSyncManager(
         limit: Int = MAX_MESSAGES_PER_THREAD_DRILLDOWN
     ): List<SmsMessageEntry> {
         if (!hasPermission(Manifest.permission.READ_SMS)) return emptyList()
-
-        val projection = arrayOf(
-            Telephony.Sms._ID,
-            Telephony.Sms.ADDRESS,
-            Telephony.Sms.BODY,
-            Telephony.Sms.DATE,
-            Telephony.Sms.TYPE,
-            Telephony.Sms.READ
+        val unified = omniSmsMmsEngine.loadThreadMessages(
+            threadId = threadId,
+            limit = limit
         )
-
-        val newestFirst = ArrayList<SmsMessageEntry>(limit.coerceIn(16, 256))
-        runCatching {
-            context.contentResolver.query(
-                Telephony.Sms.CONTENT_URI,
-                projection,
-                "${Telephony.Sms.THREAD_ID} = ?",
-                arrayOf(threadId.toString()),
-                "${Telephony.Sms.DATE} DESC"
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(Telephony.Sms._ID)
-                val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
-                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
-                val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
-                val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
-                val readIdx = cursor.getColumnIndex(Telephony.Sms.READ)
-
-                while (cursor.moveToNext() && newestFirst.size < limit) {
-                    val msgId = if (idIdx >= 0) cursor.getLong(idIdx) else 0L
-                    val address = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else "Unknown"
-                    val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
-                    val dateMs = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
-                    val msgType = if (typeIdx >= 0) cursor.getInt(typeIdx) else Telephony.Sms.MESSAGE_TYPE_INBOX
-                    val isRead = if (readIdx >= 0) cursor.getInt(readIdx) != 0 else true
-                    val isOutgoing = msgType == Telephony.Sms.MESSAGE_TYPE_SENT ||
-                        msgType == Telephony.Sms.MESSAGE_TYPE_OUTBOX
-
-                    newestFirst.add(
-                        SmsMessageEntry(
-                            messageId = msgId,
-                            sender = address.ifBlank { "Unknown" },
-                            body = body,
-                            timestampMs = dateMs,
-                            isOutgoing = isOutgoing,
-                            isRead = isRead
-                        )
-                    )
-                }
-            }
-        }
         return mergeSentSmsCacheIntoThreadMessages(
             threadId = threadId,
-            providerMessages = newestFirst.asReversed()
+            providerMessages = unified
         )
     }
 
@@ -731,89 +763,12 @@ class PersonalDataSyncManager(
         if (!hasPermission(Manifest.permission.READ_SMS)) {
             return mergeSentSmsCacheIntoThreads(emptyList())
         }
-
-        val projection = arrayOf(
-            Telephony.Sms._ID,
-            Telephony.Sms.THREAD_ID,
-            Telephony.Sms.ADDRESS,
-            Telephony.Sms.BODY,
-            Telephony.Sms.DATE,
-            Telephony.Sms.TYPE,
-            Telephony.Sms.READ
+        val (threads, _) = omniSmsMmsEngine.loadThreadsAndMessages(
+            maxMessages = MAX_SMS_ROWS_SCAN,
+            maxMessagesPerThread = maxMessagesPerThread,
+            resolveContactName = { addr -> lookupContactNameByNumber(addr) }
         )
-
-        val threadBuilders = LinkedHashMap<Long, MutableThreadAccumulator>()
-        runCatching {
-            context.contentResolver.query(
-                Telephony.Sms.CONTENT_URI,
-                projection,
-                null,
-                null,
-                "${Telephony.Sms.DATE} DESC"
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(Telephony.Sms._ID)
-                val threadIdx = cursor.getColumnIndex(Telephony.Sms.THREAD_ID)
-                val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
-                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
-                val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
-                val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
-                val readIdx = cursor.getColumnIndex(Telephony.Sms.READ)
-
-                var scanned = 0
-                while (cursor.moveToNext() && scanned < MAX_SMS_ROWS_SCAN) {
-                    scanned++
-                    val msgId = if (idIdx >= 0) cursor.getLong(idIdx) else scanned.toLong()
-                    val threadId = if (threadIdx >= 0) cursor.getLong(threadIdx) else 0L
-                    val address = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else "Unknown"
-                    val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
-                    val dateMs = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
-                    val msgType = if (typeIdx >= 0) cursor.getInt(typeIdx) else Telephony.Sms.MESSAGE_TYPE_INBOX
-                    val isRead = if (readIdx >= 0) cursor.getInt(readIdx) != 0 else true
-                    val isOutgoing = msgType == Telephony.Sms.MESSAGE_TYPE_SENT ||
-                        msgType == Telephony.Sms.MESSAGE_TYPE_OUTBOX
-
-                    val acc = threadBuilders[threadId] ?: if (threadBuilders.size < maxThreads) {
-                        MutableThreadAccumulator(
-                            threadId = threadId,
-                            address = address.ifBlank { "Unknown" },
-                            snippet = body,
-                            lastTimestampMs = dateMs
-                        ).also { threadBuilders[threadId] = it }
-                    } else {
-                        continue
-                    }
-
-                    if (!isRead && !isOutgoing) {
-                        acc.unreadCount++
-                    }
-                    if (acc.messages.size < maxMessagesPerThread) {
-                        acc.messages.add(
-                            SmsMessageEntry(
-                                messageId = msgId,
-                                sender = address.ifBlank { "Unknown" },
-                                body = body,
-                                timestampMs = dateMs,
-                                isOutgoing = isOutgoing,
-                                isRead = isRead
-                            )
-                        )
-                    }
-                }
-            }
-        }
-
-        val rawThreads = threadBuilders.values.map { acc ->
-            SmsThreadSummary(
-                threadId = acc.threadId,
-                address = acc.address,
-                contactName = lookupContactNameByNumber(acc.address),
-                snippet = acc.snippet,
-                lastTimestampMs = acc.lastTimestampMs,
-                unreadCount = acc.unreadCount,
-                recentMessages = acc.messages.asReversed()
-            )
-        }
-        return mergeSentSmsCacheIntoThreads(rawThreads)
+        return mergeSentSmsCacheIntoThreads(threads.take(maxThreads))
     }
 
     fun syncSmsThreadsToPeers(
@@ -1183,14 +1138,10 @@ class PersonalDataSyncManager(
         }
 
         return runCatching {
-            val smsManager: SmsManager = resolveSmsManagerForSimSlot(command.simSlotIndex)
-
-            val parts = smsManager.divideMessage(body)
-            if (parts.size > 1) {
-                smsManager.sendMultipartTextMessage(recipient, null, parts, null, null)
-            } else {
-                smsManager.sendTextMessage(recipient, null, body, null, null)
-            }
+            val resolvedSubId = resolveSubscriptionIdForSimSlot(command.simSlotIndex)
+            val smsManager: SmsManager = omniSmsMmsEngine.resolveSmsManager(resolvedSubId)
+            val parts = smsManager.divideMessage(body) ?: arrayListOf(body)
+            val partCount = parts.size.coerceAtLeast(1)
 
             recordSentSmsInCache(
                 recipient = recipient,
@@ -1202,9 +1153,21 @@ class PersonalDataSyncManager(
 
             val simLabel = if (command.simSlotIndex >= 0) " via SIM ${command.simSlotIndex + 1}" else ""
             _state.value = _state.value.copy(
-                lastStatusNote = "Sent SMS to $recipient$simLabel (${parts.size} part(s))"
+                lastStatusNote = "Dispatching SMS to $recipient$simLabel ($partCount part(s))..."
             )
             scope.launch {
+                val delivered = omniSmsMmsEngine.sendMultipartSmsAwait(
+                    address = recipient,
+                    body = body,
+                    subId = resolvedSubId
+                )
+                _state.value = _state.value.copy(
+                    lastStatusNote = if (delivered) {
+                        "Sent SMS to $recipient$simLabel ($partCount part(s))"
+                    } else {
+                        "SMS send failed for $recipient$simLabel"
+                    }
+                )
                 syncSmsThreadsToPeers()
             }
             true
@@ -1217,29 +1180,17 @@ class PersonalDataSyncManager(
     }
 
     @SuppressLint("MissingPermission")
-    @Suppress("DEPRECATION")
-    private fun resolveSmsManagerForSimSlot(simSlotIndex: Int): SmsManager {
+    private fun resolveSubscriptionIdForSimSlot(simSlotIndex: Int): Int {
         if (simSlotIndex >= 0 && hasPermission(Manifest.permission.READ_PHONE_STATE)) {
             val subId = runCatching {
                 val sm = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
                 sm?.getActiveSubscriptionInfoForSimSlotIndex(simSlotIndex)?.subscriptionId
             }.getOrNull()
             if (subId != null && subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
-                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    context.getSystemService(SmsManager::class.java)?.createForSubscriptionId(subId)
-                        ?: SmsManager.getSmsManagerForSubscriptionId(subId)
-                } else {
-                    @Suppress("DEPRECATION")
-                    SmsManager.getSmsManagerForSubscriptionId(subId)
-                }
+                return subId
             }
         }
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            context.getSystemService(SmsManager::class.java) ?: SmsManager.getDefault()
-        } else {
-            @Suppress("DEPRECATION")
-            SmsManager.getDefault()
-        }
+        return -1
     }
 
     fun requestAllDataFromHost(scopeFilter: DataSyncScope = DataSyncScope.ALL): Boolean {

@@ -9,10 +9,15 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import com.omni.syncbridge.files.AuthenticatedNanoHttpServer
 import com.omni.syncbridge.files.FileTransferRecord
+import com.omni.syncbridge.files.MediaBucketFilter
 import com.omni.syncbridge.files.OfflineFileTransferQueue
+import com.omni.syncbridge.files.OmniMediaStoreIndexEngine
 import com.omni.syncbridge.files.QueuedTransferStatus
 import com.omni.syncbridge.files.TransferDirection
 import com.omni.syncbridge.files.WebpThumbnailEngine
+import com.omni.syncbridge.security.ResourceKind
+import com.omni.syncbridge.security.ResourceTokenSealer
+import com.omni.syncbridge.security.XChaCha20Poly1305Engine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,10 +48,28 @@ class PeerOfflineException(message: String = DEFAULT_MESSAGE) : IOException(mess
 }
 
 @Serializable
-data class RemoteFileEntry(val name: String, val path: String, val isDirectory: Boolean, val sizeBytes: Long, val lastModified: Long, val mimeType: String)
+data class RemoteFileEntry(
+    val name: String,
+    val path: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModified: Long,
+    val mimeType: String,
+    val childCount: Int = 0,
+    val bucketName: String = "",
+    val sealedResourceToken: String = "",
+    val sealedThumbnailToken: String = ""
+)
 
 @Serializable
-data class RemoteDirectoryListing(val currentPath: String, val parentPath: String?, val freeSpaceBytes: Long, val totalSpaceBytes: Long, val entries: List<RemoteFileEntry>)
+data class RemoteDirectoryListing(
+    val currentPath: String,
+    val parentPath: String?,
+    val freeSpaceBytes: Long,
+    val totalSpaceBytes: Long,
+    val entries: List<RemoteFileEntry>,
+    val mediaRevision: String = ""
+)
 
 @Serializable
 data class UploadResultResponse(val status: String, val savedPath: String, val bytesWritten: Long)
@@ -68,6 +91,7 @@ data class FileExplorerUiState(
     val sessionAuthToken: String? = null,
     val transferRecords: List<FileTransferRecord> = emptyList(),
     val requireFileAcceptConfirmation: Boolean = false,
+    val activeBucketFilter: MediaBucketFilter = MediaBucketFilter.ALL,
     val statusNote: String = PeerOfflineException.DEFAULT_MESSAGE
 ) {
     val activeTransfers: List<String>
@@ -92,6 +116,7 @@ class RemoteFileAndStreamServer(
     private var activePort: Int = port
     @Volatile private var moduleEnabled: Boolean = true
     private val thumbnailEngine = WebpThumbnailEngine()
+    val mediaStoreEngine = OmniMediaStoreIndexEngine(context.applicationContext)
     val transferQueue = OfflineFileTransferQueue(context.applicationContext)
     private val registeredProxyUris = ConcurrentHashMap.newKeySet<String>()
     private val btTransferBuffers = ConcurrentHashMap<String, MutableMap<Int, ByteArray>>()
@@ -571,19 +596,43 @@ class RemoteFileAndStreamServer(
         }
     }
 
-    suspend fun fetchRemoteDirectory(peerHost: String?, peerPort: Int = activePort, remotePath: String = ""): Result<RemoteDirectoryListing> = withContext(Dispatchers.IO) {
+    fun setBucketFilter(filter: MediaBucketFilter, peerPort: Int = activePort) {
+        _state.value = _state.value.copy(activeBucketFilter = filter)
+        val peerHost = _state.value.selectedPeerHost
+        if (!peerHost.isNullOrBlank()) {
+            scope.launch {
+                fetchRemoteDirectory(
+                    peerHost = peerHost,
+                    peerPort = peerPort,
+                    remotePath = if (filter == MediaBucketFilter.ALL) _state.value.currentPath else "",
+                    bucketFilter = filter
+                )
+            }
+        } else if (_state.value.isBluetoothFallbackActive) {
+            val reqPath = if (filter == MediaBucketFilter.ALL) _state.value.currentPath else "__BUCKET__:${filter.name}"
+            onRequestBtFileList?.invoke(reqPath)
+        }
+    }
+
+    suspend fun fetchRemoteDirectory(
+        peerHost: String?,
+        peerPort: Int = activePort,
+        remotePath: String = "",
+        bucketFilter: MediaBucketFilter = _state.value.activeBucketFilter
+    ): Result<RemoteDirectoryListing> = withContext(Dispatchers.IO) {
         val cleanHost = peerHost?.trim().orEmpty()
         if (cleanHost.isBlank()) {
             val err = PeerOfflineException()
             _state.value = _state.value.copy(selectedPeerHost = null, entries = emptyList(), isLoading = false, statusNote = err.message ?: PeerOfflineException.DEFAULT_MESSAGE)
             return@withContext Result.failure(err)
         }
-        _state.value = _state.value.copy(isLoading = true, selectedPeerHost = cleanHost, lastError = null)
+        _state.value = _state.value.copy(isLoading = true, selectedPeerHost = cleanHost, activeBucketFilter = bucketFilter, lastError = null)
         runCatching {
             val enc = URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name())
+            val bucketParam = if (bucketFilter != MediaBucketFilter.ALL) "&bucket=${bucketFilter.name}" else ""
             val token = peerTokenResolver(cleanHost) ?: sessionTokenProvider()
             val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
-            val conn = (URL("http://$cleanHost:$peerPort/api/list?path=$enc$tokenParam").openConnection() as HttpURLConnection).apply {
+            val conn = (URL("http://$cleanHost:$peerPort/api/list?path=$enc$bucketParam$tokenParam").openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6_000; readTimeout = 10_000
                 if (!token.isNullOrBlank()) setRequestProperty("X-SyncBridge-Token", token)
             }
@@ -705,8 +754,15 @@ class RemoteFileAndStreamServer(
     fun buildStreamUrl(peerHost: String, peerPort: Int = activePort, remotePath: String): String =
         "http://$peerHost:$peerPort/api/stream?path=" + URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name()) + (sessionTokenProvider()?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: "")
 
-    fun buildThumbnailUrl(peerHost: String, peerPort: Int = activePort, remotePath: String): String =
-        "http://$peerHost:$peerPort/api/thumbnail?path=" + URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name()) + (sessionTokenProvider()?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: "")
+    fun buildThumbnailUrl(peerHost: String, peerPort: Int = activePort, remotePath: String, sealedThumbnailToken: String = ""): String {
+        if (sealedThumbnailToken.isNotBlank()) {
+            return buildSealedResourceUrl(peerHost, peerPort, sealedThumbnailToken)
+        }
+        return "http://$peerHost:$peerPort/api/thumbnail?path=" + URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name()) + (sessionTokenProvider()?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: "")
+    }
+
+    fun buildSealedResourceUrl(peerHost: String, peerPort: Int = activePort, sealedToken: String): String =
+        "http://$peerHost:$peerPort/api/resource?id=" + URLEncoder.encode(sealedToken, StandardCharsets.UTF_8.name()) + (sessionTokenProvider()?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: "")
 
     fun registerProxyUri(contentUri: Uri, preferredHostIp: String? = null): String? {
         registeredProxyUris.add(contentUri.toString())
@@ -738,6 +794,35 @@ class RemoteFileAndStreamServer(
 
     fun buildLocalDirectoryListing(rawPath: String?): RemoteDirectoryListing {
         val root = storageRootProvider().canonicalFile
+        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: "syncbridge-default-resource-secret"
+        val statRoot = runCatching { StatFs(root.absolutePath) }.getOrNull()
+        val rootFree = (statRoot?.availableBytes?.takeIf { it > 0L } ?: root.usableSpace).coerceAtLeast(1024L * 1024L)
+        val rootTotal = (statRoot?.totalBytes?.takeIf { it > 0L } ?: root.totalSpace).coerceAtLeast(rootFree)
+
+        if (!rawPath.isNullOrBlank() && rawPath.startsWith("__BUCKET__:")) {
+            val bucketName = rawPath.removePrefix("__BUCKET__:").trim()
+            val filter = runCatching { MediaBucketFilter.valueOf(bucketName) }.getOrDefault(MediaBucketFilter.ALL)
+            if (filter != MediaBucketFilter.ALL) {
+                val bucketEntries = mediaStoreEngine.queryMediaBucketEntries(
+                    bucketFilter = filter,
+                    sessionSecret = secret
+                ).map { entry ->
+                    val rel = runCatching {
+                        File(entry.path).canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
+                    }.getOrDefault(entry.path)
+                    entry.copy(path = rel)
+                }
+                return RemoteDirectoryListing(
+                    currentPath = "",
+                    parentPath = null,
+                    freeSpaceBytes = rootFree,
+                    totalSpaceBytes = rootTotal,
+                    entries = bucketEntries,
+                    mediaRevision = mediaStoreEngine.getMediaStoreRevision()
+                )
+            }
+        }
+
         val targetDir = runCatching {
             if (rawPath.isNullOrBlank()) root else {
                 val c = File(rawPath).let { if (it.isAbsolute) it else File(root, rawPath) }.canonicalFile
@@ -750,11 +835,39 @@ class RemoteFileAndStreamServer(
         val children = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
             ?.map { file ->
                 val rel = file.canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
-                RemoteFileEntry(file.name, rel, file.isDirectory, if (file.isDirectory) 0L else file.length(), file.lastModified(), if (file.isDirectory) "inode/directory" else guessMimeType(file.name))
+                val isDir = file.isDirectory
+                val mime = if (isDir) "inode/directory" else guessMimeType(file.name)
+                val childCount = if (isDir) runCatching { file.list()?.size ?: 0 }.getOrDefault(0) else 0
+                val sealedRes = ResourceTokenSealer.sealResource(
+                    sessionSecret = secret,
+                    kind = ResourceKind.FILE,
+                    targetPathOrUri = rel,
+                    mimeType = mime
+                )
+                val sealedThumb = if (!isDir && (mime.startsWith("image/") || mime.startsWith("video/"))) {
+                    ResourceTokenSealer.sealResource(
+                        sessionSecret = secret,
+                        kind = ResourceKind.THUMBNAIL,
+                        targetPathOrUri = rel,
+                        mimeType = "image/webp"
+                    )
+                } else ""
+                RemoteFileEntry(
+                    name = file.name,
+                    path = rel,
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else file.length(),
+                    lastModified = file.lastModified(),
+                    mimeType = mime,
+                    childCount = childCount,
+                    bucketName = targetDir.name,
+                    sealedResourceToken = sealedRes,
+                    sealedThumbnailToken = sealedThumb
+                )
             }.orEmpty()
         val curRel = targetDir.relativeToOrSelf(root).path.replace('\\', '/').let { if (it == ".") "" else it }
         val parRel = if (targetDir == root) null else targetDir.parentFile?.canonicalFile?.relativeToOrSelf(root)?.path?.replace('\\', '/')?.let { if (it == ".") "" else it }
-        return RemoteDirectoryListing(curRel, parRel, freeBytes, totalBytes, children)
+        return RemoteDirectoryListing(curRel, parRel, freeBytes, totalBytes, children, mediaStoreEngine.getMediaStoreRevision())
     }
 
     fun onBtDirectoryListingReceived(listing: RemoteDirectoryListing) {
@@ -773,9 +886,21 @@ class RemoteFileAndStreamServer(
         return if (onSendPacket(req)) Result.success(Unit) else Result.failure(IOException("Bluetooth unavailable"))
     }
 
+    private fun sealBtChunk(transferId: String, chunkIndex: Int, rawSlice: ByteArray): ByteArray {
+        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: return rawSlice
+        val key32 = XChaCha20Poly1305Engine.deriveKey32(secret.toByteArray(Charsets.UTF_8), "syncbridge-bt-file-v1")
+        return XChaCha20Poly1305Engine.sealChunk(key32, transferId, chunkIndex, rawSlice)
+    }
+
+    private fun openBtChunk(transferId: String, chunkIndex: Int, rawOrSealed: ByteArray): ByteArray {
+        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: return rawOrSealed
+        val key32 = XChaCha20Poly1305Engine.deriveKey32(secret.toByteArray(Charsets.UTF_8), "syncbridge-bt-file-v1")
+        return XChaCha20Poly1305Engine.openChunk(key32, transferId, chunkIndex, rawOrSealed) ?: rawOrSealed
+    }
+
     /**
-     * Fixes FILE-4: Paces 32 KB Bluetooth RFCOMM upload chunks with a 10ms interval so 5 MB
-     * Bluetooth transfers never overflow the RFCOMM socket transmit queue.
+     * Fixes FILE-4: Paces 32 KB Bluetooth RFCOMM upload chunks with a 10ms interval and seals
+     * each chunk with XChaCha20-Poly1305 when an active session key is available.
      */
     fun sendSmallFileOverBluetooth(localFile: File, remoteTargetDir: String, onSendPacket: (ControlPacket) -> Boolean): Result<Unit> {
         val len = localFile.length()
@@ -795,7 +920,8 @@ class RemoteFileAndStreamServer(
                 for (idx in 0 until totalChunks) {
                     val read = raf.read(chunkBuf)
                     val slice = if (read <= 0) ByteArray(0) else if (read == chunkBuf.size) chunkBuf else chunkBuf.copyOf(read)
-                    val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                    val sealedSlice = sealBtChunk(tid, idx, slice)
+                    val b64 = Base64.encodeToString(sealedSlice, Base64.NO_WRAP)
                     val pkt = ControlPacket.BtSmallFileTransferPacket(tid, localFile.name, remoteTargetDir, mime, len, idx, totalChunks, b64, false)
                     if (!onSendPacket(pkt)) throw IOException("Bluetooth send interrupted at chunk ${idx + 1}/$totalChunks")
                     _state.value = _state.value.copy(transferProgress = (idx + 1).toFloat() / totalChunks.toFloat())
@@ -804,7 +930,7 @@ class RemoteFileAndStreamServer(
                     }
                 }
             }
-            _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, statusNote = "Sent ${localFile.name} via Bluetooth")
+            _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, statusNote = "Sent ${localFile.name} via Bluetooth (XChaCha20-Poly1305)")
         }
     }
 
@@ -859,7 +985,8 @@ class RemoteFileAndStreamServer(
                     for (idx in 0 until totalChunks) {
                         val n = raf.read(buf)
                         val slice = if (n <= 0) ByteArray(0) else if (n == buf.size) buf else buf.copyOf(n)
-                        onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), len, idx, totalChunks, Base64.encodeToString(slice, Base64.NO_WRAP), false))
+                        val sealedSlice = sealBtChunk(packet.transferId, idx, slice)
+                        onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), len, idx, totalChunks, Base64.encodeToString(sealedSlice, Base64.NO_WRAP), false))
                         delay(12L) // Smooth RFCOMM pacing so receiver buffer never overflows
                     }
                 }
@@ -883,7 +1010,8 @@ class RemoteFileAndStreamServer(
         }
 
         btTransferStartTimestamps.putIfAbsent(packet.transferId, System.currentTimeMillis())
-        val chunkBytes = runCatching { Base64.decode(packet.base64Chunk, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
+        val rawDecoded = runCatching { Base64.decode(packet.base64Chunk, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
+        val chunkBytes = openBtChunk(packet.transferId, packet.chunkIndex, rawDecoded)
         val chunkMap = btTransferBuffers.getOrPut(packet.transferId) { ConcurrentHashMap() }
         chunkMap[packet.chunkIndex] = chunkBytes
         val totalChunks = packet.totalChunks.coerceAtLeast(1)

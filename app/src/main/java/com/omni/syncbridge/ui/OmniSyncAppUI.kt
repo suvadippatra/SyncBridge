@@ -1238,6 +1238,9 @@ fun OmniSyncAppUI(
                                 },
                                 onWakeOnDemandCommandsChange = { enabled ->
                                     viewModel.setWakeOnDemandCommandsEnabled(enabled)
+                                },
+                                onShowDeviceLatencyTelemetryChange = { enabled ->
+                                    viewModel.setShowDeviceLatencyTelemetry(enabled)
                                 }
                             )
                         }
@@ -2052,12 +2055,14 @@ private fun PeerAndBackpackQuickSheet(
             }
         }
 
-        // Embedded Recharts-inspired Live Throughput & Latency Visual Chart Dashboard
-        RechartsConnectionDashboardCard(
-            telemetry = networkTelemetry,
-            compactMode = true,
-            modifier = Modifier.fillMaxWidth()
-        )
+        // Embedded Recharts-inspired Live Throughput & Latency Chart (only when connected or WebSocket active)
+        if (peers.isNotEmpty() || networkTelemetry.isWebSocketSessionActive) {
+            RechartsConnectionDashboardCard(
+                telemetry = networkTelemetry,
+                compactMode = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
 
         // Primary Quick Actions Row
         Row(
@@ -2575,6 +2580,8 @@ private fun WorkspacePaneForPeer(
         onSyncSmsThreads = { viewModel.syncSmsThreadsForPeer(peerId) },
         onLoadOlderCommsPage = { scope -> viewModel.loadOlderCommsPage(scope) },
         onCopyOtp = { viewModel.copyOtpToClipboard(it) },
+        onMutateContact = { cmd -> viewModel.mutateContactForPeer(peerId, cmd) },
+        onDeleteCallLog = { id -> viewModel.deleteCallLogForPeer(peerId, id) },
         onSelectSimSlotIndex = { viewModel.setPreferredOutgoingSimSlot(it) },
         onRefreshDirectory = { viewModel.openDirectoryForPeer(peerId, workspace.currentDirectoryPath) },
         onOpenDirectory = { path -> viewModel.openDirectoryForPeer(peerId, path) },
@@ -2584,6 +2591,7 @@ private fun WorkspacePaneForPeer(
                 viewModel.openDirectoryForPeer(peerId, parent)
             }
         },
+        onSelectBucketFilter = { filter -> viewModel.selectBucketFilterForPeer(peerId, filter) },
         onPlayStreamEntry = { viewModel.streamRemoteMedia(it) },
         onCloseStreamEntry = { viewModel.clearRemoteMediaStream() },
         onDownloadEntry = { entry -> viewModel.downloadEntryForPeer(peerId, entry) },
@@ -2657,7 +2665,10 @@ private fun WorkspacePaneForPeer(
         isPeerSecurityVerified = uiState.securityTrust.pinnedPeers[peerId]?.isManuallyVerified == true,
         onOpenSecurityVerification = { viewModel.openSecurityVerificationDialog(peerId) },
         onOpenRemoteScreenDialog = { viewModel.setRemoteHostDialogVisible(true) },
-        onOpenPxsDesktopStudio = { viewModel.setPxsDesktopStudioVisible(true) }
+        onOpenPxsDesktopStudio = { viewModel.setPxsDesktopStudioVisible(true) },
+        onSendRemoteInputJson = { json -> viewModel.sendRemoteInputJsonForPeer(peerId, json) },
+        showDeviceLatencyTelemetry = uiState.showDeviceLatencyTelemetry,
+        networkTelemetry = uiState.networkTelemetry
     )
 }
 
