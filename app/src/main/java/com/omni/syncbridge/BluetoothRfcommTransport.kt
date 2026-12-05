@@ -59,14 +59,15 @@ data class DiscoveredBtDevice(
     val supportsSyncBridgeUuid: Boolean = false,
     val peerDeviceId: String = "",
     val advertisedRole: TopologyMode? = null,
-    val isBleVerifiedSyncBridge: Boolean = false
+    val isBleVerifiedSyncBridge: Boolean = false,
+    val l2capPsm: Int = 0
 ) {
     val btSignalPercent: Int
         get() = if (hasLiveRssi) computeBtSignalPercent(rssi) else 0
 }
 
 /**
- * Layer 3 Transport: Dedicated Bluetooth Classic RFCOMM Management Module.
+ * Layer 3 Transport: Dedicated Bluetooth Classic RFCOMM + BLE L2CAP CoC Management Module.
  *
  * - Strictly Quick Share / Mi Share style: NEVER auto-connects on discovery, SDP, or startup;
  *   connections happen only on explicit single-tap user selection or incoming peer accept.
@@ -83,6 +84,8 @@ class BluetoothRfcommTransport(
     private val localHandshakeProvider: (() -> ControlPacket.HandshakeHelloPacket)? = null,
     private val signalMonitor: HeartbeatAndSignalMonitor? = null,
     private val linkKeyProvider: (() -> ByteArray?)? = null,
+    private val savedAppPeerMacsProvider: () -> Set<String> = { emptySet() },
+    private val onControlL2capPsmChanged: (Int) -> Unit = {},
     private val onMultiplexedChannelPayload: ((peerKey: String, channelUuid: UUID, payload: ByteArray) -> Unit)? = null,
     private val onPacketReceived: (peerKey: String, btAddress: String, btName: String?, packet: ControlPacket) -> Unit,
     private val onAudioStreamConnected: (peerKey: String, input: InputStream, output: OutputStream) -> Unit,
@@ -96,10 +99,18 @@ class BluetoothRfcommTransport(
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
 
     private var controlAcceptJob: Job? = null
+    private var secureControlAcceptJob: Job? = null
+    private var l2capControlAcceptJob: Job? = null
     private var audioAcceptJob: Job? = null
 
     private var controlServerSocket: BluetoothServerSocket? = null
+    private var secureControlServerSocket: BluetoothServerSocket? = null
+    private var l2capControlServerSocket: BluetoothServerSocket? = null
     private var audioServerSocket: BluetoothServerSocket? = null
+
+    @Volatile
+    var listeningControlL2capPsm: Int = 0
+        private set
 
     private val controlSessions = ConcurrentHashMap<String, BtControlSession>()
     private val audioSockets = ConcurrentHashMap<String, BluetoothSocket>()
@@ -124,9 +135,11 @@ class BluetoothRfcommTransport(
         val macAddress: String,
         val deviceName: String?,
         val socket: BluetoothSocket,
+        val isInitiator: Boolean = false,
         val legacyWriter: BufferedWriter? = null,
         val muxChannel: RfcommSessionChannel.MultiplexedEncrypted? = null,
-        @Volatile var readerJob: Job? = null
+        @Volatile var readerJob: Job? = null,
+        @Volatile var lastRxAtMs: Long = System.currentTimeMillis()
     ) {
         private val writeLock = Any()
 
@@ -490,20 +503,56 @@ class BluetoothRfcommTransport(
         return mapped != null && controlSessions.containsKey(mapped)
     }
 
-    private fun hasMacConnected(macAddress: String): Boolean {
+    private fun hasMacConnected(macAddress: String, maxIdleMs: Long = Long.MAX_VALUE): Boolean {
         val normalized = macAddress.uppercase()
+        val now = System.currentTimeMillis()
         val peerKey = macToPeerKey[normalized]
         if (peerKey != null) {
             val session = controlSessions[peerKey]
-            if (session != null && session.socket.isConnected) return true
+            if (session != null && session.socket.isConnected && (now - session.lastRxAtMs) <= maxIdleMs) return true
         }
-        return controlSessions.values.any { it.macAddress.equals(normalized, ignoreCase = true) && it.socket.isConnected }
+        return controlSessions.values.any {
+            it.macAddress.equals(normalized, ignoreCase = true) &&
+                it.socket.isConnected &&
+                (now - it.lastRxAtMs) <= maxIdleMs
+        }
+    }
+
+    fun findMacByDeviceIdOrName(targetDeviceId: String, targetName: String): String? {
+        val cleanId = targetDeviceId.trim()
+        val shortId = if (cleanId.startsWith("node-")) "node-${cleanId.removePrefix("node-").take(6)}" else cleanId.take(6)
+        val cleanName = targetName.trim()
+        val discoveredMatch = discoveredMap.values.firstOrNull { entry ->
+            (cleanId.isNotEmpty() && entry.peerDeviceId.isNotEmpty() && (
+                entry.peerDeviceId.equals(cleanId, ignoreCase = true) ||
+                    entry.peerDeviceId.equals(shortId, ignoreCase = true) ||
+                    cleanId.startsWith(entry.peerDeviceId, ignoreCase = true)
+                )) ||
+                (cleanName.isNotEmpty() && entry.name.isNotEmpty() && (
+                    entry.name.equals(cleanName, ignoreCase = true) ||
+                        cleanName.startsWith(entry.name, ignoreCase = true) ||
+                        entry.name.startsWith(cleanName, ignoreCase = true)
+                    ))
+        }
+        if (discoveredMatch != null) return discoveredMatch.macAddress
+        if (cleanName.isNotEmpty() && hasConnectPermission()) {
+            val bondedMatch = runCatching {
+                bluetoothAdapter?.bondedDevices?.firstOrNull { dev ->
+                    val n = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
+                    n.isNotEmpty() && (n.equals(cleanName, ignoreCase = true) || cleanName.startsWith(n, ignoreCase = true))
+                }
+            }.getOrNull()
+            if (bondedMatch?.address != null) {
+                return bondedMatch.address.uppercase()
+            }
+        }
+        return null
     }
 
     private fun openRfcommSocketsToDevice(device: BluetoothDevice, manualSelection: Boolean) {
         val mac = device.address.uppercase()
         if (!manualSelection) return
-        if (hasMacConnected(mac)) return
+        if (hasMacConnected(mac, maxIdleMs = 10_000L)) return
         if (!connectingMacs.add(mac)) return
 
         updateDeviceConnectionStatus(mac, BtConnectionStatus.CONNECTING)
@@ -513,16 +562,73 @@ class BluetoothRfcommTransport(
             try {
                 stopDiscoveryScan()
                 var connectedCtrlSocket: BluetoothSocket? = null
+                val entry = discoveredMap[mac]
+                val knownL2capPsm = entry?.l2capPsm ?: 0
+
+                // Attempt 0: BLE Insecure L2CAP CoC (connects directly to BLE Role Beacon RPA addresses in ~150ms!)
+                if (knownL2capPsm > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching {
+                        val s = device.createInsecureL2capChannel(knownL2capPsm)
+                        s.connect()
+                        connectedCtrlSocket = s
+                    }
+                }
+
                 // Attempt 1: Insecure RFCOMM (works with or without OS pairing if remote server socket is listening)
-                runCatching {
-                    val s = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
-                    s.connect()
-                    connectedCtrlSocket = s
+                if (connectedCtrlSocket == null) {
+                    runCatching {
+                        val s = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
+                        s.connect()
+                        connectedCtrlSocket = s
+                    }
+                }
+
+                // Attempt 1B: If mac was a BLE RPA address, check if Classic BT or bondedDevices knows the peer's Classic BR/EDR MAC by name
+                val peerFriendlyName = entry?.name?.trim()?.takeIf {
+                    it.isNotEmpty() && !it.startsWith("SyncBridge ", ignoreCase = true) && !isRawMacAddress(it)
+                }.orEmpty()
+                if (connectedCtrlSocket == null && peerFriendlyName.isNotEmpty()) {
+                    val alternateMac = discoveredMap.values.firstOrNull { other ->
+                        !other.macAddress.equals(mac, ignoreCase = true) &&
+                            other.name.isNotEmpty() &&
+                            (other.name.equals(peerFriendlyName, ignoreCase = true) ||
+                                other.name.startsWith(peerFriendlyName, ignoreCase = true) ||
+                                peerFriendlyName.startsWith(other.name, ignoreCase = true))
+                    }?.macAddress ?: runCatching {
+                        bluetoothAdapter?.bondedDevices?.firstOrNull { bonded ->
+                            val bn = runCatching { bonded.name }.getOrNull()?.trim().orEmpty()
+                            !bonded.address.equals(mac, ignoreCase = true) &&
+                                bn.isNotEmpty() &&
+                                (bn.equals(peerFriendlyName, ignoreCase = true) ||
+                                    bn.startsWith(peerFriendlyName, ignoreCase = true) ||
+                                    peerFriendlyName.startsWith(bn, ignoreCase = true))
+                        }?.address?.uppercase()
+                    }.getOrNull()
+
+                    if (!alternateMac.isNullOrBlank()) {
+                        val altDevice = runCatching { bluetoothAdapter?.getRemoteDevice(alternateMac) }.getOrNull()
+                        if (altDevice != null) {
+                            runCatching {
+                                val s = altDevice.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
+                                s.connect()
+                                connectedCtrlSocket = s
+                            }
+                            if (connectedCtrlSocket == null) {
+                                runCatching {
+                                    val s = altDevice.createRfcommSocketToServiceRecord(CONTROL_UUID)
+                                    s.connect()
+                                    connectedCtrlSocket = s
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // If unbonded and direct insecure RFCOMM did not immediately connect, trigger native Android system
                 // Bluetooth pairing request (which sends a native OS pairing notification to the remote mobile device!)
-                if (connectedCtrlSocket == null && runCatching { device.bondState == BluetoothDevice.BOND_NONE }.getOrDefault(false)) {
+                if (connectedCtrlSocket == null && knownL2capPsm == 0 &&
+                    runCatching { device.bondState == BluetoothDevice.BOND_NONE }.getOrDefault(false)
+                ) {
                     runCatching { device.createBond() }
                     var waitedMs = 0L
                     while (waitedMs < 15_000L && runCatching { device.bondState != BluetoothDevice.BOND_BONDED }.getOrDefault(true)) {
@@ -544,16 +650,23 @@ class BluetoothRfcommTransport(
 
                 // Attempt 2: Secure RFCOMM fallback for bonded Android 12–16 OEM devices
                 if (connectedCtrlSocket == null) {
-                    kotlinx.coroutines.delay(200L)
+                    kotlinx.coroutines.delay(150L)
                     runCatching {
-                        val s = device.createRfcommSocketToServiceRecord(CONTROL_UUID)
+                        val s = device.createRfcommSocketToServiceRecord(SECURE_CONTROL_UUID)
                         s.connect()
                         connectedCtrlSocket = s
+                    }
+                    if (connectedCtrlSocket == null) {
+                        runCatching {
+                            val s = device.createRfcommSocketToServiceRecord(CONTROL_UUID)
+                            s.connect()
+                            connectedCtrlSocket = s
+                        }
                     }
                 }
 
                 // Attempt 3: Reflection RFCOMM channel fallback if SDP UUID cache was stale
-                if (connectedCtrlSocket == null) {
+                if (connectedCtrlSocket == null && knownL2capPsm == 0) {
                     runCatching { device.fetchUuidsWithSdp() }
                     for (channel in listOf(1, 2, 3, 4)) {
                         if (connectedCtrlSocket != null) break
@@ -570,17 +683,18 @@ class BluetoothRfcommTransport(
 
                 val ctrlSocket = connectedCtrlSocket
                 if (ctrlSocket != null && ctrlSocket.isConnected) {
+                    updateDeviceConnectionStatus(mac, BtConnectionStatus.CONNECTED)
                     handleControlSocket(ctrlSocket, fallbackKey = initialPeerKey, isInitiator = true)
                 } else {
-                    Log.d(TAG, "BT Control connect failed for $mac (insecure, secure & channel RFCOMM)")
+                    Log.d(TAG, "BT Control connect failed for $mac (L2CAP, insecure, secure & channel RFCOMM)")
                     if (!hasMacConnected(mac)) {
                         updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
-                        onSocketConnectFailed(mac, "Bluetooth RFCOMM connection failed — ensure Bluetooth is on or accept pairing prompt on peer")
+                        onSocketConnectFailed(mac, "Bluetooth connection failed — ensure SyncBridge is open on peer")
                     }
                 }
 
                 val resolvedPeerKey = macToPeerKey[mac] ?: initialPeerKey
-                if (hasMacConnected(mac) && !audioSockets.containsKey(resolvedPeerKey)) {
+                if (hasMacConnected(mac) && !audioSockets.containsKey(resolvedPeerKey) && knownL2capPsm == 0) {
                     runCatching {
                         val audioSocket = runCatching {
                             device.createInsecureRfcommSocketToServiceRecord(AUDIO_UUID).also { it.connect() }
@@ -613,7 +727,48 @@ class BluetoothRfcommTransport(
                             handleControlSocket(socket, fallbackKey = null, isInitiator = false)
                         }
                     } catch (e: Exception) {
-                        Log.d(TAG, "BT Control accept loop interrupted: ${e.message}")
+                        Log.d(TAG, "BT Insecure Control accept loop interrupted: ${e.message}")
+                        kotlinx.coroutines.delay(2_000L)
+                    }
+                }
+            }
+        }
+
+        if (secureControlAcceptJob?.isActive != true) {
+            secureControlAcceptJob = scope.launch {
+                while (isActive && isRunning && isBluetoothEnabled() && hasConnectPermission()) {
+                    try {
+                        val server = bluetoothAdapter?.listenUsingRfcommWithServiceRecord(
+                            "${SERVICE_NAME_CONTROL}Secure",
+                            SECURE_CONTROL_UUID
+                        ) ?: break
+                        secureControlServerSocket = server
+                        while (isActive && isRunning) {
+                            val socket = server.accept() ?: break
+                            handleControlSocket(socket, fallbackKey = null, isInitiator = false)
+                        }
+                    } catch (e: Exception) {
+                        Log.d(TAG, "BT Secure Control accept loop interrupted: ${e.message}")
+                        kotlinx.coroutines.delay(2_000L)
+                    }
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && l2capControlAcceptJob?.isActive != true) {
+            l2capControlAcceptJob = scope.launch {
+                while (isActive && isRunning && isBluetoothEnabled() && hasConnectPermission()) {
+                    try {
+                        val server = bluetoothAdapter?.listenUsingInsecureL2capChannel() ?: break
+                        l2capControlServerSocket = server
+                        listeningControlL2capPsm = server.psm
+                        onControlL2capPsmChanged(listeningControlL2capPsm)
+                        while (isActive && isRunning) {
+                            val socket = server.accept() ?: break
+                            handleControlSocket(socket, fallbackKey = null, isInitiator = false)
+                        }
+                    } catch (e: Exception) {
+                        Log.d(TAG, "BT L2CAP Control accept loop interrupted: ${e.message}")
                         kotlinx.coroutines.delay(2_000L)
                     }
                 }
@@ -646,16 +801,12 @@ class BluetoothRfcommTransport(
         val remoteDevice = socket.remoteDevice
         val mac = (remoteDevice?.address ?: "UNKNOWN").uppercase()
 
-        val existingForMac = controlSessions.values.firstOrNull {
-            it.macAddress.equals(mac, ignoreCase = true) && it.socket.isConnected
-        }
-        if (existingForMac != null && existingForMac.socket !== socket) {
-            runCatching { socket.close() }
-            return
-        }
-
         val btName = runCatching { remoteDevice?.name }.getOrNull()
-        val initialKey = macToPeerKey[mac] ?: fallbackKey ?: "bt-$mac"
+        val initialKey = if (!isInitiator) {
+            "bt-in-$mac-${System.nanoTime() and 0xFFFF}"
+        } else {
+            macToPeerKey[mac] ?: fallbackKey ?: "bt-$mac"
+        }
 
         if (remoteDevice != null) {
             val prev = discoveredMap[mac]
@@ -684,6 +835,7 @@ class BluetoothRfcommTransport(
                         macAddress = mac,
                         deviceName = btName,
                         socket = socket,
+                        isInitiator = isInitiator,
                         legacyWriter = null,
                         muxChannel = negotiated,
                         readerJob = coroutineContext[Job]
@@ -693,13 +845,16 @@ class BluetoothRfcommTransport(
                         macAddress = mac,
                         deviceName = btName,
                         socket = socket,
+                        isInitiator = isInitiator,
                         legacyWriter = BufferedWriter(OutputStreamWriter(negotiated.output, StandardCharsets.UTF_8)),
                         muxChannel = null,
                         readerJob = coroutineContext[Job]
                     )
                 }
                 session = created
-                macToPeerKey[mac] = initialKey
+                if (isInitiator || !macToPeerKey.containsKey(mac)) {
+                    macToPeerKey[mac] = initialKey
+                }
                 peerKeyToMac[initialKey] = mac
                 val displaced = controlSessions.put(initialKey, created)
                 if (displaced != null && displaced !== created) {
@@ -718,10 +873,12 @@ class BluetoothRfcommTransport(
                     is RfcommSessionChannel.MultiplexedEncrypted -> {
                         while (isActive && socket.isConnected) {
                             val frame = RfcommFrameMux.readFrame(negotiated.input, negotiated.seal) ?: break
+                            created.lastRxAtMs = System.currentTimeMillis()
                             if (frame.channelUuid == CONTROL_UUID) {
                                 val line = String(frame.payload, StandardCharsets.UTF_8)
                                 if (line.isBlank()) continue
                                 currentKey = handleDecodedControlLine(line, currentKey, mac, btName, created)
+                                if (!socket.isConnected) break
                             } else {
                                 onMultiplexedChannelPayload?.invoke(currentKey, frame.channelUuid, frame.payload)
                             }
@@ -731,8 +888,10 @@ class BluetoothRfcommTransport(
                         val reader = BufferedReader(InputStreamReader(negotiated.input, StandardCharsets.UTF_8))
                         while (isActive && socket.isConnected) {
                             val line = reader.readLine() ?: break
+                            created.lastRxAtMs = System.currentTimeMillis()
                             if (line.isBlank()) continue
                             currentKey = handleDecodedControlLine(line, currentKey, mac, btName, created)
+                            if (!socket.isConnected) break
                         }
                     }
                 }
@@ -768,8 +927,9 @@ class BluetoothRfcommTransport(
             else -> null
         }
         if (!canonicalId.isNullOrBlank() && canonicalId != resolvedKey) {
-            rekeySession(oldKey = resolvedKey, newKey = canonicalId, macAddress = mac, session = session)
+            val kept = rekeySession(oldKey = resolvedKey, newKey = canonicalId, macAddress = mac, session = session)
             resolvedKey = canonicalId
+            if (!kept) return resolvedKey
         }
         if (packet is ControlPacket.HandshakeHelloPacket && packet.deviceName.isNotBlank()) {
             updatePeerFriendlyName(mac, packet.deviceId, packet.deviceName)
@@ -786,14 +946,30 @@ class BluetoothRfcommTransport(
         newKey: String,
         macAddress: String,
         session: BtControlSession
-    ) {
+    ): Boolean {
         session.peerKey = newKey
         controlSessions.remove(oldKey, session)
+        peerKeyToMac.remove(oldKey, macAddress)
+
+        val existing = controlSessions[newKey]
+        if (existing != null && existing !== session && existing.socket.isConnected) {
+            val now = System.currentTimeMillis()
+            val isSimultaneousCrossConnect =
+                existing.isInitiator != session.isInitiator && (now - existing.lastRxAtMs) < 5_000L
+            if (isSimultaneousCrossConnect) {
+                val localId = localHandshakeProvider?.invoke()?.deviceId.orEmpty()
+                val shouldKeepInitiator = localId < newKey
+                if (session.isInitiator != shouldKeepInitiator) {
+                    session.close()
+                    return false
+                }
+            }
+        }
+
         val displaced = controlSessions.put(newKey, session)
         if (displaced != null && displaced !== session) {
             displaced.close()
         }
-        peerKeyToMac.remove(oldKey, macAddress)
         peerKeyToMac[newKey] = macAddress
         macToPeerKey[macAddress] = newKey
         signalMonitor?.bindPeerAlias(newKey, macAddress)
@@ -801,6 +977,7 @@ class BluetoothRfcommTransport(
         audioSockets.remove(oldKey)?.let { audioSock ->
             audioSockets[newKey] = audioSock
         }
+        return true
     }
 
     private fun handleAudioSocket(socket: BluetoothSocket, fallbackKey: String?) {
@@ -897,7 +1074,8 @@ class BluetoothRfcommTransport(
             supportsSyncBridgeUuid = hasUuid || (existing?.supportsSyncBridgeUuid == true),
             peerDeviceId = existing?.peerDeviceId.orEmpty(),
             advertisedRole = existing?.advertisedRole,
-            isBleVerifiedSyncBridge = isBleVerified
+            isBleVerifiedSyncBridge = isBleVerified,
+            l2capPsm = existing?.l2capPsm ?: 0
         )
         publishDiscoveredList()
     }
@@ -912,7 +1090,8 @@ class BluetoothRfcommTransport(
         rssi: Int,
         peerDeviceId: String,
         advertisedRole: TopologyMode,
-        isTablet: Boolean = false
+        isTablet: Boolean = false,
+        l2capPsm: Int = 0
     ) {
         val mac = macAddress.uppercase()
         val existing = discoveredMap[mac]
@@ -940,7 +1119,8 @@ class BluetoothRfcommTransport(
             supportsSyncBridgeUuid = true,
             peerDeviceId = peerDeviceId.ifBlank { existing?.peerDeviceId.orEmpty() },
             advertisedRole = advertisedRole,
-            isBleVerifiedSyncBridge = true
+            isBleVerifiedSyncBridge = true,
+            l2capPsm = if (l2capPsm > 0) l2capPsm else (existing?.l2capPsm ?: 0)
         )
         publishDiscoveredList()
     }
@@ -989,8 +1169,29 @@ class BluetoothRfcommTransport(
         publishDiscoveredList()
     }
 
+    /**
+     * Populates ONLY devices that were previously connected through SyncBridge ([savedAppPeerMacsProvider])
+     * or are currently live/advertising SyncBridge UUIDs — never dumps arbitrary historical Android OS
+     * bonded Bluetooth devices into the discovery list.
+     */
     private fun refreshPairedDevicesInList() {
-        if (!hasConnectPermission()) return
+        val appSavedMacs = savedAppPeerMacsProvider()
+            .mapNotNull { it.trim().uppercase().takeIf { m -> m.isNotEmpty() } }
+            .toSet()
+
+        // Prune any non-live entries that are not saved in SyncBridge and not actively connected
+        discoveredMap.entries.removeIf { (mac, entry) ->
+            !entry.hasLiveRssi &&
+                !entry.isBleVerifiedSyncBridge &&
+                !entry.supportsSyncBridgeUuid &&
+                !hasMacConnected(mac) &&
+                !appSavedMacs.contains(mac.uppercase())
+        }
+
+        if (!hasConnectPermission()) {
+            publishDiscoveredList()
+            return
+        }
         val bonded = runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }.getOrDefault(emptySet())
         bonded.forEach { device ->
             val mac = device.address?.uppercase() ?: return@forEach
@@ -1003,19 +1204,18 @@ class BluetoothRfcommTransport(
                 device.uuids?.any { it.uuid == CONTROL_UUID || it.uuid == AUDIO_UUID } == true
             }.getOrDefault(false)
             val existing = discoveredMap[mac]
+            val wasConnectedInApp = appSavedMacs.contains(mac)
             val isEligiblePhoneOrTablet = iconType != BtDeviceClassIcon.AUDIO
-            if (isEligiblePhoneOrTablet || hasUuid || hasMacConnected(mac) || existing?.isBleVerifiedSyncBridge == true) {
+            if ( isEligiblePhoneOrTablet && (wasConnectedInApp || hasUuid || hasMacConnected(mac) || existing?.hasLiveRssi == true || existing?.isBleVerifiedSyncBridge == true)) {
                 upsertDiscoveredBtDevice(
                     device = device,
                     rssi = existing?.rssi ?: -65,
-                    forceSupportsUuid = hasUuid,
+                    forceSupportsUuid = hasUuid || wasConnectedInApp,
                     hasLiveRssi = existing?.hasLiveRssi == true
                 )
-                if (!hasUuid && isEligiblePhoneOrTablet) {
-                    runCatching { device.fetchUuidsWithSdp() }
-                }
             }
         }
+        publishDiscoveredList()
     }
 
     private fun publishDiscoveredList() {
@@ -1023,6 +1223,7 @@ class BluetoothRfcommTransport(
             .filter { !it.name.equals(it.macAddress, ignoreCase = true) }
             .sortedWith(
                 compareByDescending<DiscoveredBtDevice> { it.connectionStatus == BtConnectionStatus.CONNECTED }
+                    .thenByDescending { it.hasLiveRssi }
                     .thenByDescending { it.isBleVerifiedSyncBridge || it.supportsSyncBridgeUuid }
                     .thenByDescending { it.isPaired }
                     .thenBy { it.deviceClass == BtDeviceClassIcon.AUDIO }
@@ -1033,12 +1234,21 @@ class BluetoothRfcommTransport(
 
     private fun closeAllServers() {
         controlAcceptJob?.cancel()
+        secureControlAcceptJob?.cancel()
+        l2capControlAcceptJob?.cancel()
         audioAcceptJob?.cancel()
         controlAcceptJob = null
+        secureControlAcceptJob = null
+        l2capControlAcceptJob = null
         audioAcceptJob = null
+        listeningControlL2capPsm = 0
         runCatching { controlServerSocket?.close() }
+        runCatching { secureControlServerSocket?.close() }
+        runCatching { l2capControlServerSocket?.close() }
         runCatching { audioServerSocket?.close() }
         controlServerSocket = null
+        secureControlServerSocket = null
+        l2capControlServerSocket = null
         audioServerSocket = null
     }
 
@@ -1077,6 +1287,7 @@ class BluetoothRfcommTransport(
 
         val CONTROL_UUID: UUID = UUID.fromString("8c6e4b20-7f1a-4b1e-9d2a-010203040501")
         val AUDIO_UUID: UUID = UUID.fromString("8c6e4b20-7f1a-4b1e-9d2a-010203040502")
+        val SECURE_CONTROL_UUID: UUID = UUID.fromString("8c6e4b20-7f1a-4b1e-9d2a-010203040504")
 
         fun classifyBtDevice(majorClass: Int?, deviceClass: Int? = null): BtDeviceClassIcon {
             return when (majorClass) {
@@ -1111,7 +1322,7 @@ class BluetoothRfcommTransport(
             manuallySelected: Boolean = false
         ): Boolean {
             if (manuallySelected) return true
-            if (sdpUuids?.any { it == CONTROL_UUID || it == AUDIO_UUID } == true) {
+            if (sdpUuids?.any { it == CONTROL_UUID || it == SECURE_CONTROL_UUID || it == AUDIO_UUID } == true) {
                 return true
             }
             return when (majorClass) {

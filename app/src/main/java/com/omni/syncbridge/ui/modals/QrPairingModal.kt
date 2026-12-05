@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
@@ -71,8 +72,8 @@ import com.omni.syncbridge.WifiDirectQrPairingManager
 
 /**
  * Strict role-based minimalist QR Pairing Modal:
- * - HOST / SIMULTANEOUS: directly shows the Host's Bluetooth or Wi-Fi QR code (no tab switcher).
- * - RECEIVER: directly opens the live camera QR scanner automatically (no tab switcher, no Start button).
+ * - HOST / SIMULTANEOUS: directly shows the Host's Bluetooth or Wi-Fi QR code.
+ * - RECEIVER: directly opens the live camera QR scanner automatically.
  */
 @Composable
 fun QrPairingModal(
@@ -85,6 +86,7 @@ fun QrPairingModal(
     onDismiss: () -> Unit,
     onPrepareWifiDirectQrGroup: () -> Unit = {},
     onBindPreviewTextureView: (TextureView) -> Unit = {},
+    onRotateCameraPreview: () -> Unit = {},
     initialTransportMode: QrTransportMode = localPayload.qrTransportMode,
     selectedRole: TopologyMode = localPayload.topologyMode
 ) {
@@ -108,6 +110,7 @@ fun QrPairingModal(
             topologyMode = selectedRole,
             qrTransportMode = initialTransportMode,
             btMac = if (initialTransportMode == QrTransportMode.BLUETOOTH) localPayload.btMac else "",
+            lanIpv4 = localPayload.lanIpv4.ifBlank { localPayload.lastKnownIp.orEmpty() },
             verificationCode6Digit = code6
         )
     }
@@ -297,7 +300,8 @@ fun QrPairingModal(
                             onStopCameraScan()
                             onDismiss()
                         },
-                        onBindPreviewTextureView = onBindPreviewTextureView
+                        onBindPreviewTextureView = onBindPreviewTextureView,
+                        onRotateCameraPreview = onRotateCameraPreview
                     )
                 }
 
@@ -392,7 +396,8 @@ private fun ScanMinimalQrTabContent(
     permissionDenied: Boolean,
     onRetryCameraPermission: () -> Unit,
     onStopCameraScan: () -> Unit,
-    onBindPreviewTextureView: (TextureView) -> Unit
+    onBindPreviewTextureView: (TextureView) -> Unit,
+    onRotateCameraPreview: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -401,7 +406,7 @@ private fun ScanMinimalQrTabContent(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(252.dp)
+                .height(276.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(Color(0xFF10141C))
                 .border(
@@ -425,6 +430,29 @@ private fun ScanMinimalQrTabContent(
                 )
             }
             QrReticleOverlay(isActive = isScanningCamera)
+            if (isScanningCamera) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color.Black.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                ) {
+                    IconButton(
+                        onClick = onRotateCameraPreview,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("qr_rotate_camera_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.RotateRight,
+                            contentDescription = "Rotate camera orientation 90 degrees",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)

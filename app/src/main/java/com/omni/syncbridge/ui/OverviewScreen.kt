@@ -422,10 +422,11 @@ fun OverviewScreen(
                 }
             }
 
-            // Section 2: Saved Devices (Emerges from top to bottom when previously paired devices exist)
+            // Section 2: Saved Devices (Unified list gathering saved mobile/tablet peers and neckband/audio accessories)
             item {
+                val savedAccessories = uiState.audioAccessoryHub.savedAccessories
                 AnimatedVisibility(
-                    visible = savedOfflineDevices.isNotEmpty(),
+                    visible = savedOfflineDevices.isNotEmpty() || savedAccessories.isNotEmpty(),
                     enter = expandVertically(
                         expandFrom = Alignment.Top,
                         animationSpec = tween(durationMillis = 280)
@@ -464,30 +465,7 @@ fun OverviewScreen(
                                 }
                             )
                         }
-                    }
-                }
-            }
 
-            // Section 3: Bluetooth Audio Accessories (Headphones / Neckbands / Earbuds)
-            item {
-                val savedAccessories = uiState.audioAccessoryHub.savedAccessories
-                AnimatedVisibility(
-                    visible = savedAccessories.isNotEmpty(),
-                    enter = expandVertically(
-                        expandFrom = Alignment.Top,
-                        animationSpec = tween(durationMillis = 280)
-                    ) + fadeIn(animationSpec = tween(durationMillis = 240)),
-                    exit = shrinkVertically(
-                        shrinkTowards = Alignment.Top,
-                        animationSpec = tween(durationMillis = 200)
-                    ) + fadeOut()
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = "Bluetooth Audio",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
                         savedAccessories.forEach { saved ->
                             val live = uiState.audioAccessoryHub.liveStatesByMac[saved.macAddress.uppercase()]
                             BluetoothAudioAccessoryCard(

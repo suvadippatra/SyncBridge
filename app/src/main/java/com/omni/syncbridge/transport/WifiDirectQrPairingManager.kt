@@ -354,6 +354,17 @@ class WifiDirectQrPairingManager(context: Context) {
         return openCameraWithPreview(textureView, onPayloadScanned)
     }
 
+    @Volatile
+    private var manualPreviewRotationOffsetDeg: Int = 0
+
+    fun rotateCameraPreview90Degrees() {
+        manualPreviewRotationOffsetDeg = (manualPreviewRotationOffsetDeg + 90) % 360
+        val tv = activePreviewTextureView
+        if (tv != null && tv.width > 0 && tv.height > 0) {
+            applyCenterCropTransform(tv, tv.width, tv.height)
+        }
+    }
+
     private fun applyCenterCropTransform(textureView: TextureView, viewWidth: Int, viewHeight: Int) {
         if (viewWidth <= 0 || viewHeight <= 0) return
         mainHandler.post {
@@ -363,30 +374,48 @@ class WifiDirectQrPairingManager(context: Context) {
                 val centerY = viewHeight / 2f
                 val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
                 @Suppress("DEPRECATION")
-                val displayRotation = wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
-                val displayDeg = when (displayRotation) {
-                    Surface.ROTATION_90 -> 90
+                val displayRotation = runCatching { textureView.display?.rotation }.getOrNull()
+                    ?: wm?.defaultDisplay?.rotation
+                    ?: Surface.ROTATION_0
+                val displayCompensationDeg = when (displayRotation) {
+                    Surface.ROTATION_90 -> 270
                     Surface.ROTATION_180 -> 180
-                    Surface.ROTATION_270 -> 270
+                    Surface.ROTATION_270 -> 90
                     else -> 0
                 }
-                // Effective rotation between camera buffer and current display orientation
-                val relRotation = (sensorOrientationDegrees - displayDeg + 360) % 360
-                val bufferRotatedPortrait = relRotation == 90 || relRotation == 270
-                val effectiveW = if (bufferRotatedPortrait) negotiatedCaptureHeight.toFloat() else negotiatedCaptureWidth.toFloat()
-                val effectiveH = if (bufferRotatedPortrait) negotiatedCaptureWidth.toFloat() else negotiatedCaptureHeight.toFloat()
-                val bufferAspect = (effectiveW / effectiveH.coerceAtLeast(1f)).coerceAtLeast(0.1f)
-                val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
-                val scaleX: Float
-                val scaleY: Float
-                if (viewAspect > bufferAspect) {
-                    scaleX = 1f
-                    scaleY = viewAspect / bufferAspect
+                val postRotateDeg = (displayCompensationDeg + manualPreviewRotationOffsetDeg) % 360
+
+                val uprightBufferW = if (sensorOrientationDegrees == 90 || sensorOrientationDegrees == 270) {
+                    negotiatedCaptureHeight.toFloat().coerceAtLeast(1f)
                 } else {
-                    scaleX = bufferAspect / viewAspect
-                    scaleY = 1f
+                    negotiatedCaptureWidth.toFloat().coerceAtLeast(1f)
                 }
-                matrix.setScale(scaleX, scaleY, centerX, centerY)
+                val uprightBufferH = if (sensorOrientationDegrees == 90 || sensorOrientationDegrees == 270) {
+                    negotiatedCaptureWidth.toFloat().coerceAtLeast(1f)
+                } else {
+                    negotiatedCaptureHeight.toFloat().coerceAtLeast(1f)
+                }
+
+                val viewRect = android.graphics.RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
+                val bufferRect = android.graphics.RectF(0f, 0f, uprightBufferW, uprightBufferH)
+                bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+                matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
+
+                val scale = if (postRotateDeg == 90 || postRotateDeg == 270) {
+                    maxOf(
+                        viewHeight.toFloat() / uprightBufferW,
+                        viewWidth.toFloat() / uprightBufferH
+                    )
+                } else {
+                    maxOf(
+                        viewWidth.toFloat() / uprightBufferW,
+                        viewHeight.toFloat() / uprightBufferH
+                    )
+                }
+                matrix.postScale(scale, scale, centerX, centerY)
+                if (postRotateDeg != 0) {
+                    matrix.postRotate(postRotateDeg.toFloat(), centerX, centerY)
+                }
                 textureView.setTransform(matrix)
             }
         }
@@ -482,6 +511,8 @@ class WifiDirectQrPairingManager(context: Context) {
             val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 targets.forEach { addTarget(it) }
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }
             @Suppress("DEPRECATION")
             camera.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
@@ -528,6 +559,7 @@ class WifiDirectQrPairingManager(context: Context) {
     companion object {
         private const val TAG = "WifiDirectQrPairing"
         const val DEFAULT_GROUP_OWNER_IP = "192.168.49.1"
+        private const val COMPACT_QR_PREFIX = "SB1|"
         private const val TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
         private val secureRandom = SecureRandom()
 
@@ -535,15 +567,97 @@ class WifiDirectQrPairingManager(context: Context) {
             repeat(length) { append(TOKEN_ALPHABET[secureRandom.nextInt(TOKEN_ALPHABET.length)]) }
         }
 
-        fun generateQrBitmap(payload: ControlPacket.QrPairingPayload, sizePx: Int = 512): Bitmap {
-            val normalizedPayload = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) {
+        /**
+         * Encodes a compact pipe-delimited `SB1|...` QR string (~65-95 chars instead of ~380 chars of JSON)
+         * so the generated QR code has low pixel density (large, crisp modules) for instant camera autofocus.
+         */
+        fun encodeCompactQrPayload(payload: ControlPacket.QrPairingPayload): String {
+            val normalized = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) {
                 payload
             } else {
                 payload.copy(btMac = "")
             }
-            val jsonPayload = PacketCodec.encodePacket(normalizedPayload)
-            val hints = mapOf(EncodeHintType.CHARACTER_SET to "UTF-8", EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M, EncodeHintType.MARGIN to 1)
-            val matrix = QRCodeWriter().encode(jsonPayload, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+            val modeCode = if (normalized.qrTransportMode == QrTransportMode.BLUETOOTH) "B" else "W"
+            val roleCode = when (normalized.topologyMode) {
+                TopologyMode.HOST -> "H"
+                TopologyMode.RECEIVER -> "R"
+                TopologyMode.SIMULTANEOUS -> "S"
+            }
+            val simFlag = if (normalized.hasSimCard) "1" else "0"
+            val safeName = normalized.deviceName.replace("|", " ").trim()
+            val lanIp = normalized.lanIpv4.ifBlank { normalized.lastKnownIp.orEmpty() }
+            val goIp = normalized.groupOwnerIp.takeUnless { it == DEFAULT_GROUP_OWNER_IP }.orEmpty()
+            val portStr = normalized.controlPort.takeUnless { it == LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT }?.toString().orEmpty()
+            val safeSsid = normalized.wifiDirectSsid.replace("|", "")
+            val safePass = normalized.wifiDirectPassphrase.replace("|", "")
+            return listOf(
+                "SB1",
+                modeCode,
+                roleCode,
+                simFlag,
+                normalized.deviceId.replace("|", ""),
+                safeName,
+                normalized.btMac.replace("|", ""),
+                lanIp.replace("|", ""),
+                goIp.replace("|", ""),
+                portStr,
+                safeSsid,
+                safePass,
+                normalized.sessionAuthToken.replace("|", ""),
+                normalized.verificationCode6Digit.replace("|", "")
+            ).joinToString("|")
+        }
+
+        fun decodeCompactQrPayload(rawText: String): ControlPacket.QrPairingPayload? {
+            if (!rawText.startsWith(COMPACT_QR_PREFIX)) return null
+            val parts = rawText.split("|")
+            if (parts.size < 13) return null
+            val mode = if (parts[1].equals("B", ignoreCase = true)) QrTransportMode.BLUETOOTH else QrTransportMode.WIFI
+            val role = when (parts[2].uppercase()) {
+                "H" -> TopologyMode.HOST
+                "R" -> TopologyMode.RECEIVER
+                else -> TopologyMode.SIMULTANEOUS
+            }
+            val hasSim = parts[3] == "1"
+            val deviceId = parts[4].trim()
+            if (deviceId.isEmpty()) return null
+            val deviceName = parts[5].trim().ifBlank { deviceId }
+            val btMac = if (mode == QrTransportMode.BLUETOOTH) parts[6].trim() else ""
+            val lanIp = parts[7].trim()
+            val goIp = parts[8].trim().ifBlank { DEFAULT_GROUP_OWNER_IP }
+            val port = parts[9].trim().toIntOrNull() ?: LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT
+            val ssid = parts[10].trim()
+            val pass = parts[11].trim()
+            val token = parts[12].trim()
+            val pin6 = parts.getOrNull(13)?.trim().orEmpty()
+            return ControlPacket.QrPairingPayload(
+                deviceId = deviceId,
+                deviceName = deviceName,
+                btMac = btMac,
+                wifiDirectMac = "",
+                topologyMode = role,
+                lastKnownIp = lanIp.ifBlank { null },
+                lanIpv4 = lanIp,
+                lanPrefixLength = 24,
+                wifiDirectSsid = ssid,
+                wifiDirectPassphrase = pass,
+                groupOwnerIp = goIp,
+                controlPort = port,
+                sessionAuthToken = token,
+                hasSimCard = hasSim,
+                qrTransportMode = mode,
+                verificationCode6Digit = pin6
+            )
+        }
+
+        fun generateQrBitmap(payload: ControlPacket.QrPairingPayload, sizePx: Int = 512): Bitmap {
+            val compactPayload = encodeCompactQrPayload(payload)
+            val hints = mapOf(
+                EncodeHintType.CHARACTER_SET to "UTF-8",
+                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
+                EncodeHintType.MARGIN to 2
+            )
+            val matrix = QRCodeWriter().encode(compactPayload, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
             val pixels = IntArray(sizePx * sizePx)
             for (y in 0 until sizePx) {
                 val offset = y * sizePx
@@ -558,9 +672,18 @@ class WifiDirectQrPairingManager(context: Context) {
         fun decodeQrPayloadFromBitmap(bitmap: Bitmap): ControlPacket.QrPairingPayload? {
             val (w, h) = bitmap.width to bitmap.height
             val pixels = IntArray(w * h).also { bitmap.getPixels(it, 0, w, 0, 0, w, h) }
-            val bin = BinaryBitmap(HybridBinarizer(RGBLuminanceSource(w, h, pixels)))
-            val hints = mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE), DecodeHintType.CHARACTER_SET to "UTF-8", DecodeHintType.TRY_HARDER to true)
-            return runCatching { parseDecodedQrString(MultiFormatReader().decode(bin, hints).text) }.getOrNull()
+            val source = RGBLuminanceSource(w, h, pixels)
+            val hints = mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                DecodeHintType.CHARACTER_SET to "UTF-8",
+                DecodeHintType.TRY_HARDER to true
+            )
+            val reader = MultiFormatReader()
+            return runCatching {
+                parseDecodedQrString(reader.decode(BinaryBitmap(HybridBinarizer(source)), hints).text)
+            }.getOrNull() ?: runCatching {
+                parseDecodedQrString(reader.decode(BinaryBitmap(com.google.zxing.common.GlobalHistogramBinarizer(source)), hints).text)
+            }.getOrNull()
         }
 
         fun decodeQrPayloadFromLuminance(yBytes: ByteArray, width: Int, height: Int, rowStride: Int = width): ControlPacket.QrPairingPayload? {
@@ -583,13 +706,36 @@ class WifiDirectQrPairingManager(context: Context) {
                 DecodeHintType.ALSO_INVERTED to true
             )
             val reader = MultiFormatReader()
-            val direct = runCatching {
-                val bin = BinaryBitmap(HybridBinarizer(PlanarYUVLuminanceSource(packed, width, height, 0, 0, width, height, false)))
-                parseDecodedQrString(reader.decode(bin, hints).text)
-            }.getOrNull()
-            if (direct != null) return direct
 
-            // Fallback: 90-degree clockwise rotation for portrait camera orientation
+            fun tryDecodeSource(source: PlanarYUVLuminanceSource): ControlPacket.QrPairingPayload? {
+                runCatching {
+                    val decoded = parseDecodedQrString(reader.decode(BinaryBitmap(HybridBinarizer(source)), hints).text)
+                    if (decoded != null) return decoded
+                }
+                runCatching {
+                    val decoded = parseDecodedQrString(
+                        reader.decode(BinaryBitmap(com.google.zxing.common.GlobalHistogramBinarizer(source)), hints).text
+                    )
+                    if (decoded != null) return decoded
+                }
+                return null
+            }
+
+            // Fast path 1: center 70% reticle crop (ignores outer clutter and focuses on viewfinder box)
+            if (width >= 200 && height >= 200) {
+                val cropW = (width * 0.72f).toInt()
+                val cropH = (height * 0.72f).toInt()
+                val left = (width - cropW) / 2
+                val top = (height - cropH) / 2
+                val croppedSource = PlanarYUVLuminanceSource(packed, width, height, left, top, cropW, cropH, false)
+                tryDecodeSource(croppedSource)?.let { return it }
+            }
+
+            // Path 2: full frame
+            val fullSource = PlanarYUVLuminanceSource(packed, width, height, 0, 0, width, height, false)
+            tryDecodeSource(fullSource)?.let { return it }
+
+            // Path 3: 90-degree clockwise rotation for portrait camera orientation
             return runCatching {
                 val rotated = ByteArray(width * height)
                 for (y in 0 until height) {
@@ -598,14 +744,17 @@ class WifiDirectQrPairingManager(context: Context) {
                         rotated[x * height + (height - 1 - y)] = packed[rowOffset + x]
                     }
                 }
-                val rotatedBin = BinaryBitmap(HybridBinarizer(PlanarYUVLuminanceSource(rotated, height, width, 0, 0, height, width, false)))
-                parseDecodedQrString(reader.decode(rotatedBin, hints).text)
+                val rotatedSource = PlanarYUVLuminanceSource(rotated, height, width, 0, 0, height, width, false)
+                tryDecodeSource(rotatedSource)
             }.getOrNull()
         }
 
         fun parseDecodedQrString(rawText: String): ControlPacket.QrPairingPayload? {
             val trimmed = rawText.trim()
             if (trimmed.isEmpty()) return null
+            if (trimmed.startsWith(COMPACT_QR_PREFIX)) {
+                return decodeCompactQrPayload(trimmed)
+            }
             val decoded = runCatching { PacketCodec.decodePacket(trimmed) as? ControlPacket.QrPairingPayload }.getOrNull()
                 ?: runCatching { PacketCodec.json.decodeFromString<ControlPacket.QrPairingPayload>(trimmed) }.getOrNull()
                 ?: return null

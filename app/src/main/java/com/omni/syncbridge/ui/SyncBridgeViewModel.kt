@@ -1580,6 +1580,14 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         }
         _uiState.update { it.copy(isQrCameraScanning = false) }
     }
+    fun rotateQrCameraPreview() {
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        if (router != null) {
+            router.qrPairingManager.rotateCameraPreview90Degrees()
+        } else {
+            fallbackQrPairingManager.rotateCameraPreview90Degrees()
+        }
+    }
     fun connectFromQrPayload(payload: ControlPacket.QrPairingPayload) {
         val existingSaved = settingsStore.getSavedPeer(payload.deviceId)
         val fastIp = payload.lanIpv4.ifBlank { payload.lastKnownIp.orEmpty() }

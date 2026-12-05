@@ -244,6 +244,9 @@ class TransportPacketCoordinator(
                     rawPacket.state.btSignalPercent > 0 -> rawPacket.state.btSignalPercent
                     else -> router.bluetoothTransport.getPeerBtSignalPercent(btAddress ?: canonicalId)
                 }
+                val isSavedPeer = router.settingsStore.findSavedPeerByIdOrMac(canonicalId, btAddress) != null
+                val isStillVerifying = !isSavedPeer &&
+                    mergedExisting?.connectionLifecycleState == ConnectionLifecycleState.VERIFYING
                 val base = rawPacket.state.copy(
                     deviceId = canonicalId,
                     ipAddress = resolvedIp,
@@ -254,11 +257,15 @@ class TransportPacketCoordinator(
                     ),
                     lastSeenEpochMs = now,
                     hasLiveTelemetry = true,
-                    connectionLifecycleState = ConnectionLifecycleState.CONNECTED
+                    connectionLifecycleState = if (isStillVerifying) {
+                        ConnectionLifecycleState.VERIFYING
+                    } else {
+                        ConnectionLifecycleState.CONNECTED
+                    }
                 )
                 val state = enrichPeerWithSavedRecord(base, btAddress)
                 peerMap[canonicalId] = state
-                if (rawPacket.meshTelemetry.isNotEmpty()) {
+                if (!isStillVerifying && rawPacket.meshTelemetry.isNotEmpty()) {
                     rawPacket.meshTelemetry.forEach { peer ->
                         if (peer.deviceId.isNotBlank() && peer.deviceId != router.localDeviceId && !peerMap.containsKey(peer.deviceId)) {
                             peerMap[peer.deviceId] = peer.copy(
@@ -269,19 +276,23 @@ class TransportPacketCoordinator(
                         }
                     }
                 }
-                autoPersistConnectedPeer(state, btAddress, rawPacket.state.capabilities.sessionAuthToken)
+                if (!isStillVerifying) {
+                    autoPersistConnectedPeer(state, btAddress, rawPacket.state.capabilities.sessionAuthToken)
+                    router.clearConnectingPeerIfMatches(canonicalId, btAddress, state.ipAddress)
+                }
                 if (state.deviceName.isNotBlank()) {
                     router.bluetoothTransport.updatePeerFriendlyName(btAddress, canonicalId, state.deviceName)
                 }
-                router.clearConnectingPeerIfMatches(canonicalId, btAddress, state.ipAddress)
                 router.publishPeersInternal()
-                router.flushPendingWakeCommands(canonicalId)
-                router.fileAndStreamServer.drainOfflineQueueForPeer(state) { pkt ->
-                    router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
-                }
-                if (router.fileAndStreamServer.state.value.isTransportElevating && !state.ipAddress.isNullOrBlank()) {
-                    router.ensureFileServerStarted()
-                    router.fileAndStreamServer.onFileExplorerOpened(router.peers.value, router.health.value)
+                if (!isStillVerifying) {
+                    router.flushPendingWakeCommands(canonicalId)
+                    router.fileAndStreamServer.drainOfflineQueueForPeer(state) { pkt ->
+                        router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
+                    }
+                    if (router.fileAndStreamServer.state.value.isTransportElevating && !state.ipAddress.isNullOrBlank()) {
+                        router.ensureFileServerStarted()
+                        router.fileAndStreamServer.onFileExplorerOpened(router.peers.value, router.health.value)
+                    }
                 }
             }
 
@@ -384,32 +395,44 @@ class TransportPacketCoordinator(
             }
             is ControlPacket.HeadsetHandoffCommand -> router.headphoneController.handleRemoteHandoffCommand(rawPacket)
             is ControlPacket.ContactsSyncPacket -> {
-                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }
+                    .orEmpty()
+                    .ifBlank { rawPacket.sourceDeviceId }
                 val enriched = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = cleanPeer) else rawPacket
                 effectivePacket = enriched
                 router.personalDataSyncManager.onRemoteContactsReceived(enriched, cleanPeer)
             }
             is ControlPacket.CallHistorySyncPacket -> {
-                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }
+                    .orEmpty()
+                    .ifBlank { rawPacket.sourceDeviceId }
                 val enriched = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = cleanPeer) else rawPacket
                 effectivePacket = enriched
                 router.personalDataSyncManager.onRemoteCallHistoryReceived(enriched, cleanPeer)
             }
             is ControlPacket.SmsSyncPacket -> {
-                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }
+                    .orEmpty()
+                    .ifBlank { rawPacket.sourceDeviceId }
                 val enriched = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = cleanPeer) else rawPacket
                 effectivePacket = enriched
                 router.personalDataSyncManager.onRemoteSmsSyncReceived(enriched, cleanPeer)
             }
             is ControlPacket.SendSmsCommand -> router.personalDataSyncManager.handleIncomingSendSmsCommand(rawPacket)
             is ControlPacket.DataSyncRequest -> {
-                router.personalDataSyncManager.handleDataSyncRequest(rawPacket)
                 val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                if (cleanPeer.isNotBlank()) {
+                    router.personalDataSyncManager.setActivePeerId(cleanPeer)
+                }
+                router.personalDataSyncManager.handleDataSyncRequest(rawPacket)
                 router.replayActiveNotificationsToPeer(cleanPeer)
             }
             is ControlPacket.DeltaSyncRequestPacket -> {
-                router.personalDataSyncManager.handleDeltaSyncRequest(rawPacket)
                 val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                if (cleanPeer.isNotBlank()) {
+                    router.personalDataSyncManager.setActivePeerId(cleanPeer)
+                }
+                router.personalDataSyncManager.handleDeltaSyncRequest(rawPacket)
                 router.replayActiveNotificationsToPeer(cleanPeer)
             }
             is ControlPacket.RemoteContactMutationCommand -> router.personalDataSyncManager.handleRemoteContactMutationCommand(rawPacket)

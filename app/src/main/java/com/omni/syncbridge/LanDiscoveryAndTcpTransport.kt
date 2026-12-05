@@ -134,7 +134,8 @@ class LanDiscoveryAndTcpTransport(
         val writer: BufferedWriter,
         @Volatile var readerJob: Job? = null,
         @Volatile var isAuthenticated: Boolean = false,
-        @Volatile var pendingChallengeNonceHex: String = ""
+        @Volatile var pendingChallengeNonceHex: String = "",
+        @Volatile var lastActivityAtMs: Long = System.currentTimeMillis()
     ) {
         private val writeLock = Any()
 
@@ -219,8 +220,12 @@ class LanDiscoveryAndTcpTransport(
         publishDiscoveredLanPeers()
     }
 
-    private fun isRoleCompatible(@Suppress("UNUSED_PARAMETER") remoteMode: TopologyMode): Boolean {
-        return true
+    private fun isRoleCompatible(remoteMode: TopologyMode): Boolean {
+        return when (localTopologyMode) {
+            TopologyMode.RECEIVER -> remoteMode != TopologyMode.RECEIVER
+            TopologyMode.HOST -> remoteMode != TopologyMode.HOST
+            TopologyMode.SIMULTANEOUS -> true
+        }
     }
 
     private fun publishDiscoveredLanPeers() {
@@ -241,8 +246,21 @@ class LanDiscoveryAndTcpTransport(
         timeoutMs: Int = 450
     ): Boolean = withContext(Dispatchers.IO) {
         if (host.isBlank() || isLocalAddress(host)) return@withContext false
-        if (expectedPeerId != null && activeConnections.containsKey(expectedPeerId)) return@withContext true
-        if (activeConnections.values.any { it.remoteIp == host }) return@withContext true
+        val now = System.currentTimeMillis()
+        val existingById = expectedPeerId?.let { activeConnections[it] }
+        if (existingById != null) {
+            if (!existingById.socket.isClosed && (now - existingById.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+                return@withContext true
+            }
+            removeConnection(existingById.peerId, expectedConn = existingById)
+        }
+        val existingByIp = activeConnections.values.firstOrNull { it.remoteIp == host }
+        if (existingByIp != null) {
+            if (!existingByIp.socket.isClosed && (now - existingByIp.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+                return@withContext true
+            }
+            removeConnection(existingByIp.peerId, expectedConn = existingByIp)
+        }
 
         var rawSocket: Socket? = null
         try {
@@ -263,14 +281,22 @@ class LanDiscoveryAndTcpTransport(
             onSocketConnectFailed(targetId, "Invalid or local host address")
             return
         }
-        if (expectedPeerId != null && activeConnections.containsKey(expectedPeerId)) {
-            onSocketConnected(expectedPeerId, host)
-            return
+        val now = System.currentTimeMillis()
+        val existingById = expectedPeerId?.let { activeConnections[it] }
+        if (existingById != null) {
+            if (!existingById.socket.isClosed && (now - existingById.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+                onSocketConnected(existingById.peerId, host)
+                return
+            }
+            removeConnection(existingById.peerId, expectedConn = existingById)
         }
         val existingByIp = activeConnections.values.firstOrNull { it.remoteIp == host && !it.socket.isClosed }
         if (existingByIp != null) {
-            onSocketConnected(existingByIp.peerId, host)
-            return
+            if ((now - existingByIp.lastActivityAtMs) < STALE_SOCKET_IDLE_MS) {
+                onSocketConnected(existingByIp.peerId, host)
+                return
+            }
+            removeConnection(existingByIp.peerId, expectedConn = existingByIp)
         }
         if (!connectingHosts.add(host)) return
 
@@ -434,10 +460,22 @@ class LanDiscoveryAndTcpTransport(
                 tcpServerSocket = server
                 while (isActive && isRunning) {
                     val client = server.accept()
-                    client.tcpNoDelay = true
-                    client.keepAlive = true
-                    val remoteIp = client.inetAddress?.hostAddress.orEmpty()
-                    handleConnectedSocket(client, fallbackPeerId = "lan-$remoteIp", isInbound = true)
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            client.tcpNoDelay = true
+                            client.keepAlive = true
+                            if (client is SSLSocket) {
+                                client.soTimeout = TLS_HANDSHAKE_TIMEOUT_MS
+                                client.startHandshake()
+                                client.soTimeout = 0
+                            }
+                            val remoteIp = client.inetAddress?.hostAddress.orEmpty()
+                            handleConnectedSocket(client, fallbackPeerId = "lan-$remoteIp", isInbound = true)
+                        }.onFailure { err ->
+                            Log.w(TAG, "Inbound TCP/TLS client failed handshake: ${err.message}")
+                            runCatching { client.close() }
+                        }
+                    }
                 }
             }.onFailure { e ->
                 Log.w(TAG, "TCP server stopped: ${e.message}")
@@ -447,12 +485,13 @@ class LanDiscoveryAndTcpTransport(
 
     private fun handleConnectedSocket(socket: Socket, fallbackPeerId: String, isInbound: Boolean) {
         val remoteIp = socket.inetAddress?.hostAddress ?: fallbackPeerId
-        val existingForIp = activeConnections.values.firstOrNull { it.remoteIp == remoteIp && !it.socket.isClosed }
-        if (existingForIp != null && existingForIp.isAuthenticated) {
-            runCatching { socket.close() }
-            return
+        // Assign inbound sockets a unique temporary key until HandshakeHelloPacket arrives so that
+        // simultaneous cross-connects do not kill each other's outbound socket before rekeyTcpConnection!
+        val initialKey = if (isInbound) {
+            "lan-in-$remoteIp-${System.nanoTime() and 0xFFFF}"
+        } else {
+            fallbackPeerId
         }
-        val initialKey = existingForIp?.peerId ?: fallbackPeerId
         val writer = BufferedWriter(OutputStreamWriter(socket.outputStream, StandardCharsets.UTF_8))
         val reader = BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8))
 
@@ -464,7 +503,10 @@ class LanDiscoveryAndTcpTransport(
             writer = writer,
             readerJob = null
         )
-        activeConnections.put(initialKey, conn)?.close()
+        val displaced = activeConnections.put(initialKey, conn)
+        if (displaced != null && displaced !== conn) {
+            displaced.close()
+        }
 
         val readerJob = scope.launch {
             var currentKey = initialKey
@@ -521,6 +563,7 @@ class LanDiscoveryAndTcpTransport(
         socket: Socket,
         connRef: PeerTcpConnection
     ): String {
+        connRef.lastActivityAtMs = System.currentTimeMillis()
         val decodedLine = openLineFromWire(line)
         if (decodedLine == null) {
             Log.w(TAG, "Dropped tampered or undecryptable XChaCha20 TCP frame from $remoteIp")
@@ -638,12 +681,17 @@ class LanDiscoveryAndTcpTransport(
         activeConnections.remove(oldKey, conn)
         val existing = activeConnections[newKey]
         if (existing != null && existing !== conn && !existing.socket.isClosed && existing.isAuthenticated) {
-            // Both sides deterministically agree: the peer with smaller deviceId keeps its OUTBOUND socket;
-            // the peer with larger deviceId keeps its INBOUND socket -> same physical TCP connection!
-            val shouldKeepInbound = localDeviceId > newKey
-            if (conn.isInbound != shouldKeepInbound) {
-                conn.close()
-                return
+            val now = System.currentTimeMillis()
+            val isSimultaneousCrossConnect =
+                existing.isInbound != conn.isInbound && (now - existing.lastActivityAtMs) < SIMULTANEOUS_CONNECT_WINDOW_MS
+            if (isSimultaneousCrossConnect) {
+                // Both sides deterministically agree: the peer with smaller deviceId keeps its OUTBOUND socket;
+                // the peer with larger deviceId keeps its INBOUND socket -> same physical TCP connection!
+                val shouldKeepInbound = localDeviceId > newKey
+                if (conn.isInbound != shouldKeepInbound) {
+                    conn.close()
+                    return
+                }
             }
         }
         val displaced = activeConnections.put(newKey, conn)
@@ -959,6 +1007,8 @@ class LanDiscoveryAndTcpTransport(
         private const val STEADY_BEACON_MS = 10_000L
         private const val IDLE_BEACON_MS = 25_000L
         private const val LAN_DISCOVERY_STALE_MS = 45_000L
+        private const val STALE_SOCKET_IDLE_MS = 12_000L
+        private const val SIMULTANEOUS_CONNECT_WINDOW_MS = 5_000L
         private const val XCHACHA_LINE_PREFIX = "XCHACHA1:"
         private const val TCP_PACKET_SEAL_CONTEXT = "syncbridge-lan-tcp-v1"
         private val TCP_PACKET_SEAL_AAD = "omnisync-tcp-frame-v1".toByteArray(StandardCharsets.UTF_8)

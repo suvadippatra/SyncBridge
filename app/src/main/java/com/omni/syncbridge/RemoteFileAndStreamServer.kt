@@ -295,6 +295,7 @@ class RemoteFileAndStreamServer(
                         timestampMs = System.currentTimeMillis()
                     )
                     transferQueue.upsertRecord(directRecord)
+                    val fastTimeoutMs = if (isBluetoothConnected && resolvedSize <= MAX_BT_SMALL_FILE_BYTES) 2_200 else 8_000
                     val directRes = streamUriDirectlyToPeer(
                         peerHost = peerIp,
                         peerPort = effectivePort,
@@ -302,6 +303,7 @@ class RemoteFileAndStreamServer(
                         sourceUri = sourceUri,
                         explicitFileName = safeName,
                         totalLen = resolvedSize,
+                        connectTimeoutMs = fastTimeoutMs,
                         onProgressBytes = { sentBytes ->
                             transferQueue.updateTransferProgress(
                                 directRecord.transferId,
@@ -392,6 +394,7 @@ class RemoteFileAndStreamServer(
         sourceUri: Uri,
         explicitFileName: String,
         totalLen: Long,
+        connectTimeoutMs: Int = 8_000,
         onProgressBytes: (Long) -> Unit = {}
     ): Result<UploadResultResponse> = withContext(Dispatchers.IO) {
         val cleanHost = peerHost.trim()
@@ -405,12 +408,12 @@ class RemoteFileAndStreamServer(
         runCatching {
             val encDir = URLEncoder.encode(remoteTargetDir, StandardCharsets.UTF_8.name())
             val encName = URLEncoder.encode(explicitFileName, StandardCharsets.UTF_8.name())
-            val token = sessionTokenProvider()
+            val token = peerTokenResolver(cleanHost)?.takeIf { it.isNotBlank() } ?: sessionTokenProvider()
             val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
             val conn = (URL("http://$cleanHost:$peerPort/api/upload?path=$encDir&filename=$encName$tokenParam").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 8_000
+                connectTimeout = connectTimeoutMs
                 readTimeout = 60_000
                 setFixedLengthStreamingMode(totalLen)
                 setRequestProperty("Content-Type", "application/octet-stream")
@@ -785,18 +788,22 @@ class RemoteFileAndStreamServer(
         }.onFailure { err -> _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, lastError = err.message, statusNote = err.message ?: "Upload failed") }
     }
 
+    private fun resolveAuthTokenForHost(peerHost: String): String? =
+        peerTokenResolver(peerHost.trim())?.takeIf { it.isNotBlank() }
+            ?: sessionTokenProvider()?.takeIf { it.isNotBlank() }
+
     fun buildStreamUrl(peerHost: String, peerPort: Int = activePort, remotePath: String): String =
-        "http://$peerHost:$peerPort/api/stream?path=" + URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name()) + (sessionTokenProvider()?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: "")
+        "http://$peerHost:$peerPort/api/stream?path=" + URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name()) + (resolveAuthTokenForHost(peerHost)?.let { "&token=$it" } ?: "")
 
     fun buildThumbnailUrl(peerHost: String, peerPort: Int = activePort, remotePath: String, sealedThumbnailToken: String = ""): String {
         if (sealedThumbnailToken.isNotBlank()) {
             return buildSealedResourceUrl(peerHost, peerPort, sealedThumbnailToken)
         }
-        return "http://$peerHost:$peerPort/api/thumbnail?path=" + URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name()) + (sessionTokenProvider()?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: "")
+        return "http://$peerHost:$peerPort/api/thumbnail?path=" + URLEncoder.encode(remotePath, StandardCharsets.UTF_8.name()) + (resolveAuthTokenForHost(peerHost)?.let { "&token=$it" } ?: "")
     }
 
     fun buildSealedResourceUrl(peerHost: String, peerPort: Int = activePort, sealedToken: String): String =
-        "http://$peerHost:$peerPort/api/resource?id=" + URLEncoder.encode(sealedToken, StandardCharsets.UTF_8.name()) + (sessionTokenProvider()?.takeIf { it.isNotBlank() }?.let { "&token=$it" } ?: "")
+        "http://$peerHost:$peerPort/api/resource?id=" + URLEncoder.encode(sealedToken, StandardCharsets.UTF_8.name()) + (resolveAuthTokenForHost(peerHost)?.let { "&token=$it" } ?: "")
 
     fun registerProxyUri(contentUri: Uri, preferredHostIp: String? = null): String? {
         registeredProxyUris.add(contentUri.toString())

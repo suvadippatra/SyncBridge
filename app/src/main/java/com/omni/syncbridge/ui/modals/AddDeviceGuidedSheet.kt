@@ -177,14 +177,26 @@ fun AddDeviceGuidedSheet(
         ?: if (topologyMode == TopologyMode.RECEIVER) TopologyMode.RECEIVER else TopologyMode.HOST
     val targetOppositeRole = if (effectiveRole == TopologyMode.HOST) TopologyMode.RECEIVER else TopologyMode.HOST
 
-    val roleFilteredBtPeers = remember(discoveredBtDevices) {
+    val roleFilteredBtPeers = remember(discoveredBtDevices, effectiveRole) {
         discoveredBtDevices.filter { dev ->
-            dev.deviceClass != BtDeviceClassIcon.AUDIO
+            if (dev.deviceClass == BtDeviceClassIcon.AUDIO) return@filter false
+            val advRole = dev.advertisedRole
+            when (effectiveRole) {
+                TopologyMode.RECEIVER -> advRole != TopologyMode.RECEIVER
+                TopologyMode.HOST -> advRole != TopologyMode.HOST
+                TopologyMode.SIMULTANEOUS -> true
+            }
         }
     }
 
-    val roleFilteredWifiPeers = remember(discoveredLanPeers) {
-        discoveredLanPeers
+    val roleFilteredWifiPeers = remember(discoveredLanPeers, effectiveRole) {
+        discoveredLanPeers.filter { peer ->
+            when (effectiveRole) {
+                TopologyMode.RECEIVER -> peer.topologyMode != TopologyMode.RECEIVER
+                TopologyMode.HOST -> peer.topologyMode != TopologyMode.HOST
+                TopologyMode.SIMULTANEOUS -> true
+            }
+        }
     }
 
     ElevatedCard(

@@ -606,14 +606,19 @@ class PersonalDataSyncManager(
 
     fun onRemoteContactsReceived(packet: ControlPacket.ContactsSyncPacket, fallbackPeerId: String = "") {
         val sourceId = packet.sourceDeviceId.ifBlank { fallbackPeerId }.trim()
-        val merged = if (packet.pageOffset > 0) {
-            (_state.value.contacts + packet.contacts)
-                .distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
-        } else if (packet.contacts.isNotEmpty()) {
-            (packet.contacts + _state.value.contacts)
-                .distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
+        val baseContacts = if (sourceId.isNotEmpty() && _state.value.activePeerId.isNotEmpty() && sourceId != _state.value.activePeerId) {
+            perPeerSnapshots[sourceId]?.contacts.orEmpty()
         } else {
             _state.value.contacts
+        }
+        val merged = if (packet.pageOffset > 0) {
+            (baseContacts + packet.contacts)
+                .distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
+        } else if (packet.contacts.isNotEmpty()) {
+            (packet.contacts + baseContacts)
+                .distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
+        } else {
+            baseContacts
         }
         val now = if (packet.syncedAtMs > 0L) packet.syncedAtMs else System.currentTimeMillis()
         if (sourceId.isNotEmpty()) {
@@ -725,12 +730,17 @@ class PersonalDataSyncManager(
 
     fun onRemoteCallHistoryReceived(packet: ControlPacket.CallHistorySyncPacket, fallbackPeerId: String = "") {
         val sourceId = packet.sourceDeviceId.ifBlank { fallbackPeerId }.trim()
+        val baseHistory = if (sourceId.isNotEmpty() && _state.value.activePeerId.isNotEmpty() && sourceId != _state.value.activePeerId) {
+            perPeerSnapshots[sourceId]?.callHistory.orEmpty()
+        } else {
+            _state.value.callHistory
+        }
         val merged = when {
             packet.pageOffset > 0 ->
-                (_state.value.callHistory + packet.entries).distinctBy { "${it.id}_${it.timestampMs}" }
-            packet.entries.isEmpty() -> _state.value.callHistory
+                (baseHistory + packet.entries).distinctBy { "${it.id}_${it.timestampMs}" }
+            packet.entries.isEmpty() -> baseHistory
             else ->
-                (packet.entries + _state.value.callHistory)
+                (packet.entries + baseHistory)
                     .distinctBy { "${it.id}_${it.timestampMs}" }
                     .sortedByDescending { it.timestampMs }
         }
@@ -939,14 +949,19 @@ class PersonalDataSyncManager(
             _state.value.recentOtps
         }
 
+        val baseThreads = if (sourceId.isNotEmpty() && _state.value.activePeerId.isNotEmpty() && sourceId != _state.value.activePeerId) {
+            perPeerSnapshots[sourceId]?.smsThreads.orEmpty()
+        } else {
+            _state.value.smsThreads
+        }
         val incomingThreads = when {
             packet.pageOffset > 0 ->
-                (_state.value.smsThreads + packet.threads).distinctBy { it.threadId }
+                (baseThreads + packet.threads).distinctBy { it.threadId }
             packet.threads.isNotEmpty() ->
-                (packet.threads + _state.value.smsThreads)
+                (packet.threads + baseThreads)
                     .distinctBy { it.threadId }
                     .sortedByDescending { it.lastTimestampMs }
-            else -> _state.value.smsThreads
+            else -> baseThreads
         }
         val updatedThreadMap = _state.value.threadMessagesByThreadId.toMutableMap()
         incomingThreads.forEach { summary ->
@@ -1297,6 +1312,8 @@ class PersonalDataSyncManager(
             val subId = runCatching {
                 val sm = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
                 sm?.getActiveSubscriptionInfoForSimSlotIndex(simSlotIndex)?.subscriptionId
+                    ?: sm?.activeSubscriptionInfoList?.firstOrNull { it.simSlotIndex == simSlotIndex }?.subscriptionId
+                    ?: sm?.activeSubscriptionInfoList?.getOrNull(simSlotIndex)?.subscriptionId
             }.getOrNull()
             if (subId != null && subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
                 return subId

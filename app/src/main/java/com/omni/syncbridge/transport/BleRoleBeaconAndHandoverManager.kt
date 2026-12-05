@@ -187,9 +187,12 @@ class BleRoleBeaconAndHandoverManager(
             .build()
 
         runCatching {
-            if (includeScanResponseDeviceName) {
+            if (includeScanResponseDeviceName && request.localDeviceName.isNotBlank()) {
+                val fullNameBytes = truncateUtf8Bytes(request.localDeviceName, MAX_SCAN_RESPONSE_NAME_BYTES)
                 val scanResponse = AdvertiseData.Builder()
-                    .setIncludeDeviceName(true)
+                    .setIncludeDeviceName(false)
+                    .setIncludeTxPowerLevel(false)
+                    .addServiceData(ParcelUuid(BEACON_NAME_UUID), fullNameBytes)
                     .build()
                 advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback)
             } else {
@@ -263,11 +266,15 @@ class BleRoleBeaconAndHandoverManager(
             ?: record.getServiceData(legacyUuid)
             ?: return
         val mac = result.device?.address?.uppercase() ?: return
+        val fullNameFromUuid = record.getServiceData(ParcelUuid(BEACON_NAME_UUID))
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { String(it, StandardCharsets.UTF_8).trim() }
+            ?.takeIf { it.isNotBlank() && !isRawMacAddress(it) }
         val scanResponseName = record.deviceName?.trim()?.takeIf { it.isNotBlank() && !isRawMacAddress(it) }
         val btDeviceName = runCatching { result.device?.name }.getOrNull()
             ?.trim()
             ?.takeIf { it.isNotBlank() && !isRawMacAddress(it) }
-        val fallbackName = scanResponseName ?: btDeviceName ?: ""
+        val fallbackName = fullNameFromUuid ?: scanResponseName ?: btDeviceName ?: ""
         val decoded = decodeServiceData(
             raw = rawData,
             macAddress = mac,
@@ -328,8 +335,11 @@ class BleRoleBeaconAndHandoverManager(
         private const val MAGIC_BYTE_1: Byte = 0x53 // 'S'
         val BEACON_SERVICE_UUID: java.util.UUID =
             java.util.UUID.fromString("0000f455-0000-1000-8000-00805f9b34fb")
+        val BEACON_NAME_UUID: java.util.UUID =
+            java.util.UUID.fromString("0000f456-0000-1000-8000-00805f9b34fb")
 
         const val MAX_SERVICE_DATA_NAME_BYTES = 10
+        const val MAX_SCAN_RESPONSE_NAME_BYTES = 22
         const val MAX_SERVICE_DATA_BYTES = 19
         const val MAX_SERVICE_DATA_V2_BYTES = 22
         private const val HEADER_FLAG_TABLET = 0x80

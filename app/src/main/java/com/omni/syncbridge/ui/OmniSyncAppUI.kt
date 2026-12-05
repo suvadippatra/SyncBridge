@@ -1267,6 +1267,7 @@ fun OmniSyncAppUI(
                 onDismiss = { showQrPairingModal = false },
                 onPrepareWifiDirectQrGroup = { viewModel.prepareWifiDirectQrGroup() },
                 onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) },
+                onRotateCameraPreview = { viewModel.rotateQrCameraPreview() },
                 initialTransportMode = qrModalTransportMode,
                 selectedRole = uiState.topologyMode
             )
