@@ -355,12 +355,33 @@ class SyncBridgeSettingsStore(context: Context) {
         prefs.edit().putString(KEY_AUDIO_EQ_PRESET, preset.name).apply()
     }
 
-    fun getSavedPeer(id: String): SavedPeerRecord? =
-        _savedPeers.value.firstOrNull { it.deviceId == id }
+    fun getSavedPeer(id: String): SavedPeerRecord? {
+        val clean = id.trim()
+        if (clean.isEmpty()) return null
+        return _savedPeers.value.firstOrNull {
+            it.deviceId.equals(clean, ignoreCase = true) ||
+                (it.btMac.isNotBlank() && it.btMac.equals(clean, ignoreCase = true))
+        }
+    }
+
+    fun findSavedPeerByIdOrMac(deviceId: String?, btMac: String?): SavedPeerRecord? {
+        val cleanId = deviceId?.trim().orEmpty()
+        val cleanMac = btMac?.trim()?.uppercase().orEmpty()
+        if (cleanId.isNotEmpty()) {
+            _savedPeers.value.firstOrNull { it.deviceId.equals(cleanId, ignoreCase = true) }?.let { return it }
+        }
+        if (cleanMac.isNotEmpty()) {
+            _savedPeers.value.firstOrNull { it.btMac.equals(cleanMac, ignoreCase = true) }?.let { return it }
+        }
+        return null
+    }
 
     fun saveOrUpdatePeer(peer: SavedPeerRecord) {
         val current = _savedPeers.value.toMutableList()
-        val idx = current.indexOfFirst { it.deviceId == peer.deviceId }
+        val idx = current.indexOfFirst {
+            it.deviceId == peer.deviceId ||
+                (peer.btMac.isNotBlank() && it.btMac.equals(peer.btMac, ignoreCase = true))
+        }
         if (idx >= 0) {
             current[idx] = peer
         } else {

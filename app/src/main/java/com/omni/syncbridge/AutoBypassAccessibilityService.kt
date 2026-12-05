@@ -291,6 +291,18 @@ class AutoBypassAccessibilityService : AccessibilityService() {
         }
 
         /**
+         * Clicks incoming/active call Answer or Reject/End UI buttons in the active dialer window.
+         */
+        fun clickCallActionButton(isAnswer: Boolean): Boolean {
+            val labels = if (isAnswer) {
+                listOf("Answer", "Accept", "Pick up", "Swipe up to answer", "Accept call")
+            } else {
+                listOf("Decline", "Reject", "End call", "Hang up", "Dismiss", "End")
+            }
+            return clickButtonByLabel(labels)
+        }
+
+        /**
          * Executes a remote screen control JSON command (`tap`, `touch`, `swipe`, `scroll`, `key`, `text`).
          * Coordinates may be normalized `[0.0..1.0]` (preferred) or absolute pixels (`> 1.0`).
          * Strictly blocked whenever [BankingAppPauseGuard.isPaused] is active.

@@ -131,7 +131,8 @@ data class SyncBridgeUiState(
     val securityDialogPeerId: String? = null,
     val showDeviceLatencyTelemetry: Boolean = false,
     val networkTelemetry: com.omni.syncbridge.transport.NetworkTelemetryDashboardState =
-        com.omni.syncbridge.transport.NetworkTelemetryDashboardState()
+        com.omni.syncbridge.transport.NetworkTelemetryDashboardState(),
+    val remoteAppCatalog: List<RemoteAppEntry> = emptyList()
 )
 
 /**
@@ -209,7 +210,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             scope = viewModelScope,
             settingsStore = settingsStore,
             headphoneControllerProvider = { activeHeadphoneController() }
-        ).also { it.start() }
+        )
     }
     private val fallbackRemoteScreenHost by lazy {
         com.omni.syncbridge.remote.RemoteScreenWebSocketServer(
@@ -230,7 +231,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
     private val fallbackDesktopPresentation by lazy {
-        com.omni.syncbridge.desktop.DesktopPresentationManager(application).also { it.startMonitoring() }
+        com.omni.syncbridge.desktop.DesktopPresentationManager(application)
     }
     private val fallbackArGlasses by lazy {
         com.omni.syncbridge.desktop.ArGlassesImuTracker(application)
@@ -256,22 +257,10 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             onIncomingVoiceClipReady = { adpcm ->
                 activeWalkieTalkieController().playOfflineMeshVoiceClip(adpcm)
             }
-        ).also { it.start() }
+        )
     }
     private val fallbackNetworkTelemetrySampler by lazy {
-        com.omni.syncbridge.transport.NetworkTelemetrySampler(scope = viewModelScope).also { sampler ->
-            sampler.start(
-                peersProvider = { _connectedPeers.value },
-                wsHostActiveProvider = { _uiState.value.remoteScreenHost.isHosting },
-                wsHostClientsProvider = { _uiState.value.remoteScreenHost.connectedClients },
-                wsViewerConnectedProvider = { _uiState.value.remoteScreenViewer.isConnected },
-                txPacketsProvider = { _uiState.value.transportHealth.txPacketCount },
-                rxPacketsProvider = { _uiState.value.transportHealth.rxPacketCount },
-                activeFileTransferBytesProvider = {
-                    _uiState.value.fileExplorer.transferRecords.sumOf { it.bytesTransferred.coerceAtLeast(0L) }
-                }
-            )
-        }
+        com.omni.syncbridge.transport.NetworkTelemetrySampler(scope = viewModelScope)
     }
 
     val workspaceController = PerPeerWorkspaceController(viewModelScope, { boundRouter ?: HybridTransportService.activeRouter }, { activePersonalDataManager() }, { activeFileServer() })
@@ -344,20 +333,38 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    val activeErrorBanner: StateFlow<AppErrorEvent?> = AppErrorReporter.activeBanner
+
+    fun dismissErrorBanner() {
+        AppErrorReporter.dismissActiveBanner()
+    }
+
     init {
         BankingAppPauseGuard.setEnabled(settingsStore.pauseForBankingAppsEnabled.value)
         val existingRouter = HybridTransportService.activeRouter
         if (existingRouter != null) {
             attachRouter(existingRouter)
-        } else {
-            startFallbackCollectorsIfUnbound()
         }
-        runCatching {
+        val bindSucceeded = runCatching {
             application.bindService(
                 Intent(application, HybridTransportService::class.java),
                 serviceConn,
                 Context.BIND_AUTO_CREATE
             ).also { serviceBound = it }
+        }.getOrDefault(false)
+
+        if (existingRouter == null) {
+            if (!bindSucceeded) {
+                startFallbackCollectorsIfUnbound()
+            } else {
+                viewModelScope.launch {
+                    kotlinx.coroutines.delay(140L)
+                    if (boundRouter == null) {
+                        val active = HybridTransportService.activeRouter
+                        if (active != null) attachRouter(active) else startFallbackCollectorsIfUnbound()
+                    }
+                }
+            }
         }
         viewModelScope.launch {
             combine(
@@ -375,7 +382,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * Collects fallback subsystems ONLY when [HybridTransportService] is not bound (e.g., in unit tests).
+     * Collects core fallback subsystems ONLY when [HybridTransportService] is not bound (e.g., in unit tests).
      * Immediately cancelled as soon as [attachRouter] binds to the real [TransportRouter]!
      */
     private fun startFallbackCollectorsIfUnbound() {
@@ -417,58 +424,13 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
             launch {
-                fallbackActivityLogStore.entries.collect { entries ->
-                    _uiState.update { it.copy(activityLogEntries = entries) }
-                }
-            }
-            launch {
                 fallbackWalkieTalkieController.uiState.collect { wtState ->
                     _uiState.update { it.copy(walkieTalkie = wtState) }
                 }
             }
             launch {
-                fallbackAudioAccessoryCoordinator.uiState.collect { hub ->
-                    _uiState.update { it.copy(audioAccessoryHub = hub) }
-                }
-            }
-            launch {
-                fallbackRemoteScreenHost.state.collect { hostState ->
-                    _uiState.update { it.copy(remoteScreenHost = hostState) }
-                }
-            }
-            launch {
-                fallbackNativeRemoteViewer.state.collect { viewerState ->
-                    _uiState.update { it.copy(remoteScreenViewer = viewerState) }
-                }
-            }
-            launch {
-                fallbackDesktopPresentation.state.collect { presState ->
-                    _uiState.update { it.copy(desktopPresentation = presState) }
-                }
-            }
-            launch {
-                fallbackDesktopPresentation.workspaceState.collect { wsState ->
-                    _uiState.update { it.copy(desktopWorkspace = wsState) }
-                }
-            }
-            launch {
-                fallbackArGlasses.state.collect { arState ->
-                    _uiState.update { it.copy(arGlasses = arState) }
-                }
-            }
-            launch {
-                fallbackDeviceTlsKeystore.state.collect { trustState ->
-                    _uiState.update { it.copy(securityTrust = trustState) }
-                }
-            }
-            launch {
-                fallbackOfflineMeshCoordinator.state.collect { meshState ->
-                    _uiState.update { it.copy(offlineMesh = meshState) }
-                }
-            }
-            launch {
-                fallbackNetworkTelemetrySampler.state.collect { telemetry ->
-                    _uiState.update { it.copy(networkTelemetry = telemetry) }
+                fallbackActivityLogStore.entries.collect { entries ->
+                    _uiState.update { it.copy(activityLogEntries = entries) }
                 }
             }
         }
@@ -493,6 +455,15 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 router.peers.collect { p ->
                     _connectedPeers.value = p
                     if (p.isNotEmpty()) {
+                        val primaryPeer = p.firstOrNull { it.deviceId == _uiState.value.selectedWorkspacePeerId }
+                            ?: p.firstOrNull { it.isDefaultPeer }
+                            ?: p.first()
+                        if (!isLocalDefaultDialerOrSms.value && activeCommsSource.value is CommsSourceTarget.ThisDeviceLocalSim) {
+                            dualPersonaController.selectRemotePeer(
+                                primaryPeer.deviceId,
+                                primaryPeer.customAliasName ?: primaryPeer.deviceName
+                            )
+                        }
                         _uiState.update { state ->
                             val stillConnecting = state.isConnectingPeerId?.takeIf { target ->
                                 p.none { it.deviceId == target || it.ipAddress == target }
@@ -611,6 +582,27 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     _uiState.update { it.copy(networkTelemetry = telemetry) }
                 }
             }
+            launch {
+                router.remoteAppCatalog.collect { apps ->
+                    _uiState.update { it.copy(remoteAppCatalog = apps) }
+                }
+            }
+        }
+    }
+
+    fun requestRemoteAppCatalog(targetPeerId: String? = null) {
+        (boundRouter ?: HybridTransportService.activeRouter)?.requestRemoteAppCatalog(targetPeerId)
+    }
+
+    fun launchRemoteAppOnPeer(app: RemoteAppEntry, targetPeerId: String? = null) {
+        (boundRouter ?: HybridTransportService.activeRouter)?.launchRemoteAppOnPeer(app, targetPeerId)
+    }
+
+    fun ensureQuickDropWebAndFtpStarted() {
+        (boundRouter ?: HybridTransportService.activeRouter)?.ensureFileServerStarted()
+            ?: fallbackFileServer.startServer()
+        if (!activeClipboardQuickShareManager().uiState.value.ftpServerState.isRunning) {
+            activeClipboardQuickShareManager().toggleFtpServer()
         }
     }
 
@@ -906,10 +898,18 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun dismissAccessoryFindMyPhone() = activeAudioAccessoryCoordinator().dismissFindMyPhoneAlert()
     fun openSystemMediaOutputSwitcher() = activeHeadphoneController().launchSystemMediaOutputSwitcherSlice()
 
-    fun toggleWalkieTalkieForPeer(peerId: String, hasMicPermission: Boolean): Boolean =
-        activeWalkieTalkieController().toggleWalkieTalkie(peerId, _connectedPeers.value, hasMicPermission)
+    fun toggleWalkieTalkieForPeer(peerId: String, hasMicPermission: Boolean): Boolean {
+        val controller = activeWalkieTalkieController()
+        val result = controller.toggleWalkieTalkie(peerId, _connectedPeers.value, hasMicPermission)
+        _uiState.update { it.copy(walkieTalkie = controller.uiState.value) }
+        return result
+    }
 
-    fun stopWalkieTalkie() = activeWalkieTalkieController().stopSession(notifyPeer = true)
+    fun stopWalkieTalkie() {
+        val controller = activeWalkieTalkieController()
+        controller.stopSession(notifyPeer = true)
+        _uiState.update { it.copy(walkieTalkie = controller.uiState.value) }
+    }
 
     // Quick Share & Two-Way Clipboard Sync Actions
     fun openQuickShareSheet() { _uiState.update { it.copy(showQuickShareSheet = true) } }
@@ -934,17 +934,30 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun copyClipboardHistoryEntry(text: String) = activeClipboardQuickShareManager().copyHistoryItemToClipboard(text)
 
     // Universal Cast, Miracast WFD & Wireless Desktop Actions
-    fun setCastProtocol(protocol: com.omni.syncbridge.cast.CastProtocolType) = activeUniversalCastEngine().setSelectedProtocol(protocol)
-    fun setCastContentMode(mode: com.omni.syncbridge.cast.CastContentMode) = activeUniversalCastEngine().setSelectedContentMode(mode)
+    fun setCastProtocol(protocol: com.omni.syncbridge.cast.CastProtocolType) {
+        val engine = activeUniversalCastEngine()
+        engine.setSelectedProtocol(protocol)
+        _uiState.update { it.copy(universalCast = engine.uiState.value) }
+    }
+    fun setCastContentMode(mode: com.omni.syncbridge.cast.CastContentMode) {
+        val engine = activeUniversalCastEngine()
+        engine.setSelectedContentMode(mode)
+        _uiState.update { it.copy(universalCast = engine.uiState.value) }
+    }
     fun setCastReceiverEnabled(enabled: Boolean) {
-        activeUniversalCastEngine().setReceiverModeEnabled(enabled)
-        if (!enabled && _uiState.value.isCastReceiverFullScreenOpen) {
-            _uiState.update { it.copy(isCastReceiverFullScreenOpen = false) }
+        val engine = activeUniversalCastEngine()
+        engine.setReceiverModeEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                universalCast = engine.uiState.value,
+                isCastReceiverFullScreenOpen = if (!enabled) false else it.isCastReceiverFullScreenOpen
+            )
         }
     }
     fun openCastReceiverFullScreen(open: Boolean) {
-        activeUniversalCastEngine().setReceiverModeEnabled(open)
-        _uiState.update { it.copy(isCastReceiverFullScreenOpen = open) }
+        val engine = activeUniversalCastEngine()
+        engine.setReceiverModeEnabled(open)
+        _uiState.update { it.copy(universalCast = engine.uiState.value, isCastReceiverFullScreenOpen = open) }
     }
     fun attachCastReceiverSurface(surface: android.view.Surface?) = activeUniversalCastEngine().attachReceiverSurface(surface)
     fun startCastDiscovery() = activeUniversalCastEngine().startDiscovery()
@@ -1120,18 +1133,55 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
     fun dismissMirroredNotification(key: String, peerId: String? = null) {
         val target = peerId ?: _uiState.value.selectedWorkspacePeerId
+        (boundRouter ?: HybridTransportService.activeRouter)?.sendNotificationAction(
+            notifKey = key,
+            dismiss = true,
+            targetDeviceId = target
+        )
         if (target != null) workspaceController.onNotificationDismissed(target, key)
     }
     fun replyMirroredNotification(key: String, text: String, peerId: String? = null) {
         val target = peerId ?: _uiState.value.selectedWorkspacePeerId
+        if (text.startsWith("__ACTION__:")) {
+            val label = text.removePrefix("__ACTION__:").trim()
+            triggerMirroredNotificationQuickAction(key, label, target)
+            return
+        }
         val pkt = ControlPacket.NotificationActionCommand(notifKey = key, replyText = text)
         (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt, targetDeviceId = target)
+    }
+    fun triggerMirroredNotificationQuickAction(key: String, actionLabel: String, peerId: String? = null) {
+        val target = peerId ?: _uiState.value.selectedWorkspacePeerId
+        val pkt = ControlPacket.NotificationActionCommand(notifKey = key, actionLabel = actionLabel)
+        (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt, targetDeviceId = target)
+    }
+    fun syncAllPersonalDataAndNotificationsNow(peerId: String? = null) {
+        val target = peerId ?: _uiState.value.selectedWorkspacePeerId ?: _connectedPeers.value.firstOrNull()?.deviceId
+        syncContactsNow()
+        syncCallHistoryNow()
+        syncSmsThreadsNow()
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        if (!target.isNullOrBlank()) {
+            router?.triggerAutoPersonalDataSyncOnConnect(target)
+        } else {
+            activePersonalDataManager().requestAllDataFromHost(DataSyncScope.ALL)
+        }
     }
     fun clearMirroredNotificationsForPeer(peerId: String? = null) {
         val target = peerId ?: _uiState.value.selectedWorkspacePeerId ?: return
         workspaceController.onClearAllNotifications(target)
     }
-    fun setActiveCommsSource(source: CommsSourceTarget) { dualPersonaController.setCommsSource(source) }
+    fun setActiveCommsSource(source: CommsSourceTarget) {
+        if (source is CommsSourceTarget.ThisDeviceLocalSim) {
+            val missing = PermissionRequirementChecker.evaluateMissingRequirements(getApplication(), PreConnectScope.CALLS)
+            if (missing.isNotEmpty()) {
+                pendingPreConnectAction = { dualPersonaController.setCommsSource(source) }
+                _uiState.update { it.copy(missingPreConnectItems = missing, preConnectScope = PreConnectScope.CALLS) }
+                return
+            }
+        }
+        dualPersonaController.setCommsSource(source)
+    }
     fun sendCallAction(cmd: CallActionType, audioRoute: AudioRouteTarget = AudioRouteTarget.AUTO) { activeTelecomBridge().sendCallActionToHost(cmd, null, audioRoute) }
     fun sendCallDtmf(digit: Char) { activeTelecomBridge().sendDtmfDigit(digit) }
     fun toggleCallHold() { val onHold = _uiState.value.callBridge.isOnHold; sendCallAction(if (onHold) CallActionType.UNHOLD else CallActionType.HOLD) }
@@ -1277,7 +1327,18 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val port = if (peer != null && peer.httpStreamPort > 0) peer.httpStreamPort else activeFileServer().getListeningPort()
         val out = dest ?: File(RemoteFileAndStreamServer.defaultDownloadsDirectory(getApplication()), entry.name)
         if (!host.isNullOrBlank()) {
-            viewModelScope.launch { activeFileServer().downloadFile(host, port, entry.path, out) }
+            viewModelScope.launch {
+                val res = activeFileServer().downloadFile(host, port, entry.path, out)
+                if (res.isFailure) {
+                    activeFileServer().requestBtFileDownload(entry) { pkt ->
+                        (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(
+                            pkt,
+                            targetDeviceId = selectedPeerId ?: peer?.deviceId,
+                            preferLowPowerBt = true
+                        ) ?: false
+                    }
+                }
+            }
         } else {
             activeFileServer().requestBtFileDownload(entry) { pkt ->
                 (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(
@@ -1353,13 +1414,34 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
     fun connectSavedOrScannedPeer(peerId: String) {
         _uiState.update { it.copy(isConnectingPeerId = peerId) }
-        val saved = _uiState.value.savedPeers.firstOrNull { it.deviceId == peerId }
+        val saved = settingsStore.findSavedPeerByIdOrMac(peerId, peerId)
+            ?: _uiState.value.savedPeers.firstOrNull { it.deviceId == peerId || it.btMac.equals(peerId, ignoreCase = true) }
         val mac = saved?.btMac.orEmpty()
+        val router = boundRouter ?: HybridTransportService.activeRouter
         if (mac.isNotBlank()) {
-            (boundRouter ?: HybridTransportService.activeRouter)?.connectBtDevice(mac)
-        } else if (!saved?.lastIp.isNullOrBlank()) {
-            (boundRouter ?: HybridTransportService.activeRouter)?.connectSavedPeerByIp(peerId, saved!!.lastIp!!)
+            router?.connectBtDevice(mac)
         }
+        if (!saved?.lastIp.isNullOrBlank()) {
+            router?.connectSavedPeerByIp(saved!!.deviceId, saved.lastIp!!)
+        }
+    }
+
+    fun initiateStandaloneWifiDirectConnect() {
+        (boundRouter ?: HybridTransportService.activeRouter)?.initiateStandaloneWifiDirectConnect()
+    }
+
+    fun requestHostStoragePermission(peerId: String? = null) {
+        val targetId = peerId ?: _uiState.value.selectedWorkspacePeerId
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        router?.sendPacket(
+            ControlPacket.RemotePermissionRequestPacket(
+                requesterDeviceId = _uiState.value.localNode.deviceId,
+                requesterName = _uiState.value.localNode.deviceName,
+                permissionScope = "MANAGE_EXTERNAL_STORAGE"
+            ),
+            targetDeviceId = targetId?.takeIf { it.isNotBlank() }
+        )
+        navigateRemotePath(_uiState.value.fileExplorer.currentPath)
     }
     fun connectBluetoothDevice(macAddress: String) {
         _uiState.update { it.copy(isConnectingPeerId = macAddress) }
@@ -1646,6 +1728,22 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun checkPermissionsOrRun(scope: PreConnectScope, action: () -> Unit) {
+        val hasConnectedRemotePeer = _connectedPeers.value.isNotEmpty() ||
+            !_uiState.value.selectedWorkspacePeerId.isNullOrBlank() ||
+            _uiState.value.savedPeers.isNotEmpty()
+        val isRemoteCommsMode = activeCommsSource.value is CommsSourceTarget.RemotePeer ||
+            (hasConnectedRemotePeer && !isLocalDefaultDialerOrSms.value)
+
+        // Never demand local Contacts/Call/SMS/Storage permissions just to view a connected remote device's data!
+        if ((scope == PreConnectScope.CALLS || scope == PreConnectScope.SMS) && isRemoteCommsMode) {
+            action()
+            return
+        }
+        if (scope == PreConnectScope.FILES && hasConnectedRemotePeer) {
+            action()
+            return
+        }
+
         val missing = PermissionRequirementChecker.evaluateMissingRequirements(getApplication(), scope)
         if (missing.isEmpty()) {
             action()

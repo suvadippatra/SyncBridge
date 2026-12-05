@@ -365,7 +365,10 @@ data class SmsMessageEntry(
     val isMms: Boolean = false,
     val mmsSubject: String? = null,
     val mmsAttachments: List<MmsPartAttachment> = emptyList(),
-    val deliveryState: String = "SENT"
+    val deliveryState: String = "SENT",
+    val sentTimestampMs: Long = 0L,
+    val deliveredTimestampMs: Long = 0L,
+    val simSlotLabel: String = ""
 )
 
 @Serializable
@@ -823,7 +826,9 @@ sealed interface ControlPacket {
         val timestamp: Long,
         val canReply: Boolean,
         val isRemoved: Boolean = false,
-        val sourceDeviceId: String = ""
+        val sourceDeviceId: String = "",
+        val actionLabels: List<String> = emptyList(),
+        val category: String = ""
     ) : ControlPacket
 
     @Serializable
@@ -832,6 +837,7 @@ sealed interface ControlPacket {
         val notifKey: String,
         val dismiss: Boolean = false,
         val replyText: String? = null,
+        val actionLabel: String? = null,
         val commandId: String = "notif-${System.nanoTime()}"
     ) : ControlPacket
 
@@ -1001,7 +1007,72 @@ sealed interface ControlPacket {
         val callIds: List<Long>,
         val requestId: String = "call-del-${System.nanoTime()}"
     ) : ControlPacket
+
+    @Serializable
+    @SerialName("p2p_group_credential")
+    data class P2pGroupCredentialPacket(
+        val hostDeviceId: String,
+        val hostDeviceName: String = "",
+        val ssid: String,
+        val passphrase: String,
+        val groupOwnerIp: String = "192.168.49.1",
+        val controlPort: Int = 45455,
+        val httpPort: Int = 45457,
+        val sessionAuthToken: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("sms_delivery_update")
+    data class SmsDeliveryUpdatePacket(
+        val requestId: String,
+        val recipient: String,
+        val threadId: Long? = null,
+        val deliveryState: String,
+        val sentTimestampMs: Long = 0L,
+        val deliveredTimestampMs: Long = 0L,
+        val simSlotIndex: Int = -1,
+        val simSlotLabel: String = "",
+        val sourceDeviceId: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("remote_permission_request")
+    data class RemotePermissionRequestPacket(
+        val requesterDeviceId: String = "",
+        val requesterName: String = "",
+        val permissionScope: String = "STORAGE"
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("remote_app_catalog_request")
+    data class RemoteAppCatalogRequestPacket(
+        val requesterDeviceId: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("remote_app_catalog_response")
+    data class RemoteAppCatalogResponsePacket(
+        val hostDeviceId: String = "",
+        val apps: List<RemoteAppEntry> = emptyList()
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("launch_remote_app")
+    data class LaunchRemoteAppCommand(
+        val packageName: String,
+        val appLabel: String = "",
+        val preferVirtualDisplay: Boolean = true,
+        val requestId: String = "app-${System.nanoTime()}"
+    ) : ControlPacket
 }
+
+@Serializable
+data class RemoteAppEntry(
+    val packageName: String,
+    val label: String,
+    val category: String = "",
+    val isSystemApp: Boolean = false
+)
 
 @Serializable
 enum class AlertCategory {

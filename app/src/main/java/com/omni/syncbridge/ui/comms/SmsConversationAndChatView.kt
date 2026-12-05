@@ -336,6 +336,7 @@ fun DrillDownSmsChatThreadView(
                                     }
                                 }
                             }
+                            val metadataLine = buildSmsMetadataCaption(msg)
                             Row(
                                 modifier = Modifier.align(Alignment.End),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -348,15 +349,20 @@ fun DrillDownSmsChatThreadView(
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         softWrap = false,
-                                        color = (if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = 0.8f)
+                                        color = (if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = 0.85f)
                                     )
                                 }
                                 Text(
-                                    text = formatShortTimestamp(msg.timestampMs),
+                                    text = metadataLine,
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
                                     softWrap = false,
-                                    color = (if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = 0.65f)
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = if (msg.deliveryState == "FAILED") {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        (if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = 0.72f)
+                                    }
                                 )
                             }
                         }
@@ -391,5 +397,39 @@ fun DrillDownSmsChatThreadView(
                 }
             }
         }
+    }
+}
+
+private fun buildSmsMetadataCaption(msg: SmsMessageEntry): String {
+    val simSuffix = when {
+        msg.simSlotLabel.isNotBlank() -> " · ${msg.simSlotLabel}"
+        msg.simSlotIndex >= 0 -> " · SIM ${msg.simSlotIndex + 1}"
+        else -> ""
+    }
+    return if (msg.isOutgoing) {
+        val sentTs = if (msg.sentTimestampMs > 0L) msg.sentTimestampMs else msg.timestampMs
+        val sentStr = formatShortTimestamp(sentTs)
+        when (msg.deliveryState.uppercase()) {
+            "DELIVERED" -> {
+                val delivTs = if (msg.deliveredTimestampMs > 0L) msg.deliveredTimestampMs else sentTs
+                val delivTimeOnly = formatTimeOnly(delivTs)
+                "Sent $sentStr · Delivered $delivTimeOnly ✓✓$simSuffix"
+            }
+            "SENDING" -> "Sending $sentStr ⏳$simSuffix"
+            "FAILED" -> "Failed $sentStr ⚠$simSuffix"
+            else -> "Sent $sentStr ✓$simSuffix"
+        }
+    } else {
+        val rxTs = if (msg.deliveredTimestampMs > 0L) msg.deliveredTimestampMs else msg.timestampMs
+        "Received ${formatShortTimestamp(rxTs)}$simSuffix"
+    }
+}
+
+private fun formatTimeOnly(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    return try {
+        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(timestampMs))
+    } catch (_: Exception) {
+        formatShortTimestamp(timestampMs)
     }
 }

@@ -92,7 +92,7 @@ jobs:
             exit 1
           fi
 
-      - name: Build Signed Release APK
+      - name: Build Signed Release APK (Zero-Diff Ephemeral Version)
         env:
           VER: ${{ steps.version_check.outputs.clean_version }}
         run: |
@@ -106,6 +106,7 @@ jobs:
           APK_PATH=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
           test -n "$APK_PATH"
           cp "$APK_PATH" "SyncBridge-v${VER}-arm64-v8a-release.apk"
+          git checkout -- .
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

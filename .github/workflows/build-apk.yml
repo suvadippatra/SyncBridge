@@ -57,17 +57,19 @@ jobs:
             exit 1
           fi
 
-      - name: Build Release APK
+      - name: Build Release APK (Zero-Diff Ephemeral Version)
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease \
             -x lintVitalAnalyzeRelease \
+            -PappVersionName="1.3.${GITHUB_RUN_NUMBER:-1}" \
             -Dorg.gradle.workers.max=4 \
             -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -XX:+UseStringDeduplication -Dfile.encoding=UTF-8" \
             --no-daemon
           APK_PATH=$(find app/build/outputs/apk/release/ -name "*.apk" | head -n 1)
           test -n "$APK_PATH"
           cp "$APK_PATH" SyncBridge-arm64-v8a-release.apk
+          git checkout -- .
           SIZE=$(du -h SyncBridge-arm64-v8a-release.apk | awk '{print $1}')
           echo "### SyncBridge Release APK Built ($SIZE)" >> "$GITHUB_STEP_SUMMARY"
 

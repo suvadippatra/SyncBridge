@@ -36,6 +36,7 @@ class OmniSmsMmsEngine(
     companion object {
         private const val TAG = "OmniSmsMmsEngine"
         private const val ACTION_MULTIPART_SMS_SENT = "com.omni.syncbridge.ACTION_MULTIPART_SMS_SENT"
+        private const val ACTION_MULTIPART_SMS_DELIVERED = "com.omni.syncbridge.ACTION_MULTIPART_SMS_DELIVERED"
     }
 
     private data class ThreadedMessage(
@@ -151,8 +152,10 @@ class OmniSmsMmsEngine(
             Telephony.Sms.ADDRESS,
             Telephony.Sms.BODY,
             Telephony.Sms.DATE,
+            Telephony.Sms.DATE_SENT,
             Telephony.Sms.TYPE,
-            Telephony.Sms.READ
+            Telephony.Sms.READ,
+            Telephony.Sms.STATUS
         )
         runCatching {
             context.contentResolver.query(
@@ -167,8 +170,10 @@ class OmniSmsMmsEngine(
                 val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
                 val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
                 val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
+                val dateSentIdx = cursor.getColumnIndex(Telephony.Sms.DATE_SENT)
                 val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
                 val readIdx = cursor.getColumnIndex(Telephony.Sms.READ)
+                val statusIdx = cursor.getColumnIndex(Telephony.Sms.STATUS)
 
                 var count = 0
                 while (cursor.moveToNext() && count < maxMessages) {
@@ -177,9 +182,28 @@ class OmniSmsMmsEngine(
                     val address = (if (addrIdx >= 0) cursor.getString(addrIdx) else null)?.ifBlank { "Unknown" } ?: "Unknown"
                     val body = (if (bodyIdx >= 0) cursor.getString(bodyIdx) else null) ?: ""
                     val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                    val rawDateSent = if (dateSentIdx >= 0) cursor.getLong(dateSentIdx) else 0L
                     val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else Telephony.Sms.MESSAGE_TYPE_INBOX
                     val isRead = if (readIdx >= 0) cursor.getInt(readIdx) != 0 else true
+                    val status = if (statusIdx >= 0) cursor.getInt(statusIdx) else Telephony.Sms.STATUS_NONE
                     val isOutgoing = (type == Telephony.Sms.MESSAGE_TYPE_SENT || type == Telephony.Sms.MESSAGE_TYPE_OUTBOX)
+                    val sentTs = when {
+                        rawDateSent > 0L -> rawDateSent
+                        isOutgoing -> date
+                        else -> date
+                    }
+                    val deliveredTs = when {
+                        isOutgoing && status == Telephony.Sms.STATUS_COMPLETE -> date
+                        !isOutgoing -> date
+                        else -> 0L
+                    }
+                    val resolvedDeliveryState = when {
+                        type == Telephony.Sms.MESSAGE_TYPE_FAILED -> "FAILED"
+                        type == Telephony.Sms.MESSAGE_TYPE_OUTBOX -> "SENDING"
+                        isOutgoing && status == Telephony.Sms.STATUS_COMPLETE -> "DELIVERED"
+                        isOutgoing -> "SENT"
+                        else -> "RECEIVED"
+                    }
 
                     list.add(
                         ThreadedMessage(
@@ -191,7 +215,10 @@ class OmniSmsMmsEngine(
                                 timestampMs = date,
                                 isOutgoing = isOutgoing,
                                 isRead = isRead,
-                                isMms = false
+                                isMms = false,
+                                deliveryState = resolvedDeliveryState,
+                                sentTimestampMs = sentTs,
+                                deliveredTimestampMs = deliveredTs
                             )
                         )
                     )
@@ -413,7 +440,8 @@ class OmniSmsMmsEngine(
         address: String,
         body: String,
         subId: Int = -1,
-        timeoutMs: Long = 10_000L
+        timeoutMs: Long = 10_000L,
+        onDelivered: ((Long) -> Unit)? = null
     ): Boolean {
         if (!hasSendSmsPermission() || address.isBlank() || body.isBlank()) return false
 
@@ -425,23 +453,44 @@ class OmniSmsMmsEngine(
             val completion = CompletableDeferred<Boolean>()
             var remainingParts = totalParts
             var allSucceeded = true
+            var remainingDeliveredParts = totalParts
 
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     if (intent?.getStringExtra("batch_id") != batchId) return
-                    synchronized(this) {
-                        if (resultCode != Activity.RESULT_OK) {
-                            allSucceeded = false
+                    when (intent.action) {
+                        ACTION_MULTIPART_SMS_SENT -> {
+                            synchronized(this) {
+                                if (resultCode != Activity.RESULT_OK) {
+                                    allSucceeded = false
+                                }
+                                remainingParts--
+                                if (remainingParts <= 0 && !completion.isCompleted) {
+                                    completion.complete(allSucceeded)
+                                }
+                            }
                         }
-                        remainingParts--
-                        if (remainingParts <= 0 && !completion.isCompleted) {
-                            completion.complete(allSucceeded)
+                        ACTION_MULTIPART_SMS_DELIVERED -> {
+                            synchronized(this) {
+                                if (resultCode == Activity.RESULT_OK) {
+                                    remainingDeliveredParts--
+                                    if (remainingDeliveredParts <= 0) {
+                                        onDelivered?.invoke(System.currentTimeMillis())
+                                        runCatching { context.unregisterReceiver(this) }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            val filter = IntentFilter(ACTION_MULTIPART_SMS_SENT)
+            val filter = IntentFilter().apply {
+                addAction(ACTION_MULTIPART_SMS_SENT)
+                if (onDelivered != null) {
+                    addAction(ACTION_MULTIPART_SMS_DELIVERED)
+                }
+            }
             ContextCompat.registerReceiver(
                 context,
                 receiver,
@@ -451,13 +500,14 @@ class OmniSmsMmsEngine(
 
             try {
                 val sentIntents = ArrayList<PendingIntent>(totalParts)
+                val deliveryIntents = ArrayList<PendingIntent>(totalParts)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 for (index in 0 until totalParts) {
                     val sentIntent = Intent(ACTION_MULTIPART_SMS_SENT).apply {
                         setPackage(context.packageName)
                         putExtra("batch_id", batchId)
                         putExtra("part_index", index)
                     }
-                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     sentIntents.add(
                         PendingIntent.getBroadcast(
                             context,
@@ -466,17 +516,46 @@ class OmniSmsMmsEngine(
                             flags
                         )
                     )
+                    if (onDelivered != null) {
+                        val deliveredIntent = Intent(ACTION_MULTIPART_SMS_DELIVERED).apply {
+                            setPackage(context.packageName)
+                            putExtra("batch_id", batchId)
+                            putExtra("part_index", index)
+                        }
+                        deliveryIntents.add(
+                            PendingIntent.getBroadcast(
+                                context,
+                                (batchId.hashCode() + 1000 + index) and 0x7FFFFFFF,
+                                deliveredIntent,
+                                flags
+                            )
+                        )
+                    }
                 }
 
                 if (totalParts > 1) {
-                    smsManager.sendMultipartTextMessage(address, null, parts, sentIntents, null)
+                    smsManager.sendMultipartTextMessage(
+                        address,
+                        null,
+                        parts,
+                        sentIntents,
+                        if (onDelivered != null) deliveryIntents else null
+                    )
                 } else {
-                    smsManager.sendTextMessage(address, null, body, sentIntents.firstOrNull(), null)
+                    smsManager.sendTextMessage(
+                        address,
+                        null,
+                        body,
+                        sentIntents.firstOrNull(),
+                        if (onDelivered != null) deliveryIntents.firstOrNull() else null
+                    )
                 }
 
                 withTimeoutOrNull(timeoutMs) { completion.await() } ?: true
             } finally {
-                runCatching { context.unregisterReceiver(receiver) }
+                if (onDelivered == null) {
+                    runCatching { context.unregisterReceiver(receiver) }
+                }
             }
         }.onFailure {
             Log.e(TAG, "sendMultipartSmsAwait error: ${it.message}")

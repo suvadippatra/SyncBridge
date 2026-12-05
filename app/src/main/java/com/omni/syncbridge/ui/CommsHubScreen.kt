@@ -44,7 +44,8 @@ fun CommsHubScreen(
     onSendMeshMessage: (String, String) -> Unit = { _, _ -> },
     onMeshTypingChanged: (Boolean) -> Unit = {},
     onSendMeshVoiceMarker: (String) -> Unit = {},
-    onPlayMeshVoiceClip: (String) -> Unit = {}
+    onPlayMeshVoiceClip: (String) -> Unit = {},
+    onSendDtmf: (Char) -> Unit = {}
 ) {
     val activeSlot = if (selectedSimSlotIndex != -1) selectedSimSlotIndex else preferredSimSlot
     DelegateCommsHubScreen(
@@ -80,6 +81,7 @@ fun CommsHubScreen(
         onSendMeshMessage = onSendMeshMessage,
         onMeshTypingChanged = onMeshTypingChanged,
         onSendMeshVoiceMarker = onSendMeshVoiceMarker,
-        onPlayMeshVoiceClip = onPlayMeshVoiceClip
+        onPlayMeshVoiceClip = onPlayMeshVoiceClip,
+        onSendDtmf = onSendDtmf
     )
 }

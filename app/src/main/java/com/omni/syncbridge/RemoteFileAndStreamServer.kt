@@ -88,6 +88,8 @@ data class FileExplorerUiState(
     val activeVideoStreamUrl: String? = null, val activeVideoTitle: String? = null,
     val lastDownloadedFilePath: String? = null, val lastError: String? = null,
     val isBluetoothFallbackActive: Boolean = false,
+    val isBtTransferSlowPromptVisible: Boolean = false,
+    val webDropUrl: String? = null,
     val sessionAuthToken: String? = null,
     val transferRecords: List<FileTransferRecord> = emptyList(),
     val requireFileAcceptConfirmation: Boolean = false,
@@ -147,7 +149,8 @@ class RemoteFileAndStreamServer(
         }
         if (embeddedServer?.isAlive == true) {
             val ip = bindHost ?: resolveLocalHighSpeedIpv4()
-            _state.value = _state.value.copy(isServerRunning = true, boundIpAddress = ip, listeningPort = activePort)
+            val dropUrl = ip?.let { "http://$it:$activePort/drop" }
+            _state.value = _state.value.copy(isServerRunning = true, boundIpAddress = ip, listeningPort = activePort, webDropUrl = dropUrl)
             return true
         }
         val candidatePorts = if (port == HTTP_PORT) listOf(HTTP_PORT, 0) else listOf(port, 0)
@@ -200,11 +203,13 @@ class RemoteFileAndStreamServer(
                 embeddedServer = server
                 activePort = server.listeningPort
                 val ip = bindHost ?: resolveLocalHighSpeedIpv4()
+                val dropUrl = ip?.let { "http://$it:$activePort/drop" }
                 _state.value = _state.value.copy(
                     isServerRunning = true,
                     boundIpAddress = ip,
                     listeningPort = activePort,
                     serverPort = activePort,
+                    webDropUrl = dropUrl,
                     sessionAuthToken = sessionTokenProvider(),
                     lastError = null
                 )
@@ -622,6 +627,20 @@ class RemoteFileAndStreamServer(
     ): Result<RemoteDirectoryListing> = withContext(Dispatchers.IO) {
         val cleanHost = peerHost?.trim().orEmpty()
         if (cleanHost.isBlank()) {
+            val reqPath = if (bucketFilter == MediaBucketFilter.ALL) remotePath else "__BUCKET__:${bucketFilter.name}"
+            val sentBt = onRequestBtFileList?.invoke(reqPath) == true
+            if (sentBt) {
+                _state.value = _state.value.copy(
+                    isLoading = true,
+                    isBluetoothFallbackActive = true,
+                    isTransportElevating = true,
+                    activeBucketFilter = bucketFilter,
+                    lastError = null,
+                    statusNote = "Browsing over Bluetooth — waking Wi-Fi Direct..."
+                )
+                onRequestHighBandwidthElevation()
+                return@withContext Result.failure(IOException("Bluetooth directory request sent"))
+            }
             val err = PeerOfflineException()
             _state.value = _state.value.copy(selectedPeerHost = null, entries = emptyList(), isLoading = false, statusNote = err.message ?: PeerOfflineException.DEFAULT_MESSAGE)
             return@withContext Result.failure(err)
@@ -633,7 +652,7 @@ class RemoteFileAndStreamServer(
             val token = peerTokenResolver(cleanHost) ?: sessionTokenProvider()
             val tokenParam = if (!token.isNullOrBlank()) "&token=$token" else ""
             val conn = (URL("http://$cleanHost:$peerPort/api/list?path=$enc$bucketParam$tokenParam").openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6_000; readTimeout = 10_000
+                connectTimeout = 4_500; readTimeout = 8_000
                 if (!token.isNullOrBlank()) setRequestProperty("X-SyncBridge-Token", token)
             }
             try {
@@ -641,10 +660,25 @@ class RemoteFileAndStreamServer(
                 val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code !in 200..299) throw IOException("HTTP $code: $body")
                 val listing = PacketCodec.json.decodeFromString<RemoteDirectoryListing>(body)
-                _state.value = _state.value.copy(isLoading = false, isTransportElevating = false, selectedPeerHost = cleanHost, currentPath = listing.currentPath, parentPath = listing.parentPath, freeSpaceBytes = listing.freeSpaceBytes, totalSpaceBytes = listing.totalSpaceBytes, entries = listing.entries, lastError = null, statusNote = "Loaded ${listing.entries.size} items from $cleanHost")
+                _state.value = _state.value.copy(isLoading = false, isBluetoothFallbackActive = false, isTransportElevating = false, selectedPeerHost = cleanHost, currentPath = listing.currentPath, parentPath = listing.parentPath, freeSpaceBytes = listing.freeSpaceBytes, totalSpaceBytes = listing.totalSpaceBytes, entries = listing.entries, lastError = null, statusNote = "Loaded ${listing.entries.size} items from $cleanHost")
                 listing
             } finally { conn.disconnect() }
-        }.onFailure { err -> _state.value = _state.value.copy(isLoading = false, lastError = err.message, statusNote = "Browse failed: ${err.message}") }
+        }.onFailure { err ->
+            val reqPath = if (bucketFilter == MediaBucketFilter.ALL) remotePath else "__BUCKET__:${bucketFilter.name}"
+            val sentBt = onRequestBtFileList?.invoke(reqPath) == true
+            if (sentBt) {
+                _state.value = _state.value.copy(
+                    isLoading = true,
+                    isBluetoothFallbackActive = true,
+                    isTransportElevating = true,
+                    lastError = null,
+                    statusNote = "Wi-Fi link busy — browsing over Bluetooth & waking Wi-Fi Direct..."
+                )
+                onRequestHighBandwidthElevation()
+            } else {
+                _state.value = _state.value.copy(isLoading = false, lastError = err.message, statusNote = "Browse failed: ${err.message}")
+            }
+        }
     }
 
     suspend fun downloadFile(peerHost: String?, peerPort: Int = activePort, remotePath: String, destinationFile: File): Result<File> = withContext(Dispatchers.IO) {
@@ -898,14 +932,29 @@ class RemoteFileAndStreamServer(
         return XChaCha20Poly1305Engine.openChunk(key32, transferId, chunkIndex, rawOrSealed) ?: rawOrSealed
     }
 
+    fun dismissBtSlowTransferPrompt() {
+        _state.value = _state.value.copy(isBtTransferSlowPromptVisible = false)
+    }
+
+    fun switchSlowBtTransferToWifi() {
+        _state.value = _state.value.copy(
+            isBtTransferSlowPromptVisible = false,
+            isTransportElevating = true,
+            statusNote = "Switching to Wi-Fi Direct / Hotspot for super-fast file transfer..."
+        )
+        onRequestHighBandwidthElevation()
+    }
+
     /**
-     * Fixes FILE-4: Paces 32 KB Bluetooth RFCOMM upload chunks with a 10ms interval and seals
-     * each chunk with XChaCha20-Poly1305 when an active session key is available.
+     * Fixes FILE-4 + Smart < 4 MB Bluetooth Policy:
+     * - Files under 4 MB transfer immediately over Bluetooth RFCOMM when Bluetooth-only, sealed with XChaCha20-Poly1305.
+     * - Monitors transfer elapsed time; if elapsed > 5.5 seconds and progress < 70%, shows a non-intrusive
+     *   1-tap prompt asking the user if they want to switch to high-speed Wi-Fi Direct.
      */
     fun sendSmallFileOverBluetooth(localFile: File, remoteTargetDir: String, onSendPacket: (ControlPacket) -> Boolean): Result<Unit> {
         val len = localFile.length()
         if (len > MAX_BT_SMALL_FILE_BYTES) {
-            val msg = "${localFile.name} exceeds 5 MB Bluetooth limit — waking Wi-Fi..."
+            val msg = "${localFile.name} exceeds 4 MB Bluetooth threshold — switching to high-speed Wi-Fi..."
             _state.value = _state.value.copy(isUploading = false, isTransportElevating = true, lastError = msg, statusNote = msg)
             onRequestHighBandwidthElevation()
             return Result.failure(IOException(msg))
@@ -914,7 +963,14 @@ class RemoteFileAndStreamServer(
             val totalChunks = ((len + BT_CHUNK_BYTES - 1L) / BT_CHUNK_BYTES).toInt().coerceAtLeast(1)
             val tid = "bt-ul-${System.currentTimeMillis()}"
             val mime = guessMimeType(localFile.name)
-            _state.value = _state.value.copy(isUploading = true, transferProgress = 0f, transferLabel = "Bluetooth: ${localFile.name}")
+            val startMs = System.currentTimeMillis()
+            var slowPromptShown = false
+            _state.value = _state.value.copy(
+                isUploading = true,
+                isBtTransferSlowPromptVisible = false,
+                transferProgress = 0f,
+                transferLabel = "Bluetooth: ${localFile.name}"
+            )
             RandomAccessFile(localFile, "r").use { raf ->
                 val chunkBuf = ByteArray(BT_CHUNK_BYTES)
                 for (idx in 0 until totalChunks) {
@@ -924,19 +980,40 @@ class RemoteFileAndStreamServer(
                     val b64 = Base64.encodeToString(sealedSlice, Base64.NO_WRAP)
                     val pkt = ControlPacket.BtSmallFileTransferPacket(tid, localFile.name, remoteTargetDir, mime, len, idx, totalChunks, b64, false)
                     if (!onSendPacket(pkt)) throw IOException("Bluetooth send interrupted at chunk ${idx + 1}/$totalChunks")
-                    _state.value = _state.value.copy(transferProgress = (idx + 1).toFloat() / totalChunks.toFloat())
+                    val progress = (idx + 1).toFloat() / totalChunks.toFloat()
+                    val elapsedMs = System.currentTimeMillis() - startMs
+                    val showSlowPrompt = !slowPromptShown && elapsedMs >= BT_SLOW_WATCHDOG_MS && progress < 0.72f
+                    if (showSlowPrompt) {
+                        slowPromptShown = true
+                        AppErrorReporter.report(
+                            category = AppErrorCategory.FILE_TRANSFER,
+                            title = "Bluetooth transfer is running slowly",
+                            detail = "Switch to Wi-Fi Direct to finish ${localFile.name} at super-high speed.",
+                            recoveryAction = AppErrorRecoveryAction.SWITCH_TO_WIFI
+                        )
+                    }
+                    _state.value = _state.value.copy(
+                        transferProgress = progress,
+                        isBtTransferSlowPromptVisible = _state.value.isBtTransferSlowPromptVisible || showSlowPrompt
+                    )
                     if (totalChunks > 1 && idx < totalChunks - 1) {
                         runCatching { Thread.sleep(10L) }
                     }
                 }
             }
-            _state.value = _state.value.copy(isUploading = false, transferProgress = null, transferLabel = null, statusNote = "Sent ${localFile.name} via Bluetooth (XChaCha20-Poly1305)")
+            _state.value = _state.value.copy(
+                isUploading = false,
+                isBtTransferSlowPromptVisible = false,
+                transferProgress = null,
+                transferLabel = null,
+                statusNote = "Sent ${localFile.name} via Bluetooth (XChaCha20-Poly1305)"
+            )
         }
     }
 
     /**
      * Fixes CRASH-4: Evicts stale/abandoned in-memory Bluetooth transfer buffers (> 90s old or > 2 concurrent)
-     * so interrupted 5 MB transfers never leak heap memory.
+     * so interrupted transfers never leak heap memory.
      */
     private fun pruneStaleBtTransferBuffers() {
         val now = System.currentTimeMillis()
@@ -962,7 +1039,7 @@ class RemoteFileAndStreamServer(
         if (!packet.errorText.isNullOrBlank()) {
             btTransferBuffers.remove(packet.transferId)
             btTransferStartTimestamps.remove(packet.transferId)
-            _state.value = _state.value.copy(isDownloading = false, isUploading = false, transferProgress = null, lastError = packet.errorText, statusNote = packet.errorText)
+            _state.value = _state.value.copy(isDownloading = false, isUploading = false, isBtTransferSlowPromptVisible = false, transferProgress = null, lastError = packet.errorText, statusNote = packet.errorText)
             return
         }
         if (packet.isDownloadRequest) {
@@ -976,7 +1053,7 @@ class RemoteFileAndStreamServer(
                     onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File not found")); return@launch
                 }
                 if (targetFile.length() > MAX_BT_SMALL_FILE_BYTES) {
-                    onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File exceeds 5MB")); return@launch
+                    onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File exceeds 4MB Bluetooth limit — switching to Wi-Fi")); return@launch
                 }
                 val len = targetFile.length()
                 val totalChunks = ((len + BT_CHUNK_BYTES - 1L) / BT_CHUNK_BYTES).toInt().coerceAtLeast(1)
@@ -1009,13 +1086,20 @@ class RemoteFileAndStreamServer(
             }
         }
 
-        btTransferStartTimestamps.putIfAbsent(packet.transferId, System.currentTimeMillis())
+        val startedAt = btTransferStartTimestamps.computeIfAbsent(packet.transferId) { System.currentTimeMillis() }
         val rawDecoded = runCatching { Base64.decode(packet.base64Chunk, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
         val chunkBytes = openBtChunk(packet.transferId, packet.chunkIndex, rawDecoded)
         val chunkMap = btTransferBuffers.getOrPut(packet.transferId) { ConcurrentHashMap() }
         chunkMap[packet.chunkIndex] = chunkBytes
         val totalChunks = packet.totalChunks.coerceAtLeast(1)
-        _state.value = _state.value.copy(isDownloading = true, transferProgress = chunkMap.size.toFloat() / totalChunks.toFloat(), transferLabel = "Receiving ${packet.fileName}")
+        val progress = chunkMap.size.toFloat() / totalChunks.toFloat()
+        val isSlow = (System.currentTimeMillis() - startedAt) >= BT_SLOW_WATCHDOG_MS && progress < 0.72f
+        _state.value = _state.value.copy(
+            isDownloading = true,
+            isBtTransferSlowPromptVisible = _state.value.isBtTransferSlowPromptVisible || isSlow,
+            transferProgress = progress,
+            transferLabel = "Receiving ${packet.fileName}"
+        )
         if (chunkMap.size >= totalChunks) {
             btTransferBuffers.remove(packet.transferId)
             btTransferStartTimestamps.remove(packet.transferId)
@@ -1042,12 +1126,13 @@ class RemoteFileAndStreamServer(
                     )
                     _state.value = _state.value.copy(
                         isDownloading = false,
+                        isBtTransferSlowPromptVisible = false,
                         transferProgress = null,
                         transferLabel = null,
                         lastDownloadedFilePath = outFile.absolutePath,
                         statusNote = if (needsApproval) "Received ${outFile.name} (Pending approval in Transfers)" else "Saved ${outFile.name} in Downloads/SyncBridge"
                     )
-                }.onFailure { err -> _state.value = _state.value.copy(isDownloading = false, transferProgress = null, lastError = err.message) }
+                }.onFailure { err -> _state.value = _state.value.copy(isDownloading = false, isBtTransferSlowPromptVisible = false, transferProgress = null, lastError = err.message) }
             }
         }
     }
@@ -1055,9 +1140,10 @@ class RemoteFileAndStreamServer(
     companion object {
         private const val TAG = "RemoteFileServer"
         const val HTTP_PORT = 45457
-        const val IO_BUFFER_BYTES = 64 * 1024
-        const val MAX_BT_SMALL_FILE_BYTES = 5 * 1024 * 1024L
+        const val IO_BUFFER_BYTES = 256 * 1024
+        const val MAX_BT_SMALL_FILE_BYTES = 4 * 1024 * 1024L
         const val BT_CHUNK_BYTES = 32 * 1024
+        const val BT_SLOW_WATCHDOG_MS = 5_500L
         private const val SOCKET_READ_TIMEOUT_MS = 15_000
 
         fun defaultStorageRoot(context: Context): File = runCatching {

@@ -106,14 +106,20 @@ class AudioCaptureForegroundService : Service() {
         val isCapturing: StateFlow<Boolean> = _isCapturing.asStateFlow()
 
         fun start(context: Context, mode: String = MODE_MEDIA_PROJECTION) {
-            val intent = Intent(context, AudioCaptureForegroundService::class.java).apply {
-                action = ACTION_START
-                putExtra(EXTRA_CAPTURE_MODE, mode)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            com.omni.syncbridge.AppErrorReporter.runSafely(
+                category = com.omni.syncbridge.AppErrorCategory.AUDIO_STREAM,
+                userTitle = "Audio Service Start Deferred",
+                defaultValue = Unit
+            ) {
+                val intent = Intent(context, AudioCaptureForegroundService::class.java).apply {
+                    action = ACTION_START
+                    putExtra(EXTRA_CAPTURE_MODE, mode)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 
@@ -122,10 +128,12 @@ class AudioCaptureForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, AudioCaptureForegroundService::class.java).apply {
-                action = ACTION_STOP
+            runCatching {
+                val intent = Intent(context, AudioCaptureForegroundService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                context.startService(intent)
             }
-            context.startService(intent)
         }
     }
 }

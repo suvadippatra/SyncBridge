@@ -143,9 +143,6 @@ dependencies {
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
 
-  // Navigation Compose (Type-safe @Serializable routes)
-  implementation(libs.androidx.navigation.compose)
-
   // Kotlinx Serialization JSON & Coroutines
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.kotlinx.coroutines.core)

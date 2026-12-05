@@ -119,15 +119,42 @@ fun RecentsListView(
                             }
 
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = displayName,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isMissed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = displayName,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isMissed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    val simBadge = when {
+                                        log.simSlotIndex >= 0 -> "SIM ${log.simSlotIndex + 1}"
+                                        !log.phoneAccountId.isNullOrBlank() && log.phoneAccountId.length <= 8 -> log.phoneAccountId
+                                        else -> null
+                                    }
+                                    if (simBadge != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer
+                                        ) {
+                                            Text(
+                                                text = simBadge,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Icon(
                                         imageVector = when (log.callType) {
@@ -140,8 +167,9 @@ fun RecentsListView(
                                         tint = if (isMissed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(14.dp)
                                     )
+                                    val durationLabel = formatCallDurationLabel(log.durationSec, log.callType)
                                     Text(
-                                        text = "${log.number} · ${formatShortTimestamp(log.timestampMs)} · ${log.durationSec}s",
+                                        text = "${log.number} · ${formatShortTimestamp(log.timestampMs)} · $durationLabel",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -443,6 +471,20 @@ fun formatShortTimestamp(timestampMs: Long): String {
     return try {
         SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(timestampMs))
     } catch (_: Exception) { "" }
+}
+
+fun formatCallDurationLabel(durationSec: Long, callType: CallLogEntryType): String {
+    if (callType == CallLogEntryType.MISSED) return "Missed"
+    if (callType == CallLogEntryType.REJECTED && durationSec <= 0L) return "Declined"
+    if (durationSec <= 0L) return "00:00"
+    val hrs = durationSec / 3600L
+    val mins = (durationSec % 3600L) / 60L
+    val secs = durationSec % 60L
+    return if (hrs > 0L) {
+        String.format(Locale.US, "%02d:%02d:%02d", hrs, mins, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
 }
 
 fun copyToClipboard(context: Context, label: String, text: String) {

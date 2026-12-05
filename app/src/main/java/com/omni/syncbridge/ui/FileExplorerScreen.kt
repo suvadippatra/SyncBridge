@@ -92,6 +92,7 @@ import com.omni.syncbridge.files.MediaBucketFilter
 import com.omni.syncbridge.files.QueuedTransferStatus
 import com.omni.syncbridge.files.TransferDirection
 import com.omni.syncbridge.ui.components.CompactSearchBar
+import com.omni.syncbridge.ui.components.ResizableSplitPane
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -139,8 +140,18 @@ fun FileExplorerScreen(
     val hasRemotePeer = peers.isNotEmpty() || fileState.selectedPeerHost != null
     val hasStorageAccess = hasRemotePeer && (primaryPeer?.capabilities?.hasStoragePermission != false)
 
-    // Clean Permission & Offline Guard: hide toolbar, breadcrumbs, queue, and directory controls
-    if (!hasRemotePeer || !hasStorageAccess) {
+    // Auto-elevate Bluetooth connection to Wi-Fi Direct P2P automatically whenever the Files tab opens
+    LaunchedEffect(hasRemotePeer, fileState.isBluetoothFallbackActive, primaryPeer?.deviceId) {
+        if (hasRemotePeer) {
+            onRefreshDirectory()
+            if (fileState.isBluetoothFallbackActive && !fileState.isTransportElevating) {
+                onTriggerTransportElevation()
+            }
+        }
+    }
+
+    // Only show offline card when NO device is connected at all
+    if (!hasRemotePeer) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -151,7 +162,7 @@ fun FileExplorerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 420.dp)
-                    .testTag(if (!hasRemotePeer) "files_not_connected_card" else "files_storage_permission_card"),
+                    .testTag("files_not_connected_card"),
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow
@@ -171,7 +182,7 @@ fun FileExplorerScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = if (!hasRemotePeer) Icons.Default.CloudOff else Icons.Default.Storage,
+                                imageVector = Icons.Default.CloudOff,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.size(26.dp)
@@ -179,31 +190,19 @@ fun FileExplorerScreen(
                         }
                     }
                     Text(
-                        text = if (!hasRemotePeer) "No Device Connected" else "Host Storage Access Required",
+                        text = "No Device Connected",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center
                     )
-                    if (!hasRemotePeer) {
-                        Button(
-                            onClick = onGoToDevicesTab,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("go_to_devices_button")
-                        ) {
-                            Text("Connect a Device", maxLines = 1, softWrap = false)
-                        }
-                    } else {
-                        Button(
-                            onClick = onRequestHostStorageAccess,
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("request_host_storage_access_button")
-                        ) {
-                            Text("Request Host Storage Access", maxLines = 1, softWrap = false)
-                        }
+                    Button(
+                        onClick = onGoToDevicesTab,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("go_to_devices_button")
+                    ) {
+                        Text("Connect a Device", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -211,11 +210,18 @@ fun FileExplorerScreen(
         return
     }
 
-    val filteredEntries = remember(fileState.entries, searchQuery) {
+    var fileSortMode by rememberSaveable { mutableStateOf("NAME") } // NAME, NEWEST, LARGEST
+
+    val filteredEntries = remember(fileState.entries, searchQuery, fileSortMode) {
         val clean = searchQuery.trim()
-        if (clean.isEmpty()) fileState.entries
+        val base = if (clean.isEmpty()) fileState.entries
         else fileState.entries.filter { entry ->
             entry.name.contains(clean, ignoreCase = true)
+        }
+        when (fileSortMode) {
+            "NEWEST" -> base.sortedWith(compareBy<RemoteFileEntry> { !it.isDirectory }.thenByDescending { it.lastModified })
+            "LARGEST" -> base.sortedWith(compareBy<RemoteFileEntry> { !it.isDirectory }.thenByDescending { it.sizeBytes })
+            else -> base.sortedWith(compareBy<RemoteFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
         }
     }
 
@@ -229,36 +235,254 @@ fun FileExplorerScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Clean Toolbar & Breadcrumbs
-        item {
-            CleanFilesToolbarAndBreadcrumbsCard(
-                currentPath = fileState.currentPath,
-                freeSpaceBytes = fileState.freeSpaceBytes,
-                totalSpaceBytes = fileState.totalSpaceBytes,
-                peerLabel = primaryPeer?.deviceName ?: "Saved Device",
-                onOpenDirectory = onOpenDirectory,
-                onNavigateUp = onNavigateUp,
-                onRefreshDirectory = onRefreshDirectory,
-                onRequestUploadFile = onRequestUploadFile
-            )
+        if (hasStorageAccess) {
+            // 1. Clean Toolbar & Breadcrumbs
+            item {
+                CleanFilesToolbarAndBreadcrumbsCard(
+                    currentPath = fileState.currentPath,
+                    freeSpaceBytes = fileState.freeSpaceBytes,
+                    totalSpaceBytes = fileState.totalSpaceBytes,
+                    peerLabel = primaryPeer?.deviceName ?: "Saved Device",
+                    onOpenDirectory = onOpenDirectory,
+                    onNavigateUp = onNavigateUp,
+                    onRefreshDirectory = onRefreshDirectory,
+                    onRequestUploadFile = onRequestUploadFile
+                )
+            }
+
+            // 1A. Universal Compact Search Bar for Files
+            item {
+                CompactSearchBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = "Search files...",
+                    testTag = "files_search_input"
+                )
+            }
+
+            // 1A-2. Indexed MediaStore Bucket Filter Row (All Files, Images, Videos, Audio, Documents)
+            item {
+                MediaBucketFilterRow(
+                    selectedFilter = fileState.activeBucketFilter,
+                    onSelectFilter = onSelectBucketFilter
+                )
+            }
+
+            // 1A-2B. Quick Folder Jumps & Sort Selector Row
+            item {
+                val quickFolders = remember {
+                    listOf(
+                        "Root" to "",
+                        "Download" to "Download",
+                        "DCIM" to "DCIM",
+                        "Pictures" to "Pictures",
+                        "Documents" to "Documents",
+                        "Movies" to "Movies",
+                        "Music" to "Music"
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        quickFolders.forEach { (label, folderPath) ->
+                            val isSelected = fileState.activeBucketFilter == MediaBucketFilter.ALL &&
+                                fileState.currentPath.equals(folderPath, ignoreCase = true)
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                modifier = Modifier
+                                    .clickable {
+                                        if (fileState.activeBucketFilter != MediaBucketFilter.ALL) {
+                                            onSelectBucketFilter(MediaBucketFilter.ALL)
+                                        }
+                                        onOpenDirectory(folderPath)
+                                    }
+                                    .testTag("quick_folder_${label.lowercase()}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Folder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SwapVert,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            listOf("NAME" to "Name", "NEWEST" to "Newest", "LARGEST" to "Largest").forEach { (mode, label) ->
+                                val active = fileSortMode == mode
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                                    modifier = Modifier
+                                        .clickable { fileSortMode = mode }
+                                        .testTag("files_sort_${mode.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "${filteredEntries.size} items",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
         }
 
-        // 1A. Universal Compact Search Bar for Files
-        item {
-            CompactSearchBar(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
-                placeholder = "Search files...",
-                testTag = "files_search_input"
-            )
+        // 1A-3. Non-blocking Inline Host Storage Permission Banner (if host storage permission not yet reported)
+        if (!hasStorageAccess) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("files_storage_permission_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Storage,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Grant host storage permission for full folder access",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = onRequestHostStorageAccess,
+                            modifier = Modifier.testTag("request_host_storage_access_button"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("Grant on Host", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
         }
 
-        // 1A-2. Indexed MediaStore Bucket Filter Row (All Files, Images, Videos, Audio, Documents)
-        item {
-            MediaBucketFilterRow(
-                selectedFilter = fileState.activeBucketFilter,
-                onSelectFilter = onSelectBucketFilter
-            )
+        // 1A-4. Slow Bluetooth Transfer Speed Watchdog Prompt ("Switch to Wi-Fi Direct?")
+        if (fileState.isBtTransferSlowPromptVisible) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("bt_slow_transfer_switch_wifi_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Storage,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Slow over Bluetooth — switch to Wi-Fi Direct?",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = onTriggerTransportElevation,
+                            modifier = Modifier.testTag("switch_slow_bt_to_wifi_button"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("Switch to Wi-Fi", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
         }
 
         // 1B. Active Transfers Card (only shown when active/queued transfers or storage errors exist)
@@ -627,30 +851,122 @@ fun FileExplorerScreen(
                 }
             }
         } else if (isExpanded) {
-            items(filteredEntries.chunked(3), key = { chunk -> chunk.first().path }) { rowEntries ->
-                Row(
+            item {
+                val folders = remember(filteredEntries) { filteredEntries.filter { it.isDirectory } }
+                val files = remember(filteredEntries) { filteredEntries.filter { !it.isDirectory } }
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("tablet_files_grid_row"),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        .height(460.dp)
+                        .testTag("tablet_files_split_pane")
                 ) {
-                    rowEntries.forEach { entry ->
-                        Box(modifier = Modifier.weight(1f)) {
-                            GoogleFilesStyleEntryRow(
-                                entry = entry,
-                                peerHost = fileState.selectedPeerHost,
-                                peerPort = fileState.listeningPort,
-                                sessionToken = fileState.sessionAuthToken,
-                                onOpenFolder = { onOpenDirectory(entry.path) },
-                                onPlayMedia = { onPlayStreamEntry(entry) },
-                                onSelectOtherFile = { selectedOtherFileForDownload = entry },
-                                onDownloadDirect = { onDownloadEntry(entry) }
-                            )
+                    ResizableSplitPane(
+                        initialSplitFraction = 0.34f,
+                        minSplitFraction = 0.22f,
+                        maxSplitFraction = 0.56f,
+                        splitKey = "tablet_files_folders_vs_items",
+                        leftPane = {
+                            Card(
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                                ),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    item {
+                                        Text(
+                                            text = "Folders (${folders.size})",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                    if (folders.isEmpty()) {
+                                        item {
+                                            Text(
+                                                text = "No subfolders in current path",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    } else {
+                                        items(folders, key = { it.path }) { folderEntry ->
+                                            GoogleFilesStyleEntryRow(
+                                                entry = folderEntry,
+                                                peerHost = fileState.selectedPeerHost,
+                                                peerPort = fileState.listeningPort,
+                                                sessionToken = fileState.sessionAuthToken,
+                                                onOpenFolder = { onOpenDirectory(folderEntry.path) },
+                                                onPlayMedia = { onPlayStreamEntry(folderEntry) },
+                                                onSelectOtherFile = { selectedOtherFileForDownload = folderEntry },
+                                                onDownloadDirect = { onDownloadEntry(folderEntry) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        rightPane = {
+                            Card(
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                                ),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                val rightList = if (files.isNotEmpty()) files else filteredEntries
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    item {
+                                        Text(
+                                            text = "Files (${files.size})",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                    items(rightList.chunked(2), key = { chunk -> chunk.first().path }) { rowEntries ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("tablet_files_grid_row"),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            rowEntries.forEach { entry ->
+                                                Box(modifier = Modifier.weight(1f)) {
+                                                    GoogleFilesStyleEntryRow(
+                                                        entry = entry,
+                                                        peerHost = fileState.selectedPeerHost,
+                                                        peerPort = fileState.listeningPort,
+                                                        sessionToken = fileState.sessionAuthToken,
+                                                        onOpenFolder = { onOpenDirectory(entry.path) },
+                                                        onPlayMedia = { onPlayStreamEntry(entry) },
+                                                        onSelectOtherFile = { selectedOtherFileForDownload = entry },
+                                                        onDownloadDirect = { onDownloadEntry(entry) }
+                                                    )
+                                                }
+                                            }
+                                            if (rowEntries.size == 1) {
+                                                Spacer(modifier = Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
-                    repeat(3 - rowEntries.size) {
-                        Spacer(modifier = Modifier.weight(1f))
-                    }
+                    )
                 }
             }
         } else {

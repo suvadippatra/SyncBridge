@@ -122,6 +122,7 @@ import com.omni.syncbridge.service.AudioCaptureForegroundService
 import com.omni.syncbridge.transport.NetworkTelemetryDashboardState
 import com.omni.syncbridge.ui.cast.CastReceiverFullScreen
 import com.omni.syncbridge.ui.components.RechartsConnectionDashboardCard
+import com.omni.syncbridge.ui.components.ResizableSplitPane
 import com.omni.syncbridge.ui.onboarding.PermissionOnboardingScreen
 import com.omni.syncbridge.ui.onboarding.PreConnectPermissionSheet
 import com.omni.syncbridge.ui.onboarding.PreConnectScope
@@ -145,6 +146,7 @@ fun OmniSyncAppUI(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val connectedPeers by viewModel.connectedPeers.collectAsStateWithLifecycle()
+    val activeErrorBanner by viewModel.activeErrorBanner.collectAsStateWithLifecycle()
     val pendingVpnIntent by CompanionInternetVpnService.pendingPrepareIntent.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
@@ -404,30 +406,113 @@ fun OmniSyncAppUI(
                         }
                     }
 
-                    if (isCallActive && uiState.isCallOverlayDismissed) {
+                    if (activeErrorBanner != null) {
+                        val err = activeErrorBanner!!
                         Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(16.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { viewModel.reopenCallOverlay() }
-                                .testTag("minimized_call_banner")
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .testTag("recoverable_error_banner")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Active Call: ${activeCall?.contactName ?: activeCall?.phoneNumber.orEmpty()} (${activeCall?.state?.name.orEmpty()})",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "Tap to expand",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = err.title,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (err.detail.isNotBlank()) {
+                                        Text(
+                                            text = err.detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (err.recoveryAction != com.omni.syncbridge.AppErrorRecoveryAction.NONE) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                when (err.recoveryAction) {
+                                                    com.omni.syncbridge.AppErrorRecoveryAction.SWITCH_TO_WIFI -> {
+                                                        viewModel.requestHighBandwidthP2p()
+                                                    }
+                                                    com.omni.syncbridge.AppErrorRecoveryAction.RECONNECT -> {
+                                                        viewModel.startBluetoothDiscoveryScan()
+                                                    }
+                                                    com.omni.syncbridge.AppErrorRecoveryAction.RETRY_SYNC -> {
+                                                        viewModel.syncContactsNow()
+                                                    }
+                                                    com.omni.syncbridge.AppErrorRecoveryAction.GRANT_PERMISSION -> {
+                                                        currentTab = PrimaryTab.SETTINGS
+                                                    }
+                                                    com.omni.syncbridge.AppErrorRecoveryAction.OPEN_WEB_DROP -> {
+                                                        viewModel.ensureQuickDropWebAndFtpStarted()
+                                                        viewModel.openQuickShareSheet()
+                                                    }
+                                                    com.omni.syncbridge.AppErrorRecoveryAction.NONE -> Unit
+                                                }
+                                                viewModel.dismissErrorBanner()
+                                            },
+                                            modifier = Modifier.testTag("error_banner_action_button")
+                                        ) {
+                                            Text(err.recoveryAction.buttonLabel, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.dismissErrorBanner() },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Dismiss error notice",
+                                            tint = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
                             }
                         }
+                    }
+
+                    if (isCallActive) {
+                        FloatingCallBannerAndSheet(
+                            callState = uiState.callBridge,
+                            onAnswer = { viewModel.sendCallAction(CallActionType.ANSWER) },
+                            onRejectOrHangup = {
+                                val cmd = if (activeCall?.state == CallSyncState.RINGING) {
+                                    CallActionType.REJECT
+                                } else {
+                                    CallActionType.HANGUP
+                                }
+                                viewModel.sendCallAction(cmd)
+                            },
+                            onToggleMute = {
+                                val cmd = if (uiState.callBridge.isMuted) CallActionType.UNMUTE else CallActionType.MUTE
+                                viewModel.sendCallAction(cmd)
+                            },
+                            onToggleHold = { viewModel.toggleCallHold() },
+                            onSelectAudioRoute = { route ->
+                                viewModel.sendCallAction(CallActionType.SWITCH_AUDIO_ROUTE, route)
+                            },
+                            onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
+                            onOpenFullOverlay = { viewModel.reopenCallOverlay() }
+                        )
                     }
                 }
             },
@@ -474,9 +559,16 @@ fun OmniSyncAppUI(
                                                 viewModel.closeAudioAccessoryWorkspace()
                                                 currentTab = tab
                                             }
-                                            PrimaryTab.COMMS -> viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
-                                                currentTab = tab
-                                                viewModel.ensureDefaultWorkspacePeerSelected()
+                                            PrimaryTab.COMMS -> {
+                                                val openCommsAction: () -> Unit = {
+                                                    currentTab = tab
+                                                    viewModel.ensureDefaultWorkspacePeerSelected()
+                                                }
+                                                if (connectedPeers.isEmpty() && activeCommsSource is com.omni.syncbridge.ui.viewmodel.CommsSourceTarget.ThisDeviceLocalSim) {
+                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CALLS, openCommsAction)
+                                                } else {
+                                                    openCommsAction()
+                                                }
                                             }
                                             PrimaryTab.FILES -> {
                                                 val openFilesAction = {
@@ -484,7 +576,7 @@ fun OmniSyncAppUI(
                                                     viewModel.ensureDefaultWorkspacePeerSelected()
                                                     viewModel.openFileExplorer()
                                                 }
-                                                if (uiState.isHubRole) {
+                                                if (connectedPeers.isEmpty() && uiState.isHubRole) {
                                                     viewModel.checkPermissionsOrRun(PreConnectScope.FILES, openFilesAction)
                                                 } else {
                                                     openFilesAction()
@@ -514,269 +606,247 @@ fun OmniSyncAppUI(
                 }
             }
         ) { innerPadding ->
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                if (isExpanded) {
-                    NavigationRail(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .testTag("side_navigation_rail")
-                    ) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        visibleTabs.forEach { tab ->
-                            NavigationRailItem(
-                                selected = currentTab == tab,
-                                onClick = {
-                                    when (tab) {
-                                        PrimaryTab.COMMS -> viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
-                                            currentTab = tab
-                                            viewModel.ensureDefaultWorkspacePeerSelected()
-                                        }
-                                        PrimaryTab.FILES -> {
-                                            val openFilesAction = {
-                                                currentTab = tab
-                                                viewModel.ensureDefaultWorkspacePeerSelected()
-                                                viewModel.openFileExplorer()
-                                            }
-                                            if (uiState.isHubRole) {
-                                                viewModel.checkPermissionsOrRun(PreConnectScope.FILES, openFilesAction)
-                                            } else {
-                                                openFilesAction()
-                                            }
-                                        }
-                                        else -> currentTab = tab
-                                    }
-                                },
-                                icon = {
-                                    Icon(
-                                        imageVector = tabIcon(tab),
-                                        contentDescription = stringResource(tab.titleRes)
-                                    )
-                                },
-                                label = { Text(stringResource(tab.titleRes)) },
-                                modifier = Modifier.testTag(tab.tag)
-                            )
+            val selectTabWithPermissions: (PrimaryTab) -> Unit = { tab ->
+                when (tab) {
+                    PrimaryTab.DEVICES -> {
+                        if (!isExpanded) {
+                            viewModel.closeDeviceWorkspace()
+                            viewModel.closeAudioAccessoryWorkspace()
+                        }
+                        currentTab = tab
+                    }
+                    PrimaryTab.COMMS -> {
+                        val openCommsAction: () -> Unit = {
+                            currentTab = tab
+                            viewModel.ensureDefaultWorkspacePeerSelected()
+                        }
+                        if (connectedPeers.isEmpty() && activeCommsSource is com.omni.syncbridge.ui.viewmodel.CommsSourceTarget.ThisDeviceLocalSim) {
+                            viewModel.checkPermissionsOrRun(PreConnectScope.CALLS, openCommsAction)
+                        } else {
+                            openCommsAction()
                         }
                     }
+                    PrimaryTab.FILES -> {
+                        val openFilesAction = {
+                            currentTab = tab
+                            viewModel.ensureDefaultWorkspacePeerSelected()
+                            viewModel.openFileExplorer()
+                        }
+                        if (connectedPeers.isEmpty() && uiState.isHubRole) {
+                            viewModel.checkPermissionsOrRun(PreConnectScope.FILES, openFilesAction)
+                        } else {
+                            openFilesAction()
+                        }
+                    }
+                    else -> currentTab = tab
                 }
+            }
 
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                    contentAlignment = Alignment.TopCenter
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .widthIn(max = if (isExpanded) 1360.dp else 640.dp)
-                    ) {
-                        when (currentTab) {
-                            PrimaryTab.DEVICES -> {
-                                val openQr: () -> Unit = { showQrPairingModal = true }
-                                val openScan: () -> Unit = {
-                                    viewModel.startBluetoothDiscoveryScan()
-                                }
-                                val openBattery: () -> Unit = {
-                                    runCatching {
-                                        context.startActivity(
-                                            viewModel.buildBatteryOptimizationIntent().apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                        )
+            val renderCurrentTabContent: @Composable () -> Unit = {
+                when (currentTab) {
+                    PrimaryTab.DEVICES -> {
+                        val openQr: () -> Unit = { showQrPairingModal = true }
+                        val openBattery: () -> Unit = {
+                            runCatching {
+                                context.startActivity(
+                                    viewModel.buildBatteryOptimizationIntent().apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
-                                }
-                                val openHotspot: () -> Unit = {
-                                    runCatching {
-                                        context.startActivity(
-                                            viewModel.buildHotspotSettingsIntent().apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                        )
+                                )
+                            }
+                        }
+                        val openHotspot: () -> Unit = {
+                            runCatching {
+                                context.startActivity(
+                                    viewModel.buildHotspotSettingsIntent().apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
+                                )
+                            }
+                        }
+
+                        if (isExpanded) {
+                            val detailPeerId = selectedWorkspacePeerId
+                                ?: connectedPeers.firstOrNull { it.isDefaultPeer }?.deviceId
+                                ?: connectedPeers.firstOrNull()?.deviceId
+                                ?: uiState.savedPeers.firstOrNull { it.isDefault }?.deviceId
+                                ?: uiState.savedPeers.firstOrNull()?.deviceId
+
+                            LaunchedEffect(detailPeerId) {
+                                if (detailPeerId != null) {
+                                    viewModel.openDeviceWorkspace(detailPeerId)
                                 }
+                            }
 
-                                if (isExpanded) {
-                                    val detailPeerId = selectedWorkspacePeerId
-                                        ?: connectedPeers.firstOrNull { it.isDefaultPeer }?.deviceId
-                                        ?: connectedPeers.firstOrNull()?.deviceId
-                                        ?: uiState.savedPeers.firstOrNull { it.isDefault }?.deviceId
-                                        ?: uiState.savedPeers.firstOrNull()?.deviceId
-
-                                    LaunchedEffect(detailPeerId) {
-                                        if (detailPeerId != null) {
-                                            viewModel.openDeviceWorkspace(detailPeerId)
-                                        }
-                                    }
-
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .testTag("tablet_devices_split_pane")
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(0.38f)
-                                                .fillMaxHeight()
-                                        ) {
-                                            OverviewScreen(
-                                                uiState = uiState,
-                                                connectedPeers = connectedPeers,
-                                                onTriggerPeerScan = {
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
-                                                        viewModel.startBluetoothDiscoveryScan()
-                                                    }
-                                                },
-                                                onTriggerWifiScan = {
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
-                                                        viewModel.startWifiDiscoveryScan()
-                                                    }
-                                                },
-                                                onConnectBluetoothDevice = { mac ->
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
-                                                        viewModel.connectBluetoothDevice(mac)
-                                                    }
-                                                },
-                                                onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
-                                                onConnectLanPeer = { lanPeer ->
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
-                                                        viewModel.connectLanPeer(lanPeer)
-                                                    }
-                                                },
-                                                onTriggerHotspotWake = { viewModel.openQuickShareSheet() },
-                                                onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
-                                                onOpenBatteryOptimizationSettings = openBattery,
-                                                onOpenHotspotSettings = openHotspot,
-                                                onSetTopologyMode = { viewModel.setTopologyMode(it) },
-                                                onOpenQrPairing = openQr,
-                                                onOpenDeviceWorkspace = {
-                                                    viewModel.closeAudioAccessoryWorkspace()
-                                                    viewModel.openDeviceWorkspace(it)
-                                                },
-                                                onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
-                                                onRenamePeer = { id, name -> viewModel.renameSavedPeer(id, name) },
-                                                onDisconnectPeerKeepSaved = { viewModel.disconnectPeerKeepSaved(it) },
-                                                onRemoveSavedPeer = { viewModel.removeSavedPeer(it) },
-                                                onReconnectSavedPeer = { id ->
-                                                    val saved = uiState.savedPeers.firstOrNull { it.deviceId == id }
-                                                    val scope = if (saved?.btMac.isNullOrBlank() && !saved?.lastIp.isNullOrBlank()) {
-                                                        PreConnectScope.CONNECT_WIFI
-                                                    } else {
-                                                        PreConnectScope.CONNECT_BLUETOOTH
-                                                    }
-                                                    viewModel.checkPermissionsOrRun(scope) {
-                                                        viewModel.connectSavedOrScannedPeer(id)
-                                                    }
-                                                },
-                                                onInitiateBtPairing = { btDev ->
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
-                                                        viewModel.initiatePairingWithBtPeer(btDev)
-                                                    }
-                                                },
-                                                onInitiateLanPairing = { lanPeer ->
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
-                                                        viewModel.initiatePairingWithLanPeer(lanPeer)
-                                                    }
-                                                },
-                                                onAcceptPairing = { viewModel.acceptIncomingPairing() },
-                                                onDeclinePairing = { viewModel.declineIncomingPairing() },
-                                                onOpenQrWithMode = { mode ->
-                                                    val scope = if (mode == com.omni.syncbridge.QrTransportMode.BLUETOOTH) {
-                                                        PreConnectScope.CONNECT_BLUETOOTH
-                                                    } else {
-                                                        PreConnectScope.CONNECT_WIFI
-                                                    }
-                                                    viewModel.checkPermissionsOrRun(scope) {
-                                                        qrModalTransportMode = mode
-                                                        openQr()
-                                                    }
-                                                },
-                                                activityLogEntries = uiState.activityLogEntries,
-                                                onClearActivityLog = { viewModel.clearActivityLog() },
-                                                onStartAudioAccessoryScan = {
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
-                                                        viewModel.startBluetoothAudioAccessoryScan()
-                                                    }
-                                                },
-                                                onAddAudioAccessory = { candidate ->
-                                                    viewModel.addBluetoothAudioAccessory(candidate)
-                                                },
-                                                onOpenAudioAccessoryWorkspace = { mac ->
-                                                    viewModel.openAudioAccessoryWorkspace(mac)
-                                                },
-                                                onRemoveAudioAccessory = { mac ->
-                                                    viewModel.removeAudioAccessory(mac)
-                                                }
-                                            )
-                                        }
-                                        VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(0.62f)
-                                                .fillMaxHeight()
-                                        ) {
-                                            val activeAudioLive = selectedAudioAccessoryMac?.let { mac ->
-                                                uiState.audioAccessoryHub.liveStatesByMac[mac.uppercase()]
+                            ResizableSplitPane(
+                                initialSplitFraction = 0.38f,
+                                minSplitFraction = 0.24f,
+                                maxSplitFraction = 0.62f,
+                                splitKey = "tablet_devices_overview_vs_workspace",
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("tablet_devices_split_pane"),
+                                leftPane = {
+                                    OverviewScreen(
+                                        uiState = uiState,
+                                        connectedPeers = connectedPeers,
+                                        onTriggerPeerScan = {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                viewModel.startBluetoothDiscoveryScan()
                                             }
-                                            if (activeAudioLive != null) {
-                                                com.omni.syncbridge.ui.audioaccessory.AudioAccessoryWorkspaceScreen(
-                                                    liveState = activeAudioLive,
-                                                    showBackButton = false,
-                                                    onBack = { viewModel.closeAudioAccessoryWorkspace() },
-                                                    onConnect = { viewModel.connectAudioAccessory(activeAudioLive.macAddress) },
-                                                    onDisconnect = { viewModel.disconnectAudioAccessory(activeAudioLive.macAddress) },
-                                                    onRefresh = { viewModel.refreshAudioAccessory(activeAudioLive.macAddress) },
-                                                    onSetAncMode = { viewModel.setAccessoryAncMode(activeAudioLive.macAddress, it) },
-                                                    onToggleWindNoise = { viewModel.setAccessoryWindNoise(activeAudioLive.macAddress, it) },
-                                                    onToggleVocalBoost = { viewModel.setAccessoryVocalBoost(activeAudioLive.macAddress, it) },
-                                                    onSelectEqPreset = { viewModel.setAccessoryEqPreset(activeAudioLive.macAddress, it) },
-                                                    onApplyCustom10BandEq = { viewModel.setAccessoryCustom10BandEq(activeAudioLive.macAddress, it) },
-                                                    onToggleSpatialAudio = { viewModel.setAccessorySpatialAudio(activeAudioLive.macAddress, it) },
-                                                    onSetDynamicBass = { en, lv -> viewModel.setAccessoryDynamicBass(activeAudioLive.macAddress, en, lv) },
-                                                    onToggleVolumeEnhancer = { viewModel.setAccessoryVolumeEnhancer(activeAudioLive.macAddress, it) },
-                                                    onToggleDualConnection = { viewModel.setAccessoryDualConnection(activeAudioLive.macAddress, it) },
-                                                    onRefreshPairedHosts = { viewModel.refreshAccessoryPairedHosts(activeAudioLive.macAddress) },
-                                                    onConnectSecondaryHost = { viewModel.connectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
-                                                    onDisconnectSecondaryHost = { viewModel.disconnectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
-                                                    onSwapSecondaryHost = { cur, tgt -> viewModel.swapAccessorySecondaryHost(activeAudioLive.macAddress, cur, tgt) },
-                                                    onUpdateControlMapping = { viewModel.setAccessoryControlMapping(activeAudioLive.macAddress, it) },
-                                                    onToggleDualTouchGameMode = { viewModel.setAccessoryDualTouchGameMode(activeAudioLive.macAddress, it) },
-                                                    onToggleGameMode = { viewModel.setAccessoryGameMode(activeAudioLive.macAddress, it) },
-                                                    onToggleAutoAnswer = { viewModel.setAccessoryAutoAnswer(activeAudioLive.macAddress, it) },
-                                                    onToggleFindMyPhone = { viewModel.setAccessoryFindMyPhone(activeAudioLive.macAddress, it) },
-                                                    onToggleInEarDetection = { viewModel.setAccessoryInEarDetection(activeAudioLive.macAddress, it) },
-                                                    onStartFitTest = { viewModel.startAccessoryFitTest(activeAudioLive.macAddress) },
-                                                    onToggleFindEarbuds = { viewModel.setAccessoryFindEarbuds(activeAudioLive.macAddress, it) },
-                                                    onDismissFindMyPhone = { viewModel.dismissAccessoryFindMyPhone() },
-                                                    onOpenSystemMediaOutput = { viewModel.openSystemMediaOutputSwitcher() },
-                                                    onRenameAccessory = { newName -> viewModel.renameAudioAccessory(activeAudioLive.macAddress, newName) }
-                                                )
-                                            } else if (detailPeerId != null) {
-                                                WorkspacePaneForPeer(
-                                                    peerId = detailPeerId,
-                                                    uiState = uiState,
-                                                    connectedPeers = connectedPeers,
-                                                    viewModel = viewModel,
-                                                    showBackButton = false,
-                                                    onBack = { viewModel.closeDeviceWorkspace() },
-                                                    onRequestUploadFile = { fileUploadPickerLauncher.launch("*/*") },
-                                                    onCastEntryToStudio = { entry ->
-                                                        viewModel.castFileEntryToStudio(entry)
-                                                        currentTab = PrimaryTab.STUDIO
-                                                    },
-                                                    onOpenSettingsForNotifApps = {
-                                                        currentTab = PrimaryTab.SETTINGS
-                                                    }
-                                                )
+                                        },
+                                        onTriggerWifiScan = {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                viewModel.startWifiDiscoveryScan()
+                                                viewModel.initiateStandaloneWifiDirectConnect()
+                                            }
+                                        },
+                                        onConnectBluetoothDevice = { mac ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                viewModel.connectBluetoothDevice(mac)
+                                            }
+                                        },
+                                        onDisconnectBluetoothDevice = { viewModel.disconnectBluetoothDevice(it) },
+                                        onConnectLanPeer = { lanPeer ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                viewModel.connectLanPeer(lanPeer)
+                                            }
+                                        },
+                                        onTriggerHotspotWake = { viewModel.openQuickShareSheet() },
+                                        onDismissPreFlightBanner = { viewModel.setDismissedPreFlightBanner(true) },
+                                        onOpenBatteryOptimizationSettings = openBattery,
+                                        onOpenHotspotSettings = openHotspot,
+                                        onSetTopologyMode = { viewModel.setTopologyMode(it) },
+                                        onOpenQrPairing = openQr,
+                                        onOpenDeviceWorkspace = {
+                                            viewModel.closeAudioAccessoryWorkspace()
+                                            viewModel.openDeviceWorkspace(it)
+                                        },
+                                        onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
+                                        onRenamePeer = { id, name -> viewModel.renameSavedPeer(id, name) },
+                                        onDisconnectPeerKeepSaved = { viewModel.disconnectPeerKeepSaved(it) },
+                                        onRemoveSavedPeer = { viewModel.removeSavedPeer(it) },
+                                        onReconnectSavedPeer = { id ->
+                                            val saved = uiState.savedPeers.firstOrNull { it.deviceId == id }
+                                            val scope = if (saved?.btMac.isNullOrBlank() && !saved?.lastIp.isNullOrBlank()) {
+                                                PreConnectScope.CONNECT_WIFI
                                             } else {
-                                                EmptyWorkspaceDetailPane(onOpenQrPairing = openQr)
+                                                PreConnectScope.CONNECT_BLUETOOTH
                                             }
+                                            viewModel.checkPermissionsOrRun(scope) {
+                                                viewModel.connectSavedOrScannedPeer(id)
+                                            }
+                                        },
+                                        onInitiateBtPairing = { btDev ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                viewModel.initiatePairingWithBtPeer(btDev)
+                                            }
+                                        },
+                                        onInitiateLanPairing = { lanPeer ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                viewModel.initiatePairingWithLanPeer(lanPeer)
+                                            }
+                                        },
+                                        onAcceptPairing = { viewModel.acceptIncomingPairing() },
+                                        onDeclinePairing = { viewModel.declineIncomingPairing() },
+                                        onOpenQrWithMode = { mode ->
+                                            val scope = if (mode == com.omni.syncbridge.QrTransportMode.BLUETOOTH) {
+                                                PreConnectScope.CONNECT_BLUETOOTH
+                                            } else {
+                                                PreConnectScope.CONNECT_WIFI
+                                            }
+                                            viewModel.checkPermissionsOrRun(scope) {
+                                                qrModalTransportMode = mode
+                                                openQr()
+                                            }
+                                        },
+                                        activityLogEntries = uiState.activityLogEntries,
+                                        onClearActivityLog = { viewModel.clearActivityLog() },
+                                        onStartAudioAccessoryScan = {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                                                viewModel.startBluetoothAudioAccessoryScan()
+                                            }
+                                        },
+                                        onAddAudioAccessory = { candidate ->
+                                            viewModel.addBluetoothAudioAccessory(candidate)
+                                        },
+                                        onOpenAudioAccessoryWorkspace = { mac ->
+                                            viewModel.openAudioAccessoryWorkspace(mac)
+                                        },
+                                        onRemoveAudioAccessory = { mac ->
+                                            viewModel.removeAudioAccessory(mac)
+                                        },
+                                        onEnableQuickDropWebAndFtp = {
+                                            viewModel.ensureQuickDropWebAndFtpStarted()
+                                        },
+                                        onRefreshRemoteApps = {
+                                            viewModel.requestRemoteAppCatalog()
+                                        },
+                                        onLaunchRemoteApp = { app ->
+                                            viewModel.launchRemoteAppOnPeer(app)
                                         }
+                                    )
+                                },
+                                rightPane = {
+                                    val activeAudioLive = selectedAudioAccessoryMac?.let { mac ->
+                                        uiState.audioAccessoryHub.liveStatesByMac[mac.uppercase()]
                                     }
-                                } else if (selectedAudioAccessoryMac != null) {
+                                    if (activeAudioLive != null) {
+                                        com.omni.syncbridge.ui.audioaccessory.AudioAccessoryWorkspaceScreen(
+                                            liveState = activeAudioLive,
+                                            showBackButton = false,
+                                            onBack = { viewModel.closeAudioAccessoryWorkspace() },
+                                            onConnect = { viewModel.connectAudioAccessory(activeAudioLive.macAddress) },
+                                            onDisconnect = { viewModel.disconnectAudioAccessory(activeAudioLive.macAddress) },
+                                            onRefresh = { viewModel.refreshAudioAccessory(activeAudioLive.macAddress) },
+                                            onSetAncMode = { viewModel.setAccessoryAncMode(activeAudioLive.macAddress, it) },
+                                            onToggleWindNoise = { viewModel.setAccessoryWindNoise(activeAudioLive.macAddress, it) },
+                                            onToggleVocalBoost = { viewModel.setAccessoryVocalBoost(activeAudioLive.macAddress, it) },
+                                            onSelectEqPreset = { viewModel.setAccessoryEqPreset(activeAudioLive.macAddress, it) },
+                                            onApplyCustom10BandEq = { viewModel.setAccessoryCustom10BandEq(activeAudioLive.macAddress, it) },
+                                            onToggleSpatialAudio = { viewModel.setAccessorySpatialAudio(activeAudioLive.macAddress, it) },
+                                            onSetDynamicBass = { en, lv -> viewModel.setAccessoryDynamicBass(activeAudioLive.macAddress, en, lv) },
+                                            onToggleVolumeEnhancer = { viewModel.setAccessoryVolumeEnhancer(activeAudioLive.macAddress, it) },
+                                            onToggleDualConnection = { viewModel.setAccessoryDualConnection(activeAudioLive.macAddress, it) },
+                                            onRefreshPairedHosts = { viewModel.refreshAccessoryPairedHosts(activeAudioLive.macAddress) },
+                                            onConnectSecondaryHost = { viewModel.connectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
+                                            onDisconnectSecondaryHost = { viewModel.disconnectAccessorySecondaryHost(activeAudioLive.macAddress, it) },
+                                            onSwapSecondaryHost = { cur, tgt -> viewModel.swapAccessorySecondaryHost(activeAudioLive.macAddress, cur, tgt) },
+                                            onUpdateControlMapping = { viewModel.setAccessoryControlMapping(activeAudioLive.macAddress, it) },
+                                            onToggleDualTouchGameMode = { viewModel.setAccessoryDualTouchGameMode(activeAudioLive.macAddress, it) },
+                                            onToggleGameMode = { viewModel.setAccessoryGameMode(activeAudioLive.macAddress, it) },
+                                            onToggleAutoAnswer = { viewModel.setAccessoryAutoAnswer(activeAudioLive.macAddress, it) },
+                                            onToggleFindMyPhone = { viewModel.setAccessoryFindMyPhone(activeAudioLive.macAddress, it) },
+                                            onToggleInEarDetection = { viewModel.setAccessoryInEarDetection(activeAudioLive.macAddress, it) },
+                                            onStartFitTest = { viewModel.startAccessoryFitTest(activeAudioLive.macAddress) },
+                                            onToggleFindEarbuds = { viewModel.setAccessoryFindEarbuds(activeAudioLive.macAddress, it) },
+                                            onDismissFindMyPhone = { viewModel.dismissAccessoryFindMyPhone() },
+                                            onOpenSystemMediaOutput = { viewModel.openSystemMediaOutputSwitcher() },
+                                            onRenameAccessory = { newName -> viewModel.renameAudioAccessory(activeAudioLive.macAddress, newName) }
+                                        )
+                                    } else if (detailPeerId != null) {
+                                        WorkspacePaneForPeer(
+                                            peerId = detailPeerId,
+                                            uiState = uiState,
+                                            connectedPeers = connectedPeers,
+                                            viewModel = viewModel,
+                                            showBackButton = false,
+                                            onBack = { viewModel.closeDeviceWorkspace() },
+                                            onRequestUploadFile = { fileUploadPickerLauncher.launch("*/*") },
+                                            onCastEntryToStudio = { entry ->
+                                                viewModel.castFileEntryToStudio(entry)
+                                                currentTab = PrimaryTab.STUDIO
+                                            },
+                                            onOpenSettingsForNotifApps = {
+                                                currentTab = PrimaryTab.SETTINGS
+                                            }
+                                        )
+                                    } else {
+                                        EmptyWorkspaceDetailPane(onOpenQrPairing = openQr)
+                                    }
+                                }
+                            )
+                        } else if (selectedAudioAccessoryMac != null) {
                                     val activeAudioLive = uiState.audioAccessoryHub.liveStatesByMac[selectedAudioAccessoryMac.uppercase()]
                                     if (activeAudioLive != null) {
                                         com.omni.syncbridge.ui.audioaccessory.AudioAccessoryWorkspaceScreen(
@@ -917,6 +987,15 @@ fun OmniSyncAppUI(
                                         },
                                         onRemoveAudioAccessory = { mac ->
                                             viewModel.removeAudioAccessory(mac)
+                                        },
+                                        onEnableQuickDropWebAndFtp = {
+                                            viewModel.ensureQuickDropWebAndFtpStarted()
+                                        },
+                                        onRefreshRemoteApps = {
+                                            viewModel.requestRemoteAppCatalog()
+                                        },
+                                        onLaunchRemoteApp = { app ->
+                                            viewModel.launchRemoteAppOnPeer(app)
                                         }
                                     )
                                 }
@@ -1111,7 +1190,15 @@ fun OmniSyncAppUI(
                                     activeCommsSource = activeCommsSource,
                                     isLocalDefaultDialerOrSms = isLocalDefaultDialerOrSms,
                                     topologyMode = uiState.topologyMode,
-                                    onSelectCommsSource = { viewModel.setActiveCommsSource(it) },
+                                    onSelectCommsSource = { targetSource ->
+                                        if (targetSource is com.omni.syncbridge.ui.viewmodel.CommsSourceTarget.ThisDeviceLocalSim) {
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CALLS) {
+                                                viewModel.setActiveCommsSource(targetSource)
+                                            }
+                                        } else {
+                                            viewModel.setActiveCommsSource(targetSource)
+                                        }
+                                    },
                                     simSlotLabels = simSlotLabels,
                                     preferredSimSlot = uiState.preferredOutgoingSimSlot,
                                     onSelectPreferredSimSlot = { viewModel.setPreferredOutgoingSimSlot(it) },
@@ -1119,7 +1206,8 @@ fun OmniSyncAppUI(
                                     onSendMeshMessage = { text, target -> viewModel.sendOfflineMeshMessage(text, target) },
                                     onMeshTypingChanged = { viewModel.sendOfflineMeshTyping(it) },
                                     onSendMeshVoiceMarker = { target -> viewModel.sendOfflineMeshVoiceMarker(target) },
-                                    onPlayMeshVoiceClip = { b64 -> viewModel.playOfflineMeshVoiceClip(b64) }
+                                    onPlayMeshVoiceClip = { b64 -> viewModel.playOfflineMeshVoiceClip(b64) },
+                                    onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) }
                                 )
                             }
 
@@ -1159,7 +1247,8 @@ fun OmniSyncAppUI(
                                 onCastEntryToStudio = { entry ->
                                     viewModel.castFileEntryToStudio(entry)
                                     currentTab = PrimaryTab.STUDIO
-                                }
+                                },
+                                onRequestHostStorageAccess = { viewModel.requestHostStoragePermission() }
                             )
 
                             PrimaryTab.SETTINGS -> SettingsAndHelpScreen(
@@ -1245,6 +1334,77 @@ fun OmniSyncAppUI(
                             )
                         }
                     }
+
+            if (isExpanded) {
+                LinkToWindowsTabletShell(
+                    uiState = uiState,
+                    connectedPeers = connectedPeers,
+                    visibleTabs = visibleTabs,
+                    currentTab = currentTab,
+                    onSelectTab = selectTabWithPermissions,
+                    onSelectPeerWorkspace = { peerId ->
+                        viewModel.closeAudioAccessoryWorkspace()
+                        viewModel.openDeviceWorkspace(peerId)
+                    },
+                    onReconnectSavedPeer = { id ->
+                        val saved = uiState.savedPeers.firstOrNull { it.deviceId == id }
+                        val scope = if (saved?.btMac.isNullOrBlank() && !saved?.lastIp.isNullOrBlank()) {
+                            PreConnectScope.CONNECT_WIFI
+                        } else {
+                            PreConnectScope.CONNECT_BLUETOOTH
+                        }
+                        viewModel.checkPermissionsOrRun(scope) {
+                            viewModel.connectSavedOrScannedPeer(id)
+                        }
+                    },
+                    onMakeDefaultPeer = { viewModel.setDefaultSavedPeer(it) },
+                    onStartBluetoothScan = {
+                        viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+                            viewModel.startBluetoothDiscoveryScan()
+                        }
+                    },
+                    onInitiateStandaloneWifiDirect = {
+                        viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                            viewModel.initiateStandaloneWifiDirectConnect()
+                        }
+                    },
+                    onWakeRemoteHotspot = {
+                        val wokeViaBt = viewModel.wakeRemoteHotspotViaBluetooth()
+                        if (!wokeViaBt) {
+                            viewModel.requestHighBandwidthP2p()
+                        }
+                    },
+                    onOpenQrPairing = { showQrPairingModal = true },
+                    onOpenQuickShare = { viewModel.openQuickShareSheet() },
+                    onSyncClipboardNow = { viewModel.sendClipboardNow() },
+                    onOpenBackpackSheet = {
+                        if (connectedPeers.isNotEmpty()) {
+                            showBackpackQuickSheet = true
+                        }
+                    },
+                    onRefreshDataSync = {
+                        viewModel.syncAllPersonalDataAndNotificationsNow()
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    renderCurrentTabContent()
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 640.dp)
+                    ) {
+                        renderCurrentTabContent()
+                    }
                 }
             }
         }
@@ -1255,6 +1415,7 @@ fun OmniSyncAppUI(
                 isLowBatteryGated = uiState.powerTaskGate.isLowBatteryGated,
                 hasConnectedPeers = connectedPeers.isNotEmpty(),
                 localIpv4 = uiState.localNode.ipAddress,
+                webDropUrl = uiState.fileExplorer.webDropUrl,
                 onDismiss = { viewModel.closeQuickShareSheet() },
                 onPickQuickShareFiles = { uris -> viewModel.shareQuickFiles(uris) },
                 onClearHostedQuickShare = { viewModel.clearQuickShareHosting() },
@@ -2667,6 +2828,8 @@ private fun WorkspacePaneForPeer(
         onOpenRemoteScreenDialog = { viewModel.setRemoteHostDialogVisible(true) },
         onOpenPxsDesktopStudio = { viewModel.setPxsDesktopStudioVisible(true) },
         onSendRemoteInputJson = { json -> viewModel.sendRemoteInputJsonForPeer(peerId, json) },
+        onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
+        onRequestHostStorageAccess = { viewModel.requestHostStoragePermission(peerId) },
         showDeviceLatencyTelemetry = uiState.showDeviceLatencyTelemetry,
         networkTelemetry = uiState.networkTelemetry
     )

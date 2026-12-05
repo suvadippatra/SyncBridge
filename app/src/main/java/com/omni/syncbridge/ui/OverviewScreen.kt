@@ -94,7 +94,7 @@ private data class MergedPeerDevice(
     val isDefault: Boolean
 )
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun OverviewScreen(
     uiState: SyncBridgeUiState,
@@ -129,7 +129,10 @@ fun OverviewScreen(
     onStartAudioAccessoryScan: () -> Unit = {},
     onAddAudioAccessory: (com.omni.syncbridge.audioaccessory.BluetoothAudioCandidate) -> Unit = {},
     onOpenAudioAccessoryWorkspace: (String) -> Unit = {},
-    onRemoveAudioAccessory: (String) -> Unit = {}
+    onRemoveAudioAccessory: (String) -> Unit = {},
+    onEnableQuickDropWebAndFtp: () -> Unit = {},
+    onRefreshRemoteApps: () -> Unit = {},
+    onLaunchRemoteApp: (com.omni.syncbridge.RemoteAppEntry) -> Unit = {}
 ) {
     var showAddDeviceSheet by remember { mutableStateOf(false) }
     var showActivityLog by remember { mutableStateOf(false) }
@@ -493,6 +496,271 @@ fun OverviewScreen(
                                 onOpen = { onOpenAudioAccessoryWorkspace(saved.macAddress) },
                                 onRemove = { onRemoveAudioAccessory(saved.macAddress) }
                             )
+                        }
+                    }
+                }
+            }
+
+            // Pixel-Native Multi-Device Switcher Pill Strip (when 2+ connected or saved devices exist)
+            if (mergedDevices.size >= 2) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("multi_device_switcher_strip")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Quick Switch Device",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                mergedDevices.forEach { dev ->
+                                    val isOnline = dev.livePeer != null
+                                    val isPrimary = dev.isDefault
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = when {
+                                            isPrimary && isOnline -> MaterialTheme.colorScheme.primary
+                                            isOnline -> MaterialTheme.colorScheme.secondaryContainer
+                                            else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                        },
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .combinedClickable(
+                                                onClick = {
+                                                    onMakeDefaultPeer(dev.deviceId)
+                                                    onOpenDeviceWorkspace(dev.deviceId)
+                                                },
+                                                onLongClick = { onMakeDefaultPeer(dev.deviceId) }
+                                            )
+                                            .testTag("device_switch_pill_${dev.deviceId}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (dev.livePeer?.isTablet == true) Icons.Default.TabletMac else Icons.Default.PhoneAndroid,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp),
+                                                tint = if (isPrimary && isOnline) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                                            )
+                                            val battText = dev.livePeer?.batteryPct?.takeIf { it > 0 }?.let { " · $it%" }.orEmpty()
+                                            Text(
+                                                text = "${dev.displayName}$battText",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isPrimary && isOnline) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Connectionless Quick Drop (Web Portal + FTP — No App Required)
+            item {
+                val webDropUrl = uiState.fileExplorer.webDropUrl
+                val ftpState = uiState.clipboardQuickShare.ftpServerState
+                val isDropReady = !webDropUrl.isNullOrBlank() || ftpState.isRunning
+                ElevatedCard(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.elevatedCardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("connectionless_quick_drop_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Wifi,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "Quick Drop (Web & FTP · No App Needed)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    onEnableQuickDropWebAndFtp()
+                                    onTriggerHotspotWake()
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("quick_drop_open_button")
+                            ) {
+                                Text(
+                                    text = if (isDropReady) "Share / QR" else "Start Drop",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        if (!webDropUrl.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "Web Browser Drop: $webDropUrl",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (ftpState.isRunning && ftpState.ftpUrl.isNotBlank()) {
+                                        Text(
+                                            text = "FTP Explorer: ${ftpState.ftpUrl}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Android Auto-Style Remote App Streaming Hub (shown when at least 1 device is connected)
+            if (connectedMergedDevices.isNotEmpty()) {
+                item {
+                    var appQuery by remember { mutableStateOf("") }
+                    val apps = remember(uiState.remoteAppCatalog, appQuery) {
+                        val q = appQuery.trim()
+                        if (q.isEmpty()) uiState.remoteAppCatalog.take(12)
+                        else uiState.remoteAppCatalog.filter {
+                            it.label.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true)
+                        }.take(16)
+                    }
+                    ElevatedCard(
+                        shape = RoundedCornerShape(22.dp),
+                        colors = CardDefaults.elevatedCardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("remote_app_streaming_hub_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "App Streaming Hub",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                FilledTonalButton(
+                                    onClick = onRefreshRemoteApps,
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("refresh_remote_apps_button")
+                                ) {
+                                    Text(
+                                        text = if (uiState.remoteAppCatalog.isEmpty()) "Load Apps" else "Refresh (${uiState.remoteAppCatalog.size})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            if (uiState.remoteAppCatalog.isNotEmpty()) {
+                                OutlinedTextField(
+                                    value = appQuery,
+                                    onValueChange = { appQuery = it },
+                                    placeholder = { Text("Search remote apps...") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("remote_app_search_input")
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    apps.forEach { app ->
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .combinedClickable(onClick = { onLaunchRemoteApp(app) })
+                                                .testTag("remote_app_chip_${app.packageName}")
+                                        ) {
+                                            Text(
+                                                text = app.label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

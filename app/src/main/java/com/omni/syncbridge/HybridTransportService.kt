@@ -203,6 +203,14 @@ class HybridTransportService : Service() {
         releaseAllLocks()
     }
 
+    private data class RichNotificationSnapshot(
+        val shouldShowNotification: Boolean,
+        val title: String,
+        val body: String,
+        val inboxLines: List<String>,
+        val transferPercent: Int?
+    )
+
     private fun observeRouterForNotification() {
         notificationUpdateJob?.cancel()
         notificationUpdateJob = serviceScope.launch {
@@ -227,13 +235,40 @@ class HybridTransportService : Service() {
                     activeTransferPercent = transferPct,
                     isSharingAudio = audioState.hasActiveMediaOrStream
                 )
-                Triple(shouldShowNotification, title, body)
+                val peerLines = peers.take(4).map { peer ->
+                    val name = (peer.customAliasName ?: peer.deviceName).ifBlank { "Device" }
+                    val transportLabel = when (peer.activeTransport) {
+                        TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
+                        TransportType.HOTSPOT_AP -> "5GHz Hotspot"
+                        TransportType.LAN_MDNS -> "Wi-Fi LAN"
+                        TransportType.BLUETOOTH_RFCOMM -> "Bluetooth"
+                        else -> "Direct"
+                    }
+                    val battPart = if (peer.batteryPct > 0) " · ${peer.batteryPct}%" else ""
+                    val rttPart = if (peer.rttMs > 0L) " · ${peer.rttMs}ms" else ""
+                    "• $name — $transportLabel$battPart$rttPart"
+                }.toMutableList()
+                if (!fileState.webDropUrl.isNullOrBlank()) {
+                    peerLines.add("Quick Drop: ${fileState.webDropUrl}")
+                }
+                RichNotificationSnapshot(
+                    shouldShowNotification = shouldShowNotification,
+                    title = title,
+                    body = body,
+                    inboxLines = peerLines,
+                    transferPercent = if (isTransferring) transferPct else null
+                )
             }
                 .distinctUntilChanged()
-                .collect { (shouldShowNotification, title, body) ->
+                .collect { snap ->
                     val mgr = getSystemService(NotificationManager::class.java)
-                    if (shouldShowNotification) {
-                        val notification = buildNotification(title, body)
+                    if (snap.shouldShowNotification) {
+                        val notification = buildNotification(
+                            title = snap.title,
+                            statusText = snap.body,
+                            inboxLines = snap.inboxLines,
+                            transferPercent = snap.transferPercent
+                        )
                         if (!isInForeground) {
                             startForegroundWithType(notification)
                             isInForeground = true
@@ -585,7 +620,12 @@ class HybridTransportService : Service() {
         }
     }
 
-    private fun buildNotification(title: String, statusText: String): Notification {
+    private fun buildNotification(
+        title: String,
+        statusText: String,
+        inboxLines: List<String> = emptyList(),
+        transferPercent: Int? = null
+    ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -593,6 +633,16 @@ class HybridTransportService : Service() {
             this,
             0,
             openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val boostIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_REQUEST_HIGH_BANDWIDTH
+        }
+        val boostPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            boostIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -606,14 +656,24 @@ class HybridTransportService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
             .setContentIntent(contentPendingIntent)
             .setOngoing(true)
+            .addAction(0, "Wi-Fi Boost", boostPendingIntent)
             .addAction(0, "Disconnect", stopPendingIntent)
-            .build()
+
+        if (transferPercent != null) {
+            builder.setProgress(100, transferPercent.coerceIn(0, 100), false)
+        }
+        if (inboxLines.isNotEmpty()) {
+            val inbox = NotificationCompat.InboxStyle().setBigContentTitle(title)
+            inboxLines.forEach { line -> inbox.addLine(line) }
+            builder.setStyle(inbox)
+        }
+        return builder.build()
     }
 
     companion object {

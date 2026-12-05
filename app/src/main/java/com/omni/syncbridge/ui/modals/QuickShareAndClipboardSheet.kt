@@ -87,6 +87,7 @@ fun QuickShareAndClipboardSheet(
     isLowBatteryGated: Boolean,
     hasConnectedPeers: Boolean = false,
     localIpv4: String? = null,
+    webDropUrl: String? = null,
     onDismiss: () -> Unit,
     onPickQuickShareFiles: (List<Uri>) -> Unit,
     onClearHostedQuickShare: () -> Unit,
@@ -128,6 +129,7 @@ fun QuickShareAndClipboardSheet(
 
     val activeQrUrl = remember(
         state.activeShareUrl,
+        webDropUrl,
         state.ftpServerState.isRunning,
         state.ftpServerState.ftpUrl,
         showFtpQrInsteadOfHttp
@@ -137,6 +139,8 @@ fun QuickShareAndClipboardSheet(
                 state.ftpServerState.ftpUrl
             state.activeShareUrl.isNotBlank() ->
                 state.activeShareUrl
+            !webDropUrl.isNullOrBlank() ->
+                webDropUrl
             state.ftpServerState.isRunning && state.ftpServerState.ftpUrl.isNotBlank() ->
                 state.ftpServerState.ftpUrl
             else -> ""

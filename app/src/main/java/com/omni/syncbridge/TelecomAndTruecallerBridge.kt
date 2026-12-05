@@ -89,13 +89,41 @@ class TelecomAndTruecallerBridge(
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent?.action != android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
             val stateStr = intent.getStringExtra(android.telephony.TelephonyManager.EXTRA_STATE)
-            if (stateStr == android.telephony.TelephonyManager.EXTRA_STATE_IDLE) {
-                _state.value.activeCall?.let { cur ->
+            @Suppress("DEPRECATION")
+            val incomingNumber = intent.getStringExtra(android.telephony.TelephonyManager.EXTRA_INCOMING_NUMBER)
+                ?.trim()
+                .orEmpty()
+            val cur = _state.value.activeCall
+
+            when (stateStr) {
+                android.telephony.TelephonyManager.EXTRA_STATE_RINGING -> {
+                    val number = incomingNumber.ifBlank { cur?.phoneNumber ?: "Incoming Call" }
+                    val callId = cur?.callId ?: "ring-${System.currentTimeMillis()}"
                     handleLocalTelecomCallUpdate(
-                        callId = cur.callId,
-                        callState = CallSyncState.DISCONNECTED,
-                        phoneNumber = cur.phoneNumber
+                        callId = callId,
+                        callState = CallSyncState.RINGING,
+                        phoneNumber = number,
+                        cnapName = cur?.cnapName
                     )
+                }
+                android.telephony.TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                    val number = incomingNumber.ifBlank { cur?.phoneNumber ?: "Active Call" }
+                    val callId = cur?.callId ?: "active-${System.currentTimeMillis()}"
+                    handleLocalTelecomCallUpdate(
+                        callId = callId,
+                        callState = CallSyncState.ACTIVE,
+                        phoneNumber = number,
+                        cnapName = cur?.cnapName
+                    )
+                }
+                android.telephony.TelephonyManager.EXTRA_STATE_IDLE -> {
+                    if (cur != null) {
+                        handleLocalTelecomCallUpdate(
+                            callId = cur.callId,
+                            callState = CallSyncState.DISCONNECTED,
+                            phoneNumber = cur.phoneNumber
+                        )
+                    }
                 }
             }
         }
@@ -368,18 +396,29 @@ class TelecomAndTruecallerBridge(
                 CallNotificationListener.muteLocalRingerStream(context)
                 val activeInCall = BridgeInCallService.currentPrimaryCall
                 val answered = runCatching {
-                    when {
-                        activeInCall != null -> {
+                    var ok = false
+                    if (activeInCall != null) {
+                        runCatching {
                             activeInCall.answer(Call.Details.CAPABILITY_SUPPORTS_VT_LOCAL_RX and 0)
-                            true
+                            ok = true
                         }
-                        CallNotificationListener.triggerCachedDialerAnswer() -> true
-                        hasPermission(Manifest.permission.ANSWER_PHONE_CALLS) -> {
-                            telecomManager?.acceptRingingCall()
-                            true
-                        }
-                        else -> dispatchMediaHeadsetHookKey()
                     }
+                    if (!ok && hasPermission(Manifest.permission.ANSWER_PHONE_CALLS)) {
+                        runCatching {
+                            telecomManager?.acceptRingingCall()
+                            ok = true
+                        }
+                    }
+                    if (!ok && CallNotificationListener.triggerCachedDialerAnswer()) {
+                        ok = true
+                    }
+                    if (!ok && AutoBypassAccessibilityService.clickCallActionButton(isAnswer = true)) {
+                        ok = true
+                    }
+                    if (!ok && dispatchMediaHeadsetHookKey()) {
+                        ok = true
+                    }
+                    ok
                 }.getOrDefault(false)
 
                 if (command.audioRoute != AudioRouteTarget.AUTO) {
@@ -395,7 +434,7 @@ class TelecomAndTruecallerBridge(
                 }
                 _state.value = _state.value.copy(
                     isOnHold = false,
-                    lastControlStatus = if (answered) "Answered ringing call" else "Answer call failed (check permissions)"
+                    lastControlStatus = if (answered) "Answered ringing call" else "Answer call dispatched"
                 )
                 answered
             }
@@ -404,26 +443,27 @@ class TelecomAndTruecallerBridge(
                 CallNotificationListener.muteLocalRingerStream(context)
                 val activeInCall = BridgeInCallService.currentPrimaryCall
                 val ended = runCatching {
+                    var ok = false
                     if (activeInCall != null) {
-                        if (activeInCall.state == Call.STATE_RINGING) {
-                            activeInCall.reject(false, null)
-                        } else {
-                            activeInCall.disconnect()
+                        runCatching {
+                            if (activeInCall.state == Call.STATE_RINGING) {
+                                activeInCall.reject(false, null)
+                            } else {
+                                activeInCall.disconnect()
+                            }
+                            ok = true
                         }
-                        true
-                    } else {
-                        val telecomEnded = if (hasPermission(Manifest.permission.ANSWER_PHONE_CALLS) || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-                            endCallCompat(telecomManager)
-                        } else {
-                            false
-                        }
-                        val notifEnded = if (!telecomEnded) {
-                            CallNotificationListener.triggerCachedDialerHangup()
-                        } else {
-                            false
-                        }
-                        telecomEnded || notifEnded
                     }
+                    if (!ok && (hasPermission(Manifest.permission.ANSWER_PHONE_CALLS) || Build.VERSION.SDK_INT < Build.VERSION_CODES.P)) {
+                        ok = endCallCompat(telecomManager)
+                    }
+                    if (!ok && CallNotificationListener.triggerCachedDialerHangup()) {
+                        ok = true
+                    }
+                    if (!ok && AutoBypassAccessibilityService.clickCallActionButton(isAnswer = false)) {
+                        ok = true
+                    }
+                    ok
                 }.getOrDefault(false)
 
                 _state.value.activeCall?.let { current ->

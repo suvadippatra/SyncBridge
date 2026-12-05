@@ -1,6 +1,8 @@
 package com.omni.syncbridge.ui.comms
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,11 +18,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetState
@@ -51,6 +54,11 @@ fun NativeDialpadModalBottomSheet(
     onDialInputChange: (String) -> Unit,
     onCallPressed: () -> Unit,
     onDismissRequest: () -> Unit,
+    isInCallDtmfMode: Boolean = false,
+    onSendDtmf: ((Char) -> Unit)? = null,
+    simSlotLabels: List<String> = emptyList(),
+    selectedSimSlotIndex: Int = -1,
+    onSelectSimSlotIndex: (Int) -> Unit = {},
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 ) {
     ModalBottomSheet(
@@ -62,11 +70,17 @@ fun NativeDialpadModalBottomSheet(
             contacts = contacts,
             peerName = peerName,
             onDialInputChange = onDialInputChange,
-            onCallPressed = onCallPressed
+            onCallPressed = onCallPressed,
+            isInCallDtmfMode = isInCallDtmfMode,
+            onSendDtmf = onSendDtmf,
+            simSlotLabels = simSlotLabels,
+            selectedSimSlotIndex = selectedSimSlotIndex,
+            onSelectSimSlotIndex = onSelectSimSlotIndex
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NativeT9DialpadView(
     dialInput: String,
@@ -74,6 +88,11 @@ fun NativeT9DialpadView(
     peerName: String,
     onDialInputChange: (String) -> Unit,
     onCallPressed: () -> Unit,
+    isInCallDtmfMode: Boolean = false,
+    onSendDtmf: ((Char) -> Unit)? = null,
+    simSlotLabels: List<String> = emptyList(),
+    selectedSimSlotIndex: Int = -1,
+    onSelectSimSlotIndex: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val matchedContact = remember(dialInput, contacts) {
@@ -91,7 +110,43 @@ fun NativeT9DialpadView(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Auto-scaling dialed number display + Backspace button
+        // Optional SIM Slot Selector Row
+        if (simSlotLabels.size >= 2) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = selectedSimSlotIndex == -1,
+                    onClick = { onSelectSimSlotIndex(-1) },
+                    label = { Text("Auto SIM", maxLines = 1, softWrap = false) }
+                )
+                simSlotLabels.take(2).forEachIndexed { idx, label ->
+                    FilterChip(
+                        selected = selectedSimSlotIndex == idx,
+                        onClick = { onSelectSimSlotIndex(idx) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.SimCard,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = label.ifBlank { "SIM ${idx + 1}" },
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        },
+                        modifier = Modifier.testTag("dialpad_sim_chip_$idx")
+                    )
+                }
+            }
+        }
+
+        // Auto-scaling dialed number display + Backspace button (tap deletes 1 char, long-press clears all)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -101,12 +156,16 @@ fun NativeT9DialpadView(
         ) {
             Spacer(modifier = Modifier.size(44.dp))
             Text(
-                text = if (dialInput.isEmpty()) "Enter number" else dialInput,
+                text = if (dialInput.isEmpty()) {
+                    if (isInCallDtmfMode) "In-Call DTMF Keypad" else "Enter number"
+                } else {
+                    dialInput
+                },
                 style = MaterialTheme.typography.headlineMedium.copy(
                     fontSize = when {
                         dialInput.length > 13 -> 22.sp
                         dialInput.length > 10 -> 26.sp
-                        else -> 30.sp
+                        else -> 28.sp
                     },
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold
@@ -117,26 +176,43 @@ fun NativeT9DialpadView(
                     MaterialTheme.colorScheme.onSurface
                 },
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .weight(1f)
                     .testTag("dial_number_input")
             )
-            IconButton(
-                onClick = {
-                    if (dialInput.isNotEmpty()) {
-                        onDialInputChange(dialInput.dropLast(1))
-                    }
-                },
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color.Transparent,
                 modifier = Modifier
                     .size(44.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .combinedClickable(
+                        onClick = {
+                            if (dialInput.isNotEmpty()) {
+                                onDialInputChange(dialInput.dropLast(1))
+                            }
+                        },
+                        onLongClick = {
+                            if (dialInput.isNotEmpty()) {
+                                onDialInputChange("")
+                            }
+                        }
+                    )
                     .testTag("dialpad_backspace_button")
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Backspace,
-                    contentDescription = "Backspace"
-                )
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Backspace,
+                        contentDescription = "Backspace (Long-press to clear)"
+                    )
+                }
             }
         }
 
@@ -154,6 +230,9 @@ fun NativeT9DialpadView(
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                 )
             }
@@ -161,7 +240,7 @@ fun NativeT9DialpadView(
             Spacer(modifier = Modifier.height(6.dp))
         }
 
-        // 3x4 T9 Keypad
+        // 3x4 T9 Keypad (long-press '0' inserts '+')
         val keypadRows = listOf(
             listOf(
                 Triple("1", "OO", "1"),
@@ -200,9 +279,21 @@ fun NativeT9DialpadView(
                             .weight(1f)
                             .height(54.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .clickable {
-                                onDialInputChange(dialInput + digit)
-                            }
+                            .combinedClickable(
+                                onClick = {
+                                    onDialInputChange(dialInput + digit)
+                                    if (isInCallDtmfMode) {
+                                        digit.firstOrNull()?.let { ch -> onSendDtmf?.invoke(ch) }
+                                    }
+                                },
+                                onLongClick = {
+                                    if (digit == "0") {
+                                        onDialInputChange(dialInput + "+")
+                                    } else {
+                                        onDialInputChange(dialInput + digit)
+                                    }
+                                }
+                            )
                             .testTag("dial_key_$tagSuffix")
                     ) {
                         Column(
@@ -213,13 +304,17 @@ fun NativeT9DialpadView(
                             Text(
                                 text = digit,
                                 style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
                             )
                             if (letters.isNotEmpty()) {
                                 Text(
                                     text = letters,
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -240,6 +335,7 @@ fun NativeT9DialpadView(
             shape = RoundedCornerShape(999.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 340.dp)
                 .height(52.dp)
                 .testTag("dial_call_button")
         ) {
@@ -252,10 +348,14 @@ fun NativeT9DialpadView(
             Text(
                 text = "Call via $peerName",
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
         Spacer(modifier = Modifier.height(8.dp))
     }
 }
+

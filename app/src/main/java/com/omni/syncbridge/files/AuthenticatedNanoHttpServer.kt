@@ -47,16 +47,22 @@ class AuthenticatedNanoHttpServer(
 
     override fun serve(session: IHTTPSession): Response = try {
         val uri = session.uri ?: "/"
-        if (session.method == Method.GET && uri.startsWith("/quick/")) {
+        val qp: (String) -> String? = { key -> session.parameters?.get(key)?.firstOrNull() }
+        if (session.method == Method.GET && (uri == "/" || uri == "/drop")) {
+            handleWebDropPortalPage()
+        } else if (session.method == Method.GET && uri == "/drop/download") {
+            handleWebDropDownload(qp("name"))
+        } else if (session.method == Method.POST && uri == "/drop/upload") {
+            handleUpload(session, rawTargetDir = null, queryFilename = qp("filename"))
+        } else if (session.method == Method.GET && uri.startsWith("/quick/")) {
             val token = uri.removePrefix("/quick/").trim('/')
             handleQuickShareDownload(token)
         } else if (session.method == Method.GET && uri == "/api/resource") {
-            val sealedId = session.parameters?.get("id")?.firstOrNull()
+            val sealedId = qp("id")
             handleSealedResource(session, sealedId)
         } else if (!isAuthorized(session)) {
             newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Unauthorized")
         } else {
-            val qp: (String) -> String? = { key -> session.parameters?.get(key)?.firstOrNull() }
             when {
                 session.method == Method.GET && uri == "/api/list" -> handleList(qp("path"), qp("bucket"))
                 session.method == Method.GET && uri == "/api/download" -> handleDownload(qp("path"))
@@ -72,6 +78,108 @@ class AuthenticatedNanoHttpServer(
     } catch (e: Exception) {
         Log.w("AuthNanoHttpServer", "HTTP handler error: ${e.message}")
         newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Internal error")
+    }
+
+    /**
+     * Connectionless HTML5 Web Drop Portal (/drop).
+     * Allows any nearby device on Wi-Fi or Hotspot to send or download files via browser without
+     * installing SyncBridge or pairing devices first.
+     */
+    private fun handleWebDropPortalPage(): Response {
+        val dropDir = RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).apply { mkdirs() }
+        val files = dropDir.listFiles()
+            ?.filter { it.isFile }
+            ?.sortedByDescending { it.lastModified() }
+            ?.take(40)
+            .orEmpty()
+        val fileRowsHtml = if (files.isEmpty()) {
+            """<div class="empty">No files in Downloads/SyncBridge yet. Drop files above to send instantly.</div>"""
+        } else {
+            files.joinToString("\n") { file ->
+                val encName = java.net.URLEncoder.encode(file.name, StandardCharsets.UTF_8.name())
+                val sizeLabel = RemoteFileAndStreamServer.formatSizeMb(file.length())
+                val safeDisplay = file.name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                """<div class="file-row"><div class="fname">$safeDisplay <span class="fsize">$sizeLabel</span></div><a class="dl-btn" href="/drop/download?name=$encName">Download</a></div>"""
+            }
+        }
+        val html = """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8"/>
+              <meta name="viewport" content="width=device-width,initial-scale=1"/>
+              <title>SyncBridge Quick Drop</title>
+              <style>
+                body { font-family: system-ui, -apple-system, Roboto, sans-serif; background:#0F141C; color:#E5E9F0; margin:0; padding:20px; }
+                .wrap { max-width:640px; margin:0 auto; }
+                .hero { background:#18202C; border-radius:24px; padding:22px; margin-bottom:16px; border:1px solid #2A3648; }
+                h1 { font-size:22px; margin:0 0 6px 0; color:#A8C7FA; }
+                .pill { display:inline-block; background:#1E3A5F; color:#A8C7FA; padding:4px 12px; border-radius:999px; font-size:12px; font-weight:600; }
+                .drop-zone { border:2px dashed #4A658A; border-radius:20px; padding:28px 16px; text-align:center; margin-top:16px; background:#131A24; cursor:pointer; }
+                .btn { background:#A8C7FA; color:#082046; border:none; padding:11px 20px; border-radius:999px; font-weight:700; cursor:pointer; margin-top:12px; font-size:14px; }
+                .prog { margin-top:12px; font-size:13px; color:#8AB4F8; }
+                .file-row { display:flex; justify-content:space-between; align-items:center; padding:12px 14px; background:#141C27; border-radius:14px; margin-bottom:8px; }
+                .fname { font-size:14px; font-weight:500; word-break:break-all; padding-right:10px; }
+                .fsize { color:#8E9BAE; font-size:12px; margin-left:6px; }
+                .dl-btn { background:#233247; color:#A8C7FA; text-decoration:none; padding:7px 14px; border-radius:999px; font-size:13px; font-weight:600; white-space:nowrap; }
+                .empty { color:#8E9BAE; font-size:13px; padding:12px 0; }
+              </style>
+            </head>
+            <body>
+              <div class="wrap">
+                <div class="hero">
+                  <span class="pill">Connectionless Quick Drop</span>
+                  <h1 style="margin-top:10px;">SyncBridge Web Drop</h1>
+                  <div class="drop-zone" onclick="document.getElementById('fileInput').click()">
+                    <div>Tap to select files or drag &amp; drop here</div>
+                    <input id="fileInput" type="file" multiple style="display:none" onchange="uploadFiles(this.files)"/>
+                    <button class="btn" type="button">Send Files to Device</button>
+                    <div id="status" class="prog"></div>
+                  </div>
+                </div>
+                <div class="hero">
+                  <h1 style="font-size:17px;margin-bottom:12px;">Shared Files (Downloads/SyncBridge)</h1>
+                  $fileRowsHtml
+                </div>
+              </div>
+              <script>
+                async function uploadFiles(files) {
+                  if (!files || !files.length) return;
+                  const st = document.getElementById('status');
+                  for (let i = 0; i < files.length; i++) {
+                    const f = files[i];
+                    st.textContent = 'Sending ' + f.name + ' (' + (i + 1) + '/' + files.length + ')...';
+                    const res = await fetch('/drop/upload?filename=' + encodeURIComponent(f.name), {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(f.name) },
+                      body: f
+                    });
+                    if (!res.ok) {
+                      st.textContent = 'Upload failed: ' + (await res.text());
+                      return;
+                    }
+                  }
+                  st.textContent = 'Sent ' + files.length + ' file(s) to Downloads/SyncBridge!';
+                  setTimeout(() => location.reload(), 900);
+                }
+              </script>
+            </body>
+            </html>
+        """.trimIndent()
+        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
+    }
+
+    private fun handleWebDropDownload(rawFileName: String?): Response {
+        val cleanName = sanitizeFilename(rawFileName.orEmpty())
+        val dropDir = RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext)
+        val target = File(dropDir, cleanName).canonicalFile
+        if (!target.canonicalPath.startsWith(dropDir.canonicalPath) || !target.exists() || !target.isFile) {
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found in Quick Drop folder")
+        }
+        val mime = RemoteFileAndStreamServer.guessMimeType(target.name)
+        return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(target), target.length()).apply {
+            addHeader("Content-Disposition", "attachment; filename=\"${target.name}\"")
+        }
     }
 
     /**

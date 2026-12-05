@@ -284,6 +284,45 @@ class WifiDirectTransport(
     }
 
     /**
+     * Creates or queries an autonomous Wi-Fi Direct group and returns its SSID, passphrase, and Group Owner IP
+     * so credentials can be exchanged over Bluetooth for zero-prompt high-speed elevation.
+     */
+    fun createGroupWithCredentials(
+        onCredentialsReady: (ssid: String, passphrase: String, groupOwnerIp: String) -> Unit
+    ) {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        if (!hasP2pPermissions()) return
+
+        val queryAndEmitGroupInfo = {
+            mainHandler.postDelayed({
+                if (hasP2pPermissions()) {
+                    mgr.requestGroupInfo(ch) { group ->
+                        val ssid = group?.networkName.orEmpty()
+                        val pass = group?.passphrase.orEmpty()
+                        val ip = _status.value.groupOwnerIp ?: "192.168.49.1"
+                        if (ssid.isNotBlank() && pass.isNotBlank()) {
+                            _status.value = _status.value.copy(
+                                isGroupFormed = true,
+                                isGroupOwner = group?.isGroupOwner ?: true,
+                                groupOwnerIp = ip,
+                                groupNetworkName = ssid
+                            )
+                            onCredentialsReady(ssid, pass, ip)
+                        }
+                    }
+                }
+            }, 350L)
+        }
+
+        createGroupOnDemand { ok ->
+            if (ok) {
+                queryAndEmitGroupInfo()
+            }
+        }
+    }
+
+    /**
      * Secondary-side or concurrent P2P peer discovery + DNS-SD service discovery.
      */
     fun discoverPeers(onResult: (Boolean) -> Unit = {}) {

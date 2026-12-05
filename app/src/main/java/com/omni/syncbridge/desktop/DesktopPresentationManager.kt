@@ -189,6 +189,18 @@ class DesktopPresentationManager(
         }.getOrDefault(false)
     }
 
+    fun launchAppOnExternalDisplay(packageName: String): Boolean {
+        return runCatching {
+            val targetDisplayId = _state.value.externalDisplays.firstOrNull()?.displayId ?: return false
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            } ?: return false
+            val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplayId)
+            context.startActivity(launchIntent, options.toBundle())
+            true
+        }.getOrDefault(false)
+    }
+
     private class SyncBridgeExternalPresentation(
         outerContext: Context,
         display: Display,

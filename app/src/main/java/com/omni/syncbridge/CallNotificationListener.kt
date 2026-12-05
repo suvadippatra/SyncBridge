@@ -124,6 +124,7 @@ class CallNotificationListener : NotificationListenerService() {
             action.actionIntent != null && !action.remoteInputs.isNullOrEmpty()
         }
         val canReply = replyAction != null
+        pruneCachesIfNeeded()
         if (replyAction != null && replyAction.remoteInputs != null) {
             replyTargetCache[statusBarNotif.key] = CachedReplyTarget(
                 notifKey = statusBarNotif.key,
@@ -132,6 +133,18 @@ class CallNotificationListener : NotificationListenerService() {
             )
         } else {
             replyTargetCache.remove(statusBarNotif.key)
+        }
+
+        actionIntentCache.keys.removeIf { it.startsWith("${statusBarNotif.key}|") }
+        val quickActionLabels = mutableListOf<String>()
+        notification.actions?.forEach { action ->
+            val pi = action.actionIntent ?: return@forEach
+            if (!action.remoteInputs.isNullOrEmpty()) return@forEach
+            val label = action.title?.toString()?.trim().orEmpty()
+            if (label.isNotBlank() && quickActionLabels.size < 3 && label !in quickActionLabels) {
+                quickActionLabels.add(label)
+                actionIntentCache["${statusBarNotif.key}|$label"] = pi
+            }
         }
 
         val resolvedTitle = title.ifBlank { appName }
@@ -147,7 +160,9 @@ class CallNotificationListener : NotificationListenerService() {
                 text = resolvedText,
                 timestamp = statusBarNotif.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
                 canReply = canReply,
-                isRemoved = false
+                isRemoved = false,
+                actionLabels = quickActionLabels,
+                category = notification.category.orEmpty()
             )
         )
     }
@@ -156,6 +171,7 @@ class CallNotificationListener : NotificationListenerService() {
         val statusBarNotif = sbn ?: return
         val key = statusBarNotif.key
         replyTargetCache.remove(key)
+        actionIntentCache.keys.removeIf { it.startsWith("$key|") }
         val pkg = statusBarNotif.packageName.orEmpty()
         if (isDialerPackage(pkg)) {
             latestDialerAnswerIntent = null
@@ -246,6 +262,19 @@ class CallNotificationListener : NotificationListenerService() {
         var onNotificationCallback: ((ControlPacket.MirroredNotificationPacket) -> Unit)? = null
 
         val replyTargetCache = ConcurrentHashMap<String, CachedReplyTarget>()
+        val actionIntentCache = ConcurrentHashMap<String, PendingIntent>()
+        private const val MAX_CACHED_NOTIFICATION_TARGETS = 250
+
+        fun pruneCachesIfNeeded() {
+            if (replyTargetCache.size > MAX_CACHED_NOTIFICATION_TARGETS) {
+                val keysToDrop = replyTargetCache.keys().toList().take(replyTargetCache.size - MAX_CACHED_NOTIFICATION_TARGETS)
+                keysToDrop.forEach { replyTargetCache.remove(it) }
+            }
+            if (actionIntentCache.size > MAX_CACHED_NOTIFICATION_TARGETS * 2) {
+                val keysToDrop = actionIntentCache.keys().toList().take(actionIntentCache.size - MAX_CACHED_NOTIFICATION_TARGETS * 2)
+                keysToDrop.forEach { actionIntentCache.remove(it) }
+            }
+        }
 
         private val PHONE_REGEX = Regex("""\+?[0-9][0-9\s\-()]{6,16}[0-9]""")
 
@@ -557,6 +586,16 @@ class CallNotificationListener : NotificationListenerService() {
                 return runCatching {
                     listener.cancelNotification(command.notifKey)
                     replyTargetCache.remove(command.notifKey)
+                    actionIntentCache.keys.removeIf { it.startsWith("${command.notifKey}|") }
+                    true
+                }.getOrDefault(false)
+            }
+
+            val actionLabel = command.actionLabel?.trim().orEmpty()
+            if (actionLabel.isNotEmpty()) {
+                val pi = actionIntentCache["${command.notifKey}|$actionLabel"] ?: return false
+                return runCatching {
+                    pi.send()
                     true
                 }.getOrDefault(false)
             }
@@ -631,6 +670,17 @@ class CallNotificationListener : NotificationListenerService() {
                         )
                     }
 
+                    val quickActionLabels = mutableListOf<String>()
+                    notif.actions?.forEach { action ->
+                        val pi = action.actionIntent ?: return@forEach
+                        if (!action.remoteInputs.isNullOrEmpty()) return@forEach
+                        val label = action.title?.toString()?.trim().orEmpty()
+                        if (label.isNotBlank() && quickActionLabels.size < 3 && label !in quickActionLabels) {
+                            quickActionLabels.add(label)
+                            actionIntentCache["${sbn.key}|$label"] = pi
+                        }
+                    }
+
                     ControlPacket.MirroredNotificationPacket(
                         notifKey = sbn.key,
                         packageName = pkg,
@@ -639,7 +689,9 @@ class CallNotificationListener : NotificationListenerService() {
                         text = resolvedText,
                         timestamp = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
                         canReply = replyAction != null,
-                        isRemoved = false
+                        isRemoved = false,
+                        actionLabels = quickActionLabels,
+                        category = notif.category.orEmpty()
                     )
                 }
                 .take(maxCount)

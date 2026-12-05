@@ -50,11 +50,9 @@ class TransportPacketCoordinator(
     fun verifyPeerAuth(canonicalId: String, incomingToken: String): Boolean {
         if (!canAcceptPeer(canonicalId)) return false
         val saved = router.settingsStore.getSavedPeer(canonicalId) ?: return true
-        if (saved.sessionAuthToken.isNotBlank() &&
-            incomingToken.isNotBlank() &&
-            saved.sessionAuthToken != incomingToken
-        ) {
-            return false
+        // Previously paired peers are trusted by deviceId/btMac; update token if peer rotated session token after restart
+        if (incomingToken.isNotBlank() && saved.sessionAuthToken != incomingToken) {
+            router.settingsStore.upsertSavedPeer(saved.copy(sessionAuthToken = incomingToken))
         }
         return true
     }
@@ -97,6 +95,7 @@ class TransportPacketCoordinator(
         router.publishPeersInternal()
         router.flushPendingWakeCommands(peerId)
         router.replayActiveNotificationsToPeer(peerId)
+        router.triggerAutoPersonalDataSyncOnConnect(peerId)
         router.activityLogStore.log(
             ActivityLogCategory.HEALS,
             "Wi-Fi peer linked",
@@ -137,8 +136,8 @@ class TransportPacketCoordinator(
                 val canonicalId = rawPacket.deviceId.takeIf { it.isNotBlank() } ?: peerKey
                 val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
                 val initialSnap = rawPacket.initialTelemetry
-                val isAlreadySaved = router.settingsStore.getSavedPeer(canonicalId) != null ||
-                    (btAddress != null && router.settingsStore.savedPeers.value.any { it.btMac.equals(btAddress, ignoreCase = true) })
+                val savedRecord = router.settingsStore.findSavedPeerByIdOrMac(canonicalId, btAddress)
+                val isAlreadySaved = savedRecord != null
 
                 router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
                 val lifecycle = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else ConnectionLifecycleState.VERIFYING
@@ -191,6 +190,10 @@ class TransportPacketCoordinator(
                 if (isAlreadySaved) {
                     router.flushPendingWakeCommands(canonicalId)
                     router.replayActiveNotificationsToPeer(canonicalId)
+                    router.triggerAutoPersonalDataSyncOnConnect(canonicalId)
+                    if (transport == TransportType.BLUETOOTH_RFCOMM) {
+                        router.autoBootstrapWifiDirectOverBt(canonicalId)
+                    }
                     router.activityLogStore.log(
                         ActivityLogCategory.HEALS,
                         "Connected via ${transport.name.replace('_', ' ')}",
@@ -399,8 +402,16 @@ class TransportPacketCoordinator(
                 router.personalDataSyncManager.onRemoteSmsSyncReceived(enriched, cleanPeer)
             }
             is ControlPacket.SendSmsCommand -> router.personalDataSyncManager.handleIncomingSendSmsCommand(rawPacket)
-            is ControlPacket.DataSyncRequest -> router.personalDataSyncManager.handleDataSyncRequest(rawPacket)
-            is ControlPacket.DeltaSyncRequestPacket -> router.personalDataSyncManager.handleDeltaSyncRequest(rawPacket)
+            is ControlPacket.DataSyncRequest -> {
+                router.personalDataSyncManager.handleDataSyncRequest(rawPacket)
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                router.replayActiveNotificationsToPeer(cleanPeer)
+            }
+            is ControlPacket.DeltaSyncRequestPacket -> {
+                router.personalDataSyncManager.handleDeltaSyncRequest(rawPacket)
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                router.replayActiveNotificationsToPeer(cleanPeer)
+            }
             is ControlPacket.RemoteContactMutationCommand -> router.personalDataSyncManager.handleRemoteContactMutationCommand(rawPacket)
             is ControlPacket.RemoteCallLogDeleteCommand -> router.personalDataSyncManager.handleRemoteCallLogDeleteCommand(rawPacket)
             is ControlPacket.MirroredNotificationPacket -> {
@@ -456,6 +467,25 @@ class TransportPacketCoordinator(
             }
             is ControlPacket.WalkieTalkieAudioFramePacket -> {
                 router.walkieTalkieController.handleIncomingBtAudioFrame(rawPacket)
+            }
+            is ControlPacket.P2pGroupCredentialPacket -> {
+                router.handleIncomingP2pGroupCredential(peerKey, btAddress, rawPacket)
+            }
+            is ControlPacket.SmsDeliveryUpdatePacket -> {
+                val cleanPeer = peerKey.takeUnless { it.startsWith("bt-") || it.startsWith("lan-") }.orEmpty()
+                router.personalDataSyncManager.onRemoteSmsDeliveryUpdateReceived(rawPacket, cleanPeer)
+            }
+            is ControlPacket.RemotePermissionRequestPacket -> {
+                router.handleRemotePermissionRequest(peerKey, rawPacket)
+            }
+            is ControlPacket.RemoteAppCatalogRequestPacket -> {
+                router.handleRemoteAppCatalogRequest(peerKey)
+            }
+            is ControlPacket.RemoteAppCatalogResponsePacket -> {
+                router.onRemoteAppCatalogReceived(rawPacket.apps)
+            }
+            is ControlPacket.LaunchRemoteAppCommand -> {
+                router.handleLaunchRemoteAppCommand(rawPacket)
             }
             else -> Unit
         }

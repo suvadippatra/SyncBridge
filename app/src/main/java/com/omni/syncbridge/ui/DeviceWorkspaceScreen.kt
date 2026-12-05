@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -114,6 +115,8 @@ fun DeviceWorkspaceScreen(
     onOpenRemoteScreenDialog: () -> Unit = {},
     onOpenPxsDesktopStudio: () -> Unit = {},
     onSendRemoteInputJson: (String) -> Unit = {},
+    onSendDtmf: (Char) -> Unit = {},
+    onRequestHostStorageAccess: () -> Unit = onRefreshDirectory,
     showDeviceLatencyTelemetry: Boolean = false,
     networkTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState()
 ) {
@@ -239,11 +242,7 @@ fun DeviceWorkspaceScreen(
                     if (hasSimCard) {
                         NavigationBarItem(
                             selected = selectedSubTab == 1,
-                            onClick = {
-                                onCheckScopePermissions(PreConnectScope.CALLS) {
-                                    selectedSubTab = 1
-                                }
-                            },
+                            onClick = { selectedSubTab = 1 },
                             icon = { Icon(Icons.Default.Phone, contentDescription = "Calls") },
                             label = {
                                 Text("Calls", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
@@ -253,11 +252,7 @@ fun DeviceWorkspaceScreen(
 
                         NavigationBarItem(
                             selected = selectedSubTab == 2,
-                            onClick = {
-                                onCheckScopePermissions(PreConnectScope.SMS) {
-                                    selectedSubTab = 2
-                                }
-                            },
+                            onClick = { selectedSubTab = 2 },
                             icon = { Icon(Icons.Default.Sms, contentDescription = "SMS") },
                             label = {
                                 Text("SMS & OTP", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
@@ -268,11 +263,7 @@ fun DeviceWorkspaceScreen(
 
                     NavigationBarItem(
                         selected = selectedSubTab == 3,
-                        onClick = {
-                            onCheckScopePermissions(PreConnectScope.FILES) {
-                                selectedSubTab = 3
-                            }
-                        },
+                        onClick = { selectedSubTab = 3 },
                         icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
                         label = { Text("Files", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                         modifier = Modifier.testTag("workspace_tab_files")
@@ -362,6 +353,7 @@ fun DeviceWorkspaceScreen(
                         simSlotLabels = simSlotLabels,
                         selectedSimSlotIndex = selectedSimSlotIndex,
                         onSelectSimSlotIndex = onSelectSimSlotIndex,
+                        onSendDtmf = onSendDtmf,
                         onSwitchToSmsTab = {
                             if (hasSimCard) selectedSubTab = 2
                         }
@@ -386,7 +378,8 @@ fun DeviceWorkspaceScreen(
                         onDeleteCallLog = onDeleteCallLog,
                         simSlotLabels = simSlotLabels,
                         selectedSimSlotIndex = selectedSimSlotIndex,
-                        onSelectSimSlotIndex = onSelectSimSlotIndex
+                        onSelectSimSlotIndex = onSelectSimSlotIndex,
+                        onSendDtmf = onSendDtmf
                     )
                     3 -> FileExplorerScreen(
                         fileState = fileState,
@@ -408,7 +401,8 @@ fun DeviceWorkspaceScreen(
                         onToggleRequireFileAcceptConfirmation = onToggleRequireFileAcceptConfirmation,
                         onApproveIncomingTransfer = onApproveIncomingTransfer,
                         onCancelOrRemoveTransfer = onCancelOrRemoveTransfer,
-                        onClearCompletedTransfers = onClearCompletedTransfers
+                        onClearCompletedTransfers = onClearCompletedTransfers,
+                        onRequestHostStorageAccess = onRequestHostStorageAccess
                     )
                         }
                     }
@@ -842,14 +836,86 @@ private fun GatheredDeviceNotificationsView(
 ) {
     var replyingKey by remember { mutableStateOf<String?>(null) }
     var replyDraft by remember { mutableStateOf("") }
+    var selectedAppFilter by remember { mutableStateOf<String?>(null) }
+    var notifSearchQuery by remember { mutableStateOf("") }
     val timeFormatter = remember { SimpleDateFormat("hh:mm a", Locale.getDefault()) }
+
+    val appGroups = remember(notifications) {
+        notifications.groupBy { it.appName.ifBlank { it.packageName } }
+            .entries
+            .sortedByDescending { it.value.size }
+    }
+
+    val filteredNotifications = remember(notifications, selectedAppFilter, notifSearchQuery) {
+        val q = notifSearchQuery.trim()
+        notifications.filter { notif ->
+            val appMatch = selectedAppFilter == null || notif.appName.ifBlank { notif.packageName } == selectedAppFilter
+            val queryMatch = q.isEmpty() ||
+                notif.title.contains(q, ignoreCase = true) ||
+                notif.text.contains(q, ignoreCase = true) ||
+                notif.appName.contains(q, ignoreCase = true)
+            appMatch && queryMatch
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .testTag("workspace_notifications_view")
     ) {
-        if (notifications.isEmpty()) {
+        if (notifications.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                com.omni.syncbridge.ui.components.CompactSearchBar(
+                    query = notifSearchQuery,
+                    onQueryChange = { notifSearchQuery = it },
+                    placeholder = "Search notifications...",
+                    testTag = "notifications_search_input"
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = selectedAppFilter == null,
+                        onClick = { selectedAppFilter = null },
+                        label = {
+                            Text(
+                                text = "All (${notifications.size})",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        },
+                        modifier = Modifier.testTag("notif_filter_all")
+                    )
+                    appGroups.forEach { (appLabel, items) ->
+                        FilterChip(
+                            selected = selectedAppFilter == appLabel,
+                            onClick = {
+                                selectedAppFilter = if (selectedAppFilter == appLabel) null else appLabel
+                            },
+                            label = {
+                                Text(
+                                    text = "$appLabel (${items.size})",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (filteredNotifications.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -868,7 +934,11 @@ private fun GatheredDeviceNotificationsView(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "No mirrored notifications from this device",
+                        text = if (notifications.isEmpty()) {
+                            "No mirrored notifications from this device"
+                        } else {
+                            "No notifications match your current filter"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -881,7 +951,7 @@ private fun GatheredDeviceNotificationsView(
                         onClick = onOpenSettingsForNotifApps,
                         modifier = Modifier.testTag("configure_host_notif_apps_button")
                     ) {
-                        Text("Configure App Filter")
+                        Text("Configure App Filter", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -894,7 +964,7 @@ private fun GatheredDeviceNotificationsView(
                 contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(notifications, key = { it.notifKey }) { notif ->
+                items(filteredNotifications, key = { it.notifKey }) { notif ->
                     val formattedTime = remember(notif.timestamp) {
                         timeFormatter.format(Date(notif.timestamp))
                     }
@@ -912,7 +982,8 @@ private fun GatheredDeviceNotificationsView(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
                                     Surface(
                                         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -923,13 +994,17 @@ private fun GatheredDeviceNotificationsView(
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
                                     Text(
                                         text = formattedTime,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
 
@@ -945,7 +1020,7 @@ private fun GatheredDeviceNotificationsView(
                                                 .height(34.dp)
                                                 .testTag("notif_reply_toggle_${notif.notifKey}")
                                         ) {
-                                            Text("Reply", style = MaterialTheme.typography.labelSmall)
+                                            Text("Reply", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                                         }
                                     }
                                     OutlinedButton(
@@ -955,7 +1030,7 @@ private fun GatheredDeviceNotificationsView(
                                             .height(34.dp)
                                             .testTag("notif_dismiss_${notif.notifKey}")
                                     ) {
-                                        Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                        Text("Dismiss", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                                     }
                                 }
                             }
@@ -973,6 +1048,35 @@ private fun GatheredDeviceNotificationsView(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                            }
+
+                            if (notif.actionLabels.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    notif.actionLabels.forEach { actionLabel ->
+                                        AssistChip(
+                                            onClick = {
+                                                onReply(notif.notifKey, "__ACTION__:$actionLabel")
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = actionLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("notif_action_${notif.notifKey}_$actionLabel")
+                                        )
+                                    }
+                                }
                             }
 
                             AnimatedVisibility(visible = replyingKey == notif.notifKey) {
@@ -1027,18 +1131,28 @@ private fun GatheredDeviceNotificationsView(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${notifications.size} Notifications",
+                    text = "${filteredNotifications.size} of ${notifications.size} Notifications",
                     style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
                 )
-                TextButton(
-                    onClick = onClearAll,
-                    enabled = notifications.isNotEmpty(),
-                    modifier = Modifier.testTag("clear_all_notifications_button")
-                ) {
-                    Icon(Icons.Default.ClearAll, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Clear All")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = onOpenSettingsForNotifApps,
+                        modifier = Modifier.testTag("summary_configure_notif_apps_button")
+                    ) {
+                        Text("App Filter", maxLines = 1, softWrap = false)
+                    }
+                    TextButton(
+                        onClick = onClearAll,
+                        enabled = notifications.isNotEmpty(),
+                        modifier = Modifier.testTag("clear_all_notifications_button")
+                    ) {
+                        Icon(Icons.Default.ClearAll, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Clear All", maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }

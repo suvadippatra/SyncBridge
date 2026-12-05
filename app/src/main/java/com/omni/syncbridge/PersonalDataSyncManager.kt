@@ -51,7 +51,10 @@ data class SentSmsCacheEntry(
     val normalizedRecipient: String,
     val body: String,
     val timestampMs: Long,
-    val simSlotIndex: Int = -1
+    val simSlotIndex: Int = -1,
+    val deliveryState: String = "SENT",
+    val sentTimestampMs: Long = timestampMs,
+    val deliveredTimestampMs: Long = 0L
 )
 
 @Serializable
@@ -125,10 +128,22 @@ class PersonalDataSyncManager(
 
     private val smsProviderObserver = SmsProviderObserver(
         context = context.applicationContext,
-        debounceMillis = 500L
+        debounceMillis = 80L
     ) { changedUris ->
-        if (smsSyncEnabled && changedUris.isNotEmpty()) {
+        if (changedUris.isEmpty()) return@SmsProviderObserver
+        val uriStrings = changedUris.map { it.toString().lowercase() }
+        val hasSmsOrMms = uriStrings.any { it.contains("sms") || it.contains("mms") }
+        val hasCallLog = uriStrings.any { it.contains("call_log") }
+        val hasContacts = uriStrings.any { it.contains("contacts") }
+
+        if (smsSyncEnabled && hasSmsOrMms) {
             syncSmsThreadsToPeers()
+        }
+        if (hasCallLog) {
+            syncCallHistoryToPeers()
+        }
+        if (hasContacts) {
+            syncContactsToPeers()
         }
     }
 
@@ -248,7 +263,7 @@ class PersonalDataSyncManager(
         val cleanId = peerId.trim()
         if (cleanId == _state.value.activePeerId) return
         persistCurrentPeerSnapshot()
-        val restored = perPeerSnapshots[cleanId]
+        val restored = perPeerSnapshots[cleanId] ?: perPeerSnapshots["primary"]
         if (restored != null) {
             val map = restored.smsThreads.associate { it.threadId to it.recentMessages }
             val activeTid = restored.activeThreadId ?: restored.smsThreads.firstOrNull()?.threadId
@@ -307,7 +322,13 @@ class PersonalDataSyncManager(
             else -> 0
         }
         val pageSize = adaptivePageSize()
-        return if (isHubRole) {
+        val requestedRemote = requestDeltaSync(
+            scope = scope,
+            sinceTimestampMs = 0L,
+            pageOffset = offset,
+            pageSize = pageSize
+        )
+        if (isHubRole) {
             handleDeltaSyncRequest(
                 ControlPacket.DeltaSyncRequestPacket(
                     scope = scope,
@@ -316,57 +337,41 @@ class PersonalDataSyncManager(
                     pageSize = pageSize
                 )
             )
-            true
-        } else {
-            requestDeltaSync(
-                scope = scope,
-                sinceTimestampMs = 0L,
-                pageOffset = offset,
-                pageSize = pageSize
-            )
         }
+        return requestedRemote || isHubRole
     }
 
     fun syncOrRequestContacts(isHubRole: Boolean): Boolean {
         val pageSize = adaptivePageSize()
-        return if (isHubRole) {
+        val requestedRemote = requestDataSyncFromHost(requestContacts = true)
+        val pushedLocal = if (isHubRole) {
             syncContactsToPeers(pageOffset = 0, pageSize = pageSize).isNotEmpty()
         } else {
-            val lastTs = _state.value.lastContactsSyncMs
-            if (lastTs > 0L) {
-                requestDeltaSync(DataSyncScope.CONTACTS, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = pageSize)
-            } else {
-                requestDataSyncFromHost(requestContacts = true)
-            }
+            false
         }
+        return requestedRemote || pushedLocal
     }
 
     fun syncOrRequestCallHistory(isHubRole: Boolean): Boolean {
         val pageSize = adaptivePageSize()
-        return if (isHubRole) {
+        val requestedRemote = requestDataSyncFromHost(requestCallLogs = true)
+        val pushedLocal = if (isHubRole) {
             syncCallHistoryToPeers(pageOffset = 0, pageSize = pageSize).isNotEmpty()
         } else {
-            val lastTs = _state.value.lastCallHistorySyncMs
-            if (lastTs > 0L) {
-                requestDeltaSync(DataSyncScope.CALL_HISTORY, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = pageSize)
-            } else {
-                requestDataSyncFromHost(requestCallLogs = true)
-            }
+            false
         }
+        return requestedRemote || pushedLocal
     }
 
     fun syncOrRequestSmsThreads(isHubRole: Boolean): Boolean {
         val pageSize = adaptivePageSize()
-        return if (isHubRole) {
+        val requestedRemote = requestDataSyncFromHost(requestSms = true)
+        val pushedLocal = if (isHubRole) {
             syncSmsThreadsToPeers(pageOffset = 0, pageSize = pageSize).isNotEmpty()
         } else {
-            val lastTs = _state.value.lastSmsSyncMs
-            if (lastTs > 0L) {
-                requestDeltaSync(DataSyncScope.SMS_THREADS, sinceTimestampMs = lastTs, pageOffset = 0, pageSize = pageSize)
-            } else {
-                requestDataSyncFromHost(requestSms = true)
-            }
+            false
         }
+        return requestedRemote || pushedLocal
     }
 
     fun loadOrRequestThreadMessages(
@@ -374,45 +379,50 @@ class PersonalDataSyncManager(
         address: String? = null,
         isHubRole: Boolean = true
     ): List<SmsMessageEntry> {
-        if (!isHubRole) {
-            val cached = _state.value.threadMessagesByThreadId[threadId]
-                ?: _state.value.smsThreads.firstOrNull { it.threadId == threadId }?.recentMessages
-                ?: emptyList()
-            _state.value = _state.value.copy(
-                activeThreadId = threadId,
-                activeThreadMessages = cached
-            )
-            requestDataSyncFromHost(
-                requestContacts = false,
-                requestCallLogs = false,
-                requestSms = true,
-                threadId = threadId,
-                address = address
-            )
-            return cached
+        val cached = _state.value.threadMessagesByThreadId[threadId]
+            ?: _state.value.smsThreads.firstOrNull { it.threadId == threadId }?.recentMessages
+            ?: emptyList()
+
+        val localMessages = if (isHubRole && hasPermission(Manifest.permission.READ_SMS)) {
+            querySmsThreadMessages(threadId = threadId, limit = MAX_MESSAGES_PER_THREAD_DRILLDOWN)
+        } else {
+            emptyList()
         }
 
-        val messages = querySmsThreadMessages(threadId = threadId, limit = MAX_MESSAGES_PER_THREAD_DRILLDOWN)
-        val threads = querySmsConversations()
-        val updatedMap = _state.value.threadMessagesByThreadId + (threadId to messages)
+        val resolvedMessages = if (localMessages.isNotEmpty()) localMessages else cached
+        val updatedMap = if (resolvedMessages.isNotEmpty()) {
+            _state.value.threadMessagesByThreadId + (threadId to resolvedMessages)
+        } else {
+            _state.value.threadMessagesByThreadId
+        }
         _state.value = _state.value.copy(
-            smsThreads = threads,
             activeThreadId = threadId,
-            activeThreadMessages = messages,
-            threadMessagesByThreadId = updatedMap,
-            lastSmsSyncMs = System.currentTimeMillis(),
-            lastStatusNote = "Loaded ${messages.size} messages for thread #$threadId"
+            activeThreadMessages = resolvedMessages,
+            threadMessagesByThreadId = updatedMap
         )
-        onSendPacket(
-            ControlPacket.SmsSyncPacket(
-                threads = threads,
-                incomingOtp = null,
-                threadId = threadId,
-                threadMessages = messages,
-                sourceDeviceId = localDeviceIdProvider()
+
+        // Always request the remote SIM Host's messages for this thread as well so SIMULTANEOUS / Receiver peers get live thread messages
+        requestDataSyncFromHost(
+            requestContacts = false,
+            requestCallLogs = false,
+            requestSms = true,
+            threadId = threadId,
+            address = address
+        )
+
+        if (localMessages.isNotEmpty()) {
+            val threads = querySmsConversations()
+            onSendPacket(
+                ControlPacket.SmsSyncPacket(
+                    threads = threads,
+                    incomingOtp = null,
+                    threadId = threadId,
+                    threadMessages = localMessages,
+                    sourceDeviceId = localDeviceIdProvider()
+                )
             )
-        )
-        return messages
+        }
+        return resolvedMessages
     }
 
     // =========================================================================
@@ -610,6 +620,8 @@ class PersonalDataSyncManager(
             val prev = perPeerSnapshots[sourceId] ?: PeerPersonalDataSnapshot()
             perPeerSnapshots[sourceId] = prev.copy(contacts = merged, lastContactsSyncMs = now)
         }
+        val prevPrimary = perPeerSnapshots["primary"] ?: PeerPersonalDataSnapshot()
+        perPeerSnapshots["primary"] = prevPrimary.copy(contacts = merged, lastContactsSyncMs = now)
         _state.value = _state.value.copy(
             activePeerId = sourceId.ifBlank { _state.value.activePeerId },
             contacts = merged,
@@ -727,6 +739,8 @@ class PersonalDataSyncManager(
             val prev = perPeerSnapshots[sourceId] ?: PeerPersonalDataSnapshot()
             perPeerSnapshots[sourceId] = prev.copy(callHistory = merged, lastCallHistorySyncMs = now)
         }
+        val prevPrimary = perPeerSnapshots["primary"] ?: PeerPersonalDataSnapshot()
+        perPeerSnapshots["primary"] = prevPrimary.copy(callHistory = merged, lastCallHistorySyncMs = now)
         _state.value = _state.value.copy(
             activePeerId = sourceId.ifBlank { _state.value.activePeerId },
             callHistory = merged,
@@ -963,6 +977,8 @@ class PersonalDataSyncManager(
             val prev = perPeerSnapshots[sourceId] ?: PeerPersonalDataSnapshot()
             perPeerSnapshots[sourceId] = prev.copy(smsThreads = incomingThreads, lastSmsSyncMs = now)
         }
+        val prevPrimary = perPeerSnapshots["primary"] ?: PeerPersonalDataSnapshot()
+        perPeerSnapshots["primary"] = prevPrimary.copy(smsThreads = incomingThreads, lastSmsSyncMs = now)
 
         _state.value = _state.value.copy(
             activePeerId = sourceId.ifBlank { _state.value.activePeerId },
@@ -1027,7 +1043,11 @@ class PersonalDataSyncManager(
             timestampMs = now,
             isOutgoing = true,
             isRead = true,
-            simSlotIndex = simSlotIndex
+            simSlotIndex = simSlotIndex,
+            deliveryState = if (sent) "SENDING" else "FAILED",
+            sentTimestampMs = now,
+            deliveredTimestampMs = 0L,
+            simSlotLabel = if (simSlotIndex >= 0) "SIM ${simSlotIndex + 1}" else ""
         )
         val updatedActiveMessages = _state.value.activeThreadMessages + optimisticMsg
         val updatedMap = _state.value.threadMessagesByThreadId +
@@ -1108,7 +1128,11 @@ class PersonalDataSyncManager(
                 timestampMs = now,
                 isOutgoing = true,
                 isRead = true,
-                simSlotIndex = simSlotIndex
+                simSlotIndex = simSlotIndex,
+                deliveryState = "SENDING",
+                sentTimestampMs = now,
+                deliveredTimestampMs = 0L,
+                simSlotLabel = if (simSlotIndex >= 0) "SIM ${simSlotIndex + 1}" else ""
             )
             val updatedActiveMessages = _state.value.activeThreadMessages + optimisticMsg
             val updatedMap = _state.value.threadMessagesByThreadId +
@@ -1142,13 +1166,19 @@ class PersonalDataSyncManager(
             val smsManager: SmsManager = omniSmsMmsEngine.resolveSmsManager(resolvedSubId)
             val parts = smsManager.divideMessage(body) ?: arrayListOf(body)
             val partCount = parts.size.coerceAtLeast(1)
+            val reqId = command.requestId.ifBlank { "sms-${System.currentTimeMillis()}" }
+            val sendStartMs = System.currentTimeMillis()
+            val simSlotLabel = if (command.simSlotIndex >= 0) "SIM ${command.simSlotIndex + 1}" else ""
 
             recordSentSmsInCache(
                 recipient = recipient,
                 body = body,
                 threadId = command.threadId,
-                requestId = command.requestId.ifBlank { "sms-${System.currentTimeMillis()}" },
-                simSlotIndex = command.simSlotIndex
+                requestId = reqId,
+                timestampMs = sendStartMs,
+                simSlotIndex = command.simSlotIndex,
+                deliveryState = "SENDING",
+                sentTimestampMs = sendStartMs
             )
 
             val simLabel = if (command.simSlotIndex >= 0) " via SIM ${command.simSlotIndex + 1}" else ""
@@ -1156,13 +1186,56 @@ class PersonalDataSyncManager(
                 lastStatusNote = "Dispatching SMS to $recipient$simLabel ($partCount part(s))..."
             )
             scope.launch {
-                val delivered = omniSmsMmsEngine.sendMultipartSmsAwait(
+                val sentOk = omniSmsMmsEngine.sendMultipartSmsAwait(
                     address = recipient,
                     body = body,
-                    subId = resolvedSubId
+                    subId = resolvedSubId,
+                    onDelivered = { deliveredAtMs ->
+                        updateSentSmsCacheDelivery(
+                            requestId = reqId,
+                            deliveryState = "DELIVERED",
+                            sentTimestampMs = sendStartMs,
+                            deliveredTimestampMs = deliveredAtMs
+                        )
+                        val deliveryPacket = ControlPacket.SmsDeliveryUpdatePacket(
+                            requestId = reqId,
+                            threadId = command.threadId,
+                            recipient = recipient,
+                            deliveryState = "DELIVERED",
+                            sentTimestampMs = sendStartMs,
+                            deliveredTimestampMs = deliveredAtMs,
+                            simSlotIndex = command.simSlotIndex,
+                            simSlotLabel = simSlotLabel,
+                            sourceDeviceId = localDeviceIdProvider()
+                        )
+                        onSendPacket(deliveryPacket)
+                        onRemoteSmsDeliveryUpdateReceived(deliveryPacket, localDeviceIdProvider())
+                    }
                 )
+                val sentAtMs = System.currentTimeMillis()
+                val newState = if (sentOk) "SENT" else "FAILED"
+                updateSentSmsCacheDelivery(
+                    requestId = reqId,
+                    deliveryState = newState,
+                    sentTimestampMs = sentAtMs,
+                    deliveredTimestampMs = 0L
+                )
+                val sentPacket = ControlPacket.SmsDeliveryUpdatePacket(
+                    requestId = reqId,
+                    threadId = command.threadId,
+                    recipient = recipient,
+                    deliveryState = newState,
+                    sentTimestampMs = sentAtMs,
+                    deliveredTimestampMs = 0L,
+                    simSlotIndex = command.simSlotIndex,
+                    simSlotLabel = simSlotLabel,
+                    sourceDeviceId = localDeviceIdProvider()
+                )
+                onSendPacket(sentPacket)
+                onRemoteSmsDeliveryUpdateReceived(sentPacket, localDeviceIdProvider())
+
                 _state.value = _state.value.copy(
-                    lastStatusNote = if (delivered) {
+                    lastStatusNote = if (sentOk) {
                         "Sent SMS to $recipient$simLabel ($partCount part(s))"
                     } else {
                         "SMS send failed for $recipient$simLabel"
@@ -1177,6 +1250,45 @@ class PersonalDataSyncManager(
             )
             false
         }
+    }
+
+    fun onRemoteSmsDeliveryUpdateReceived(
+        packet: ControlPacket.SmsDeliveryUpdatePacket,
+        fallbackPeerId: String = ""
+    ) {
+        val normRecipient = normalizePhone(packet.recipient).takeLast(10)
+        fun updateList(messages: List<SmsMessageEntry>): List<SmsMessageEntry> {
+            val targetIdx = messages.indexOfLast { msg ->
+                msg.isOutgoing && (
+                    packet.requestId.endsWith(msg.messageId.toString()) ||
+                        abs(msg.timestampMs - packet.sentTimestampMs) <= 120_000L ||
+                        (normRecipient.isNotEmpty() && normalizePhone(msg.sender).takeLast(10) == normRecipient)
+                    )
+            }
+            if (targetIdx < 0) return messages
+            val updated = messages.toMutableList()
+            val prev = updated[targetIdx]
+            updated[targetIdx] = prev.copy(
+                deliveryState = packet.deliveryState,
+                sentTimestampMs = if (packet.sentTimestampMs > 0L) packet.sentTimestampMs else prev.sentTimestampMs,
+                deliveredTimestampMs = if (packet.deliveredTimestampMs > 0L) packet.deliveredTimestampMs else prev.deliveredTimestampMs,
+                simSlotIndex = if (packet.simSlotIndex >= 0) packet.simSlotIndex else prev.simSlotIndex,
+                simSlotLabel = packet.simSlotLabel.ifBlank { prev.simSlotLabel }
+            )
+            return updated
+        }
+
+        val updatedActive = updateList(_state.value.activeThreadMessages)
+        val updatedMap = _state.value.threadMessagesByThreadId.mapValues { (_, list) -> updateList(list) }
+        val updatedThreads = _state.value.smsThreads.map { thread ->
+            thread.copy(recentMessages = updateList(thread.recentMessages))
+        }
+        _state.value = _state.value.copy(
+            smsThreads = updatedThreads,
+            activeThreadMessages = updatedActive,
+            threadMessagesByThreadId = updatedMap,
+            lastStatusNote = "SMS to ${packet.recipient}: ${packet.deliveryState}"
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -1285,7 +1397,10 @@ class PersonalDataSyncManager(
         threadId: Long? = null,
         requestId: String = "sms-${System.currentTimeMillis()}",
         timestampMs: Long = System.currentTimeMillis(),
-        simSlotIndex: Int = -1
+        simSlotIndex: Int = -1,
+        deliveryState: String = "SENT",
+        sentTimestampMs: Long = timestampMs,
+        deliveredTimestampMs: Long = 0L
     ) {
         val cleanRecipient = recipient.trim()
         val cleanBody = body.trim()
@@ -1301,13 +1416,36 @@ class PersonalDataSyncManager(
                     normalizedRecipient = normalized,
                     body = cleanBody,
                     timestampMs = timestampMs,
-                    simSlotIndex = simSlotIndex
+                    simSlotIndex = simSlotIndex,
+                    deliveryState = deliveryState,
+                    sentTimestampMs = sentTimestampMs,
+                    deliveredTimestampMs = deliveredTimestampMs
                 )
             )
             if (sentViaSyncBridgeCache.size > MAX_SENT_CACHE_SIZE) {
                 sentViaSyncBridgeCache.removeAt(sentViaSyncBridgeCache.lastIndex)
             }
             persistSentSmsCacheToDiskLocked()
+        }
+    }
+
+    private fun updateSentSmsCacheDelivery(
+        requestId: String,
+        deliveryState: String,
+        sentTimestampMs: Long,
+        deliveredTimestampMs: Long
+    ) {
+        synchronized(sentViaSyncBridgeCache) {
+            val idx = sentViaSyncBridgeCache.indexOfFirst { it.requestId == requestId }
+            if (idx >= 0) {
+                val prev = sentViaSyncBridgeCache[idx]
+                sentViaSyncBridgeCache[idx] = prev.copy(
+                    deliveryState = deliveryState,
+                    sentTimestampMs = if (sentTimestampMs > 0L) sentTimestampMs else prev.sentTimestampMs,
+                    deliveredTimestampMs = if (deliveredTimestampMs > 0L) deliveredTimestampMs else prev.deliveredTimestampMs
+                )
+                persistSentSmsCacheToDiskLocked()
+            }
         }
     }
 
@@ -1341,7 +1479,11 @@ class PersonalDataSyncManager(
                 timestampMs = cached.timestampMs,
                 isOutgoing = true,
                 isRead = true,
-                simSlotIndex = cached.simSlotIndex
+                simSlotIndex = cached.simSlotIndex,
+                deliveryState = cached.deliveryState,
+                sentTimestampMs = cached.sentTimestampMs,
+                deliveredTimestampMs = cached.deliveredTimestampMs,
+                simSlotLabel = if (cached.simSlotIndex >= 0) "SIM ${cached.simSlotIndex + 1}" else ""
             )
         }
 
@@ -1367,7 +1509,11 @@ class PersonalDataSyncManager(
                 timestampMs = cached.timestampMs,
                 isOutgoing = true,
                 isRead = true,
-                simSlotIndex = cached.simSlotIndex
+                simSlotIndex = cached.simSlotIndex,
+                deliveryState = cached.deliveryState,
+                sentTimestampMs = cached.sentTimestampMs,
+                deliveredTimestampMs = cached.deliveredTimestampMs,
+                simSlotLabel = if (cached.simSlotIndex >= 0) "SIM ${cached.simSlotIndex + 1}" else ""
             )
             if (targetIdx >= 0) {
                 val existing = result[targetIdx]

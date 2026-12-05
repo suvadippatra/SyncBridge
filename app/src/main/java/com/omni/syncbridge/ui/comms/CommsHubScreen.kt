@@ -21,10 +21,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.CallBridgeState
+import com.omni.syncbridge.CallSyncState
 import com.omni.syncbridge.ControlPacket
 import com.omni.syncbridge.DataSyncScope
 import com.omni.syncbridge.PersonalDataUiState
 import com.omni.syncbridge.TopologyMode
+import com.omni.syncbridge.ui.components.ResizableSplitPane
 import com.omni.syncbridge.ui.viewmodel.CommsSourceTarget
 
 enum class CommsWorkspaceMode {
@@ -65,7 +67,8 @@ fun CommsHubScreen(
     onSendMeshMessage: (String, String) -> Unit = { _, _ -> },
     onMeshTypingChanged: (Boolean) -> Unit = {},
     onSendMeshVoiceMarker: (String) -> Unit = {},
-    onPlayMeshVoiceClip: (String) -> Unit = {}
+    onPlayMeshVoiceClip: (String) -> Unit = {},
+    onSendDtmf: (Char) -> Unit = {}
 ) {
     val context = LocalContext.current
     val config = LocalConfiguration.current
@@ -92,6 +95,16 @@ fun CommsHubScreen(
     var pendingSimPromptSms by remember { mutableStateOf<Triple<String, String, Long?>?>(null) }
     val effectiveSimLabels = remember(simSlotLabels) {
         if (simSlotLabels.size >= 2) simSlotLabels else listOf("SIM 1", "SIM 2")
+    }
+    val isInCallActive = callState.activeCall != null &&
+        callState.activeCall.state != CallSyncState.IDLE &&
+        callState.activeCall.state != CallSyncState.DISCONNECTED
+
+    // Automatically request call logs, contacts, and SMS threads on first mount if empty
+    LaunchedEffect(peerName) {
+        if (personalData.callHistory.isEmpty()) onSyncCallHistory()
+        if (personalData.smsThreads.isEmpty()) onSyncSmsThreads()
+        if (personalData.contacts.isEmpty()) onSyncContacts()
     }
 
     fun triggerDialWithSimCheck(number: String) {
@@ -296,24 +309,39 @@ fun CommsHubScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    Row(modifier = Modifier.fillMaxSize().testTag("tablet_comms_split_pane")) {
-                        Box(modifier = Modifier.fillMaxHeight().weight(0.42f)) {
+                    ResizableSplitPane(
+                        initialSplitFraction = 0.42f,
+                        minSplitFraction = 0.26f,
+                        maxSplitFraction = 0.68f,
+                        splitKey = "tablet_comms_split_pane_$selectedSection",
+                        modifier = Modifier.fillMaxSize().testTag("tablet_comms_split_pane"),
+                        leftPane = {
                             when (selectedSection) {
                                 0 -> RecentsListView(callLogs = personalData.callHistory, hasMore = personalData.hasMoreCallHistory, expandedCallLogId = expandedCallLogId, onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> if (workspaceMode == CommsWorkspaceMode.CALLS_ONLY && onSwitchToSmsTab != null) { onSwitchToSmsTab() } else { selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name ?: t?.contactName; onSelectSmsThread(activeChatThreadId ?: 0L, num) } }, onCopyNumber = { copyToClipboard(context, "Phone Number", it) }, onDeleteCallLog = onDeleteCallLog, onSyncCallHistory = onSyncCallHistory, onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) })
                                 1 -> ContactsListView(contacts = personalData.contacts, hasMore = personalData.hasMoreContacts, peerName = peerName, searchQuery = contactSearchQuery, onSearchQueryChange = { contactSearchQuery = it }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name; onSelectSmsThread(activeChatThreadId ?: 0L, num) }, onMutateContact = onMutateContact, onSyncContacts = onSyncContacts, onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) })
                                 2 -> SmsThreadsListView(smsThreads = personalData.smsThreads, hasMore = personalData.hasMoreSmsThreads, activeChatAddress = activeChatAddress, onSelectThread = { t -> activeChatThreadId = t.threadId; activeChatAddress = t.address; activeChatName = t.contactName; onSelectSmsThread(t.threadId, t.address) }, onSyncSmsThreads = onSyncSmsThreads, onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) })
                             }
-                        }
-                        VerticalDivider()
-                        Box(modifier = Modifier.fillMaxHeight().weight(0.58f)) {
+                        },
+                        rightPane = {
                             if (selectedSection == 2 && activeChatAddress != null) {
                                 val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
                                 DrillDownSmsChatThreadView(address = activeChatAddress!!, senderName = activeChatName, messages = messages, draftBody = smsDraftBody, onDraftChange = { smsDraftBody = it }, onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } }, onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) }, onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null }, showBackButton = false, onCopyOtp = onCopyOtp)
                             } else {
-                                NativeT9DialpadView(dialInput = dialInput, contacts = personalData.contacts, peerName = peerName, onDialInputChange = { dialInput = it }, onCallPressed = { if (dialInput.isNotBlank()) triggerDialWithSimCheck(dialInput) })
+                                NativeT9DialpadView(
+                                    dialInput = dialInput,
+                                    contacts = personalData.contacts,
+                                    peerName = peerName,
+                                    onDialInputChange = { dialInput = it },
+                                    onCallPressed = { if (dialInput.isNotBlank()) triggerDialWithSimCheck(dialInput) },
+                                    isInCallDtmfMode = isInCallActive,
+                                    onSendDtmf = onSendDtmf,
+                                    simSlotLabels = simSlotLabels,
+                                    selectedSimSlotIndex = selectedSimSlotIndex,
+                                    onSelectSimSlotIndex = onSelectSimSlotIndex
+                                )
                             }
                         }
-                    }
+                    )
                 }
             } else {
                 when (selectedSection) {
@@ -360,7 +388,12 @@ fun CommsHubScreen(
                 peerName = peerName,
                 onDialInputChange = { dialInput = it },
                 onCallPressed = { if (dialInput.isNotBlank()) { triggerDialWithSimCheck(dialInput); showDialpadSheet = false } },
-                onDismissRequest = { showDialpadSheet = false }
+                onDismissRequest = { showDialpadSheet = false },
+                isInCallDtmfMode = isInCallActive,
+                onSendDtmf = onSendDtmf,
+                simSlotLabels = simSlotLabels,
+                selectedSimSlotIndex = selectedSimSlotIndex,
+                onSelectSimSlotIndex = onSelectSimSlotIndex
             )
         }
 

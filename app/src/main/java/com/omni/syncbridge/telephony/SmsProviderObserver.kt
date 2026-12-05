@@ -91,16 +91,32 @@ class SmsProviderObserver(
         if (isRegistered) return
         runCatching {
             val resolver = context.contentResolver
-            resolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, this)
-            resolver.registerContentObserver(Telephony.Mms.CONTENT_URI, true, this)
-            resolver.registerContentObserver(
-                Uri.parse("content://mms-sms/conversations"),
-                true,
-                this
-            )
+            runCatching { resolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, this) }
+            runCatching { resolver.registerContentObserver(Telephony.Mms.CONTENT_URI, true, this) }
+            runCatching {
+                resolver.registerContentObserver(
+                    Uri.parse("content://mms-sms/conversations"),
+                    true,
+                    this
+                )
+            }
+            runCatching {
+                resolver.registerContentObserver(
+                    android.provider.CallLog.Calls.CONTENT_URI,
+                    true,
+                    this
+                )
+            }
+            runCatching {
+                resolver.registerContentObserver(
+                    android.provider.ContactsContract.Contacts.CONTENT_URI,
+                    true,
+                    this
+                )
+            }
             isRegistered = true
         }.onFailure {
-            Log.w("SmsProviderObserver", "Failed to register SMS/MMS observer: ${it.message}")
+            Log.w("SmsProviderObserver", "Failed to register personal data observer: ${it.message}")
         }
     }
 
