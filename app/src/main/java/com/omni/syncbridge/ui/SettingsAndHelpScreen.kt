@@ -144,6 +144,7 @@ fun SettingsAndHelpScreen(
                     hiddenPackages = uiState.hiddenNotificationPackages,
                     isListenerConnected = uiState.isNotificationListenerConnected,
                     isLoadingApps = uiState.isLoadingInstalledApps,
+                    isHubRole = uiState.isHubRole,
                     onLoadApps = onLoadNotificationApps,
                     onSelectFilterMode = onSelectNotifFilterMode,
                     onSetAppAllowed = onSetNotifAppAllowed,

@@ -177,17 +177,14 @@ fun AddDeviceGuidedSheet(
         ?: if (topologyMode == TopologyMode.RECEIVER) TopologyMode.RECEIVER else TopologyMode.HOST
     val targetOppositeRole = if (effectiveRole == TopologyMode.HOST) TopologyMode.RECEIVER else TopologyMode.HOST
 
-    val roleFilteredBtPeers = remember(discoveredBtDevices, effectiveRole) {
+    val roleFilteredBtPeers = remember(discoveredBtDevices) {
         discoveredBtDevices.filter { dev ->
-            dev.deviceClass != BtDeviceClassIcon.AUDIO &&
-                (dev.advertisedRole == null || dev.advertisedRole == targetOppositeRole || dev.advertisedRole == TopologyMode.SIMULTANEOUS)
+            dev.deviceClass != BtDeviceClassIcon.AUDIO
         }
     }
 
-    val roleFilteredWifiPeers = remember(discoveredLanPeers, effectiveRole) {
-        discoveredLanPeers.filter { peer ->
-            peer.topologyMode == targetOppositeRole || peer.topologyMode == TopologyMode.SIMULTANEOUS
-        }
+    val roleFilteredWifiPeers = remember(discoveredLanPeers) {
+        discoveredLanPeers
     }
 
     ElevatedCard(
@@ -684,7 +681,11 @@ fun AddDeviceGuidedSheet(
                                                             overflow = TextOverflow.Ellipsis
                                                         )
                                                         Text(
-                                                            text = "Signal ${btPeer.btSignalPercent}%",
+                                                            text = when {
+                                                                btPeer.hasLiveRssi -> "Signal ${btPeer.btSignalPercent}%"
+                                                                btPeer.isPaired -> "Paired · Ready to Connect"
+                                                                else -> "In Range · Ready to Pair"
+                                                            },
                                                             style = MaterialTheme.typography.labelSmall,
                                                             color = MaterialTheme.colorScheme.primary,
                                                             maxLines = 1

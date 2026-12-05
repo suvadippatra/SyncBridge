@@ -60,7 +60,7 @@ data class SyncBridgeUiState(
     val deviceFormFactor: DeviceFormFactor = DeviceFormFactor.PHONE,
     val connectionPriority: ConnectionPriority = ConnectionPriority.WIFI_HOTSPOT_FIRST,
     val selectedHotspotBand: HotspotBand = HotspotBand.BAND_5GHZ,
-    val hotspotAutoWakeEnabled: Boolean = true, val allowHotspotPasswordSharing: Boolean = false,
+    val hotspotAutoWakeEnabled: Boolean = true, val allowHotspotPasswordSharing: Boolean = true,
     val savedPeers: List<SavedPeerRecord> = emptyList(), val defaultPeerId: String = "",
     val mirrorAllNotifications: Boolean = false, val notificationFilterMode: NotificationFilterMode = NotificationFilterMode.CHOOSE_APPS,
     val installedApps: List<InstalledAppEntry> = emptyList(), val isLoadingInstalledApps: Boolean = false,
@@ -584,7 +584,22 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             }
             launch {
                 router.remoteAppCatalog.collect { apps ->
-                    _uiState.update { it.copy(remoteAppCatalog = apps) }
+                    _uiState.update { cur ->
+                        val remoteEntries = apps.map {
+                            InstalledAppEntry(
+                                packageName = it.packageName,
+                                appName = it.label.ifBlank { it.packageName },
+                                isSystemApp = false
+                            )
+                        }
+                        val merged = (remoteEntries + cur.installedApps)
+                            .distinctBy { it.packageName }
+                            .sortedBy { it.appName.lowercase() }
+                        cur.copy(
+                            remoteAppCatalog = apps,
+                            installedApps = if (remoteEntries.isNotEmpty()) merged else cur.installedApps
+                        )
+                    }
                 }
             }
         }
@@ -599,11 +614,8 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun ensureQuickDropWebAndFtpStarted() {
-        (boundRouter ?: HybridTransportService.activeRouter)?.ensureFileServerStarted()
-            ?: fallbackFileServer.startServer()
-        if (!activeClipboardQuickShareManager().uiState.value.ftpServerState.isRunning) {
-            activeClipboardQuickShareManager().toggleFtpServer()
-        }
+        // File-first Quick Drop: HTTP server starts on demand when files are selected;
+        // FTP server never starts automatically unless the user explicitly toggles FTP on.
     }
 
     override fun onCleared() {
@@ -1656,7 +1668,32 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun setNotificationFilterMode(m: NotificationFilterMode) { settingsStore.setNotificationFilterMode(m); _uiState.update { it.copy(notificationFilterMode = m) } }
     fun setAppNotificationAllowed(pkg: String, allowed: Boolean) { fallbackNotificationFilterManager.setAppAllowed(pkg, allowed); _uiState.update { it.copy(allowedNotificationPackages = settingsStore.allowedNotificationPackages.value) } }
     fun setAppNotificationExcluded(pkg: String, excluded: Boolean) { fallbackNotificationFilterManager.setAppExcluded(pkg, excluded); _uiState.update { it.copy(hiddenNotificationPackages = settingsStore.hiddenNotificationPackages.value) } }
-    fun loadInstalledAppsForNotifications() { viewModelScope.launch { val apps = fallbackNotificationFilterManager.queryInstalledAppsSync(); _uiState.update { it.copy(installedApps = apps) } } }
+    fun loadInstalledAppsForNotifications() {
+        requestRemoteAppCatalog()
+        viewModelScope.launch {
+            val localApps = fallbackNotificationFilterManager.queryInstalledAppsSync()
+            _uiState.update { cur ->
+                val remoteEntries = cur.remoteAppCatalog.map {
+                    InstalledAppEntry(
+                        packageName = it.packageName,
+                        appName = it.label.ifBlank { it.packageName },
+                        isSystemApp = false
+                    )
+                }
+                val mirroredEntries = cur.mirroredNotifications.map {
+                    InstalledAppEntry(
+                        packageName = it.packageName,
+                        appName = it.appName.ifBlank { it.packageName },
+                        isSystemApp = false
+                    )
+                }
+                val merged = (remoteEntries + mirroredEntries + localApps)
+                    .distinctBy { it.packageName }
+                    .sortedBy { it.appName.lowercase() }
+                cur.copy(installedApps = merged)
+            }
+        }
+    }
     fun setBackpackSpeakerFirewallEnabled(e: Boolean) { settingsStore.setBackpackSpeakerFirewallEnabled(e); _uiState.update { it.copy(backpackSpeakerFirewallEnabled = e) } }
     fun setBackpackScopeMode(m: BackpackScopeMode) {
         val prev = _uiState.value.backpackScopeMode

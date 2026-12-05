@@ -125,6 +125,7 @@ fun NotificationMirroringDedicatedPage(
     hiddenPackages: Set<String>,
     isListenerConnected: Boolean,
     isLoadingApps: Boolean,
+    isHubRole: Boolean = true,
     onLoadApps: () -> Unit,
     onSelectFilterMode: (NotificationFilterMode) -> Unit,
     onSetAppAllowed: (String, Boolean) -> Unit,
@@ -172,12 +173,16 @@ fun NotificationMirroringDedicatedPage(
                 }
                 Column {
                     Text(
-                        text = "Notification Mirroring",
+                        text = if (isHubRole) "Notification Mirroring" else "Receiver Notification Filter",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${allowedPackages.size} Active Apps",
+                        text = if (isHubRole) {
+                            "${allowedPackages.size} Active Apps"
+                        } else {
+                            "Filter incoming Host notifications · ${allowedPackages.size} selected"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -192,7 +197,7 @@ fun NotificationMirroringDedicatedPage(
             }
         }
 
-        if (!isListenerConnected) {
+        if (isHubRole && !isListenerConnected) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f),

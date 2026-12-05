@@ -89,7 +89,7 @@ class SyncBridgeSettingsStore(context: Context) {
     }
 
     private val _allowHotspotPasswordSharing = MutableStateFlow(
-        prefs.getBoolean(KEY_ALLOW_HOTSPOT_PASSWORD_SHARING, false)
+        prefs.getBoolean(KEY_ALLOW_HOTSPOT_PASSWORD_SHARING, true)
     )
     val allowHotspotPasswordSharing: StateFlow<Boolean> = _allowHotspotPasswordSharing.asStateFlow()
 

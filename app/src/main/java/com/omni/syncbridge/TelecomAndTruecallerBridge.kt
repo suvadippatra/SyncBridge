@@ -908,7 +908,11 @@ class TelecomAndTruecallerBridge(
 
         if (isEnded) {
             stopDurationTicker()
+            cancelRemoteCallDndBypassNotification()
+        } else if (packet.state == CallSyncState.RINGING) {
+            postRemoteCallDndBypassNotification(packet)
         } else if (packet.state == CallSyncState.ACTIVE) {
+            cancelRemoteCallDndBypassNotification()
             ensureDurationTickerRunning()
         } else if (packet.state == CallSyncState.HOLDING) {
             durationTickerJob?.cancel()
@@ -943,6 +947,58 @@ class TelecomAndTruecallerBridge(
             },
             lastControlStatus = "Remote Call ${packet.state.name}: ${resolveBestDisplayName(packet)}"
         )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postRemoteCallDndBypassNotification(packet: ControlPacket.CallEventPacket) {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+            val channelId = "omni_syncbridge_remote_calls_dnd_bypass"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = android.app.NotificationChannel(
+                    channelId,
+                    "Incoming Remote Calls (DND Bypass)",
+                    android.app.NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "High-priority incoming call popup alerts that bypass Do Not Disturb"
+                    setBypassDnd(true)
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                    enableVibration(true)
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val openAppIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            val pendingIntent = android.app.PendingIntent.getActivity(
+                context,
+                8811,
+                openAppIntent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+            val callerDisplay = resolveBestDisplayName(packet)
+            val simSuffix = if (packet.simSlotIndex >= 0) " · SIM ${packet.simSlotIndex + 1}" else ""
+            val notification = androidx.core.app.NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.sym_action_call)
+                .setContentTitle("Incoming Call: $callerDisplay")
+                .setContentText("${packet.phoneNumber}$simSuffix · Tap to answer or decline")
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
+                .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
+                .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .setFullScreenIntent(pendingIntent, true)
+                .build()
+            nm.notify(8811, notification)
+        }
+    }
+
+    private fun cancelRemoteCallDndBypassNotification() {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            nm?.cancel(8811)
+        }
     }
 
     // =========================================================================

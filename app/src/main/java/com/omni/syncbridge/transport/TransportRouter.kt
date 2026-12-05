@@ -617,9 +617,6 @@ class TransportRouter(
         }
         fileAndStreamServer.setModuleEnabled(true)
         fileAndStreamServer.setRequireFileAcceptConfirmation(settingsStore.requireFileAcceptConfirmation.value)
-        if (!btLowPowerOnlyOnStartup) {
-            fileAndStreamServer.startServer(lanTransport.getPrimaryLocalIpv4())
-        }
         scope.launch(Dispatchers.IO) {
             audioAccessoryCoordinator.start()
             desktopPresentationManager.startMonitoring()

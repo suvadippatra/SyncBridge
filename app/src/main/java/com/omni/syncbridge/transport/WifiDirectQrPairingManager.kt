@@ -314,6 +314,10 @@ class WifiDirectQrPairingManager(context: Context) {
         })
     }
 
+    private var negotiatedCaptureWidth: Int = 1280
+    private var negotiatedCaptureHeight: Int = 720
+    private var sensorOrientationDegrees: Int = 90
+
     @SuppressLint("MissingPermission")
     fun startCameraQrScanner(
         previewTextureView: TextureView? = activePreviewTextureView,
@@ -328,18 +332,64 @@ class WifiDirectQrPairingManager(context: Context) {
         }
 
         val textureView = activePreviewTextureView
-        if (textureView != null && !textureView.isAvailable) {
+        if (textureView == null || !textureView.isAvailable) {
             _isScanningCamera.value = true
             _lastScanStatus.value = "Initializing live camera preview..."
-            textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) { openCameraWithPreview(textureView, onPayloadScanned) }
-                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
-                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
-                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+            if (textureView != null) {
+                textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                        applyCenterCropTransform(textureView, width, height)
+                        openCameraWithPreview(textureView, onPayloadScanned)
+                    }
+                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                        applyCenterCropTransform(textureView, width, height)
+                    }
+                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                }
             }
             return true
         }
+        applyCenterCropTransform(textureView, textureView.width, textureView.height)
         return openCameraWithPreview(textureView, onPayloadScanned)
+    }
+
+    private fun applyCenterCropTransform(textureView: TextureView, viewWidth: Int, viewHeight: Int) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        mainHandler.post {
+            runCatching {
+                val matrix = android.graphics.Matrix()
+                val centerX = viewWidth / 2f
+                val centerY = viewHeight / 2f
+                val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+                @Suppress("DEPRECATION")
+                val displayRotation = wm?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+                val displayDeg = when (displayRotation) {
+                    Surface.ROTATION_90 -> 90
+                    Surface.ROTATION_180 -> 180
+                    Surface.ROTATION_270 -> 270
+                    else -> 0
+                }
+                // Effective rotation between camera buffer and current display orientation
+                val relRotation = (sensorOrientationDegrees - displayDeg + 360) % 360
+                val bufferRotatedPortrait = relRotation == 90 || relRotation == 270
+                val effectiveW = if (bufferRotatedPortrait) negotiatedCaptureHeight.toFloat() else negotiatedCaptureWidth.toFloat()
+                val effectiveH = if (bufferRotatedPortrait) negotiatedCaptureWidth.toFloat() else negotiatedCaptureHeight.toFloat()
+                val bufferAspect = (effectiveW / effectiveH.coerceAtLeast(1f)).coerceAtLeast(0.1f)
+                val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+                val scaleX: Float
+                val scaleY: Float
+                if (viewAspect > bufferAspect) {
+                    scaleX = 1f
+                    scaleY = viewAspect / bufferAspect
+                } else {
+                    scaleX = bufferAspect / viewAspect
+                    scaleY = 1f
+                }
+                matrix.setScale(scaleX, scaleY, centerX, centerY)
+                textureView.setTransform(matrix)
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -355,12 +405,29 @@ class WifiDirectQrPairingManager(context: Context) {
             } ?: cameraManager.cameraIdList.firstOrNull()
         }.getOrNull() ?: return false
 
+        val characteristics = runCatching { cameraManager.getCameraCharacteristics(cameraId) }.getOrNull()
+        sensorOrientationDegrees = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val streamMap = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val supportedYuvSizes = streamMap?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+        val bestSize = supportedYuvSizes
+            .filter { it.width in 640..1920 && it.height in 480..1080 }
+            .minByOrNull { kotlin.math.abs(it.width - 1280) + kotlin.math.abs(it.height - 720) }
+            ?: supportedYuvSizes.firstOrNull { it.width >= 640 && it.height >= 480 }
+            ?: supportedYuvSizes.firstOrNull()
+        negotiatedCaptureWidth = bestSize?.width ?: 1280
+        negotiatedCaptureHeight = bestSize?.height ?: 720
+
         val thread = HandlerThread("WifiDirectQrCamThread").apply { start() }
         val handler = Handler(thread.looper)
         cameraThread = thread
         cameraHandler = handler
 
-        val reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
+        val reader = ImageReader.newInstance(
+            negotiatedCaptureWidth,
+            negotiatedCaptureHeight,
+            ImageFormat.YUV_420_888,
+            2
+        )
         imageReader = reader
         reader.setOnImageAvailableListener({ ir ->
             val image = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
@@ -370,7 +437,7 @@ class WifiDirectQrPairingManager(context: Context) {
                 val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
                 val decoded = decodeQrPayloadFromLuminance(bytes, image.width, image.height, plane.rowStride)
                 if (decoded != null) {
-                    _lastScanStatus.value = "Scanned Wi-Fi Direct QR: ${decoded.deviceName}"
+                    _lastScanStatus.value = "Scanned QR: ${decoded.deviceName}"
                     stopCameraQrScanner()
                     mainHandler.post { onPayloadScanned(decoded) }
                 }
@@ -382,7 +449,7 @@ class WifiDirectQrPairingManager(context: Context) {
 
         return runCatching {
             _isScanningCamera.value = true
-            _lastScanStatus.value = "Scanning Wi-Fi Direct QR code..."
+            _lastScanStatus.value = "Point camera at SyncBridge QR code..."
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) { cameraDevice = camera; startCaptureSession(camera, textureView, reader, handler) }
                 override fun onDisconnected(camera: CameraDevice) { runCatching { camera.close() }; stopCameraQrScanner() }
@@ -405,8 +472,9 @@ class WifiDirectQrPairingManager(context: Context) {
         runCatching {
             val targets = mutableListOf<Surface>(reader.surface)
             val surfaceTexture = textureView?.surfaceTexture
-            if (surfaceTexture != null) {
-                surfaceTexture.setDefaultBufferSize(640, 480)
+            if (surfaceTexture != null && textureView != null) {
+                surfaceTexture.setDefaultBufferSize(negotiatedCaptureWidth, negotiatedCaptureHeight)
+                applyCenterCropTransform(textureView, textureView.width, textureView.height)
                 val previewSurface = Surface(surfaceTexture)
                 activePreviewSurface = previewSurface
                 targets.add(0, previewSurface)

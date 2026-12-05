@@ -460,7 +460,7 @@ private fun PersistentDeviceTopHeader(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -492,6 +492,7 @@ private fun PersistentDeviceTopHeader(
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
@@ -504,6 +505,8 @@ private fun PersistentDeviceTopHeader(
                                     text = "Default",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
@@ -564,6 +567,8 @@ private fun PersistentDeviceTopHeader(
                                             text = "Wi-Fi Only",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                         )
                                     }
@@ -582,6 +587,27 @@ private fun PersistentDeviceTopHeader(
                     }
                 }
 
+                IconButton(
+                    onClick = onToggleSettingsClick,
+                    modifier = Modifier.testTag("workspace_device_settings_button")
+                ) {
+                    Icon(
+                        imageVector = if (showDeviceSettings) Icons.Default.Close else Icons.Default.Settings,
+                        contentDescription = "Device Settings",
+                        tint = if (showDeviceSettings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            // Second Compact Tool Row: prevents narrow windows / DeX mode from squishing device title vertically
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 IconButton(
                     onClick = onToggleWalkieTalkie,
                     modifier = Modifier.testTag("walkie_talkie_toggle_button")
@@ -638,17 +664,6 @@ private fun PersistentDeviceTopHeader(
                         imageVector = Icons.Default.VerifiedUser,
                         contentDescription = "Verify Safety Number",
                         tint = if (isPeerSecurityVerified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                IconButton(
-                    onClick = onToggleSettingsClick,
-                    modifier = Modifier.testTag("workspace_device_settings_button")
-                ) {
-                    Icon(
-                        imageVector = if (showDeviceSettings) Icons.Default.Close else Icons.Default.Settings,
-                        contentDescription = "Device Settings",
-                        tint = if (showDeviceSettings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
@@ -731,6 +746,8 @@ private fun TelemetryBadge(text: String) {
             text = text,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }

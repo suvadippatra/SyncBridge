@@ -3,8 +3,10 @@ package com.omni.syncbridge.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
@@ -80,56 +82,94 @@ fun FullScreenCallOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xF50F172A))
-            .padding(horizontal = 18.dp, vertical = 20.dp)
+            .background(Color(0x8A000000))
+            .padding(horizontal = 16.dp, vertical = 16.dp)
             .testTag("full_screen_call_overlay"),
-        contentAlignment = Alignment.Center
+        contentAlignment = Alignment.TopCenter
     ) {
-        Column(
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = Color(0xFF0F172A),
+            tonalElevation = 12.dp,
+            shadowElevation = 16.dp,
             modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 460.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .widthIn(max = 440.dp)
+                .padding(top = 12.dp)
         ) {
-            // Top Bar: Minimize + Live Hardware State Pills
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                // Top Bar: DND Override Pill + Live Hardware State Pills + Minimize
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (isSpeakerActive) {
-                        HardwareStatusPill(label = "Speaker", activeColor = Color(0xFF2563EB))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Surface(
+                            color = Color(0xFF7C3AED),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("call_overlay_dnd_bypass_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.NotificationsActive,
+                                    contentDescription = "DND Override Active",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "DND Bypass",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                        if (isSpeakerActive) {
+                            HardwareStatusPill(label = "Speaker", activeColor = Color(0xFF2563EB))
+                        }
+                        if (isBluetoothActive) {
+                            HardwareStatusPill(label = "BT Audio", activeColor = Color(0xFF0284C7))
+                        }
+                        if (isMuted) {
+                            HardwareStatusPill(label = "Mic Muted", activeColor = Color(0xFFD97706))
+                        }
                     }
-                    if (isBluetoothActive) {
-                        HardwareStatusPill(label = "BT Audio", activeColor = Color(0xFF0284C7))
-                    }
-                    if (isMuted) {
-                        HardwareStatusPill(label = "Mic Muted", activeColor = Color(0xFFD97706))
+
+                    IconButton(
+                        onClick = onMinimize,
+                        modifier = Modifier.testTag("overlay_minimize_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Minimize Call Popup",
+                            tint = Color.White
+                        )
                     }
                 }
 
-                IconButton(
-                    onClick = onMinimize,
-                    modifier = Modifier.testTag("overlay_minimize_button")
+                // Caller Identity Section (Contact + Indian CNAP + Truecaller Lite + Spam Badge)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = "Minimize Call Overlay",
-                        tint = Color.White
-                    )
-                }
-            }
-
-            // Caller Identity Section (Contact + Indian CNAP + Truecaller Lite + Spam Badge)
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
                 if (isSpam) {
                     Surface(
                         color = Color(0xFFB91C1C),
@@ -440,6 +480,7 @@ fun FullScreenCallOverlay(
                         fontWeight = FontWeight.Bold
                     )
                 }
+            }
             }
         }
 

@@ -172,7 +172,7 @@ class RechartsOnboardingAndStandaloneShareTest {
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("quick_share_clipboard_sheet").assertIsDisplayed()
-        composeRule.onNodeWithText("Standalone Ready").assertIsDisplayed()
+        composeRule.onNodeWithText("Direct").assertIsDisplayed()
         composeRule.onAllNodesWithText("ftp://192.168.1.42:2121/").onFirst().assertIsDisplayed()
 
         composeRule.onNodeWithTag("quick_share_ftp_toggle_button").assertIsDisplayed().performClick()

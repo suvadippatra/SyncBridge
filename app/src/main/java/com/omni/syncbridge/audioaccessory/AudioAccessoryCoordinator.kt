@@ -214,9 +214,15 @@ class AudioAccessoryCoordinator(
         }
         observeAdapter(normalized, adapter)
 
+        // Ensure standard A2DP/HFP link is woken up before opening vendor RFCOMM channel
+        headphoneControllerProvider()?.let { controller ->
+            controller.selectTargetHeadphone(btDevice.address, saved.effectiveName)
+            controller.connectHeadphoneProfilesByMac(btDevice.address)
+        }
+
         val result = adapter.connect(btDevice, saved)
-        if (result.isFailure && saved.adapterId != AdapterIds.GENERIC_BT) {
-            // Automatic seamless fallback to Generic Bluetooth Audio if proprietary channel fails
+        if (result.isFailure && saved.adapterId != AdapterIds.GENERIC_BT && saved.adapterId != AdapterIds.REALME_RFCOMM) {
+            // Automatic seamless fallback to Generic Bluetooth Audio for non-Realme adapters
             adapterObserverJobs.remove(normalized)?.cancel()
             runCatching { adapter.disconnect() }
             val fallback = registry.createFallbackGenericAdapter(normalized, saved.effectiveName)

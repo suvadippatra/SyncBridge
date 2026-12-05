@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release Version (e.g. 1.3.0 or 1.3.1 - MAJOR.MINOR.PATCH)"
+        description: "Release Version ('auto' to auto-increment, or e.g. 1.3.1)"
         required: true
         type: string
-        default: "1.3.0"
+        default: "auto"
       notes:
         description: "Release notes (optional)"
         required: false
@@ -33,29 +33,34 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v5
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
-      - name: Validate Version Format & Ensure Monotonic Upgrade
+      - name: Resolve & Auto-Increment Monotonic Version (Zero Repo Changes)
         id: version_check
         env:
           RAW_VERSION: ${{ inputs.version }}
         run: |
           git fetch --tags --force
-          CLEAN_VER="${RAW_VERSION#v}"
-          if ! [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must be MAJOR.MINOR.PATCH (e.g. 1.3.0), got: $RAW_VERSION"
-            exit 1
-          fi
-          if git rev-parse "v$CLEAN_VER" >/dev/null 2>&1; then
-            echo "::error::Release tag v$CLEAN_VER already exists. Choose a higher version."
-            exit 1
-          fi
           LAST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tail -n 1)
+          CLEAN_VER="${RAW_VERSION#v}"
+          if [ "$CLEAN_VER" = "auto" ] || [ -z "$CLEAN_VER" ]; then
+            if [ -z "$LAST_TAG" ]; then
+              CLEAN_VER="1.3.0"
+            else
+              IFS='.' read -r MAJ MIN PAT <<< "$LAST_TAG"
+              CLEAN_VER="${MAJ}.${MIN}.$((PAT + 1))"
+            fi
+          fi
+          if ! [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must be 'auto' or MAJOR.MINOR.PATCH (e.g. 1.3.1), got: $RAW_VERSION"
+            exit 1
+          fi
           if [ -n "$LAST_TAG" ]; then
             HIGHEST=$(printf '%s\n%s\n' "$LAST_TAG" "$CLEAN_VER" | sort -V | tail -n 1)
-            if [ "$HIGHEST" != "$CLEAN_VER" ] || [ "$LAST_TAG" = "$CLEAN_VER" ]; then
-              echo "::error::New version ($CLEAN_VER) must be strictly higher than latest release ($LAST_TAG) so Android allows updating."
-              exit 1
+            if [ "$HIGHEST" != "$CLEAN_VER" ] || [ "$LAST_TAG" = "$CLEAN_VER" ] || git rev-parse "v$CLEAN_VER" >/dev/null 2>&1; then
+              IFS='.' read -r MAJ MIN PAT <<< "$LAST_TAG"
+              CLEAN_VER="${MAJ}.${MIN}.$((PAT + 1))"
+              echo "Auto-bumped version to $CLEAN_VER (previous tag: v$LAST_TAG)"
             fi
           fi
           echo "clean_version=$CLEAN_VER" >> "$GITHUB_OUTPUT"

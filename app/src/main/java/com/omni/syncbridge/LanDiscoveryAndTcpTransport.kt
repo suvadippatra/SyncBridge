@@ -219,12 +219,8 @@ class LanDiscoveryAndTcpTransport(
         publishDiscoveredLanPeers()
     }
 
-    private fun isRoleCompatible(remoteMode: TopologyMode): Boolean {
-        return when (localTopologyMode) {
-            TopologyMode.HOST -> remoteMode == TopologyMode.RECEIVER || remoteMode == TopologyMode.SIMULTANEOUS
-            TopologyMode.RECEIVER -> remoteMode == TopologyMode.HOST || remoteMode == TopologyMode.SIMULTANEOUS
-            TopologyMode.SIMULTANEOUS -> true
-        }
+    private fun isRoleCompatible(@Suppress("UNUSED_PARAMETER") remoteMode: TopologyMode): Boolean {
+        return true
     }
 
     private fun publishDiscoveredLanPeers() {

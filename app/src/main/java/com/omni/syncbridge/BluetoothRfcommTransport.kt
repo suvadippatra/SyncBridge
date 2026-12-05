@@ -52,6 +52,7 @@ data class DiscoveredBtDevice(
     val name: String,
     val macAddress: String,
     val rssi: Int = -65,
+    val hasLiveRssi: Boolean = false,
     val deviceClass: BtDeviceClassIcon = BtDeviceClassIcon.PHONE,
     val connectionStatus: BtConnectionStatus = BtConnectionStatus.DISCONNECTED,
     val isPaired: Boolean = false,
@@ -61,7 +62,7 @@ data class DiscoveredBtDevice(
     val isBleVerifiedSyncBridge: Boolean = false
 ) {
     val btSignalPercent: Int
-        get() = computeBtSignalPercent(rssi)
+        get() = if (hasLiveRssi) computeBtSignalPercent(rssi) else 0
 }
 
 /**
@@ -186,9 +187,33 @@ class BluetoothRfcommTransport(
                         @Suppress("DEPRECATION")
                         intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                     }
+                    val hasRssiExtra = intent.hasExtra(BluetoothDevice.EXTRA_RSSI)
                     val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, (-65).toShort()).toInt()
                     if (device != null) {
-                        upsertDiscoveredBtDevice(device, rssi = rssi)
+                        upsertDiscoveredBtDevice(device, rssi = rssi, hasLiveRssi = hasRssiExtra)
+                    }
+                }
+
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    if (!hasConnectPermission()) return
+                    val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
+                    if (device != null) {
+                        val mac = device.address?.uppercase() ?: return
+                        val existing = discoveredMap[mac]
+                        upsertDiscoveredBtDevice(
+                            device = device,
+                            rssi = existing?.rssi ?: -65,
+                            hasLiveRssi = existing?.hasLiveRssi == true
+                        )
+                        if (bondState == BluetoothDevice.BOND_BONDED && manuallySelectedMacs.contains(mac) && !hasMacConnected(mac)) {
+                            openRfcommSocketsToDevice(device, manualSelection = true)
+                        }
                     }
                 }
 
@@ -216,7 +241,8 @@ class BluetoothRfcommTransport(
                         upsertDiscoveredBtDevice(
                             device = device,
                             rssi = existing?.rssi ?: -65,
-                            forceSupportsUuid = hasBridgeUuid
+                            forceSupportsUuid = hasBridgeUuid,
+                            hasLiveRssi = existing?.hasLiveRssi == true
                         )
                     }
                 }
@@ -487,14 +513,38 @@ class BluetoothRfcommTransport(
             try {
                 stopDiscoveryScan()
                 var connectedCtrlSocket: BluetoothSocket? = null
-                // Attempt 1: Insecure RFCOMM
+                // Attempt 1: Insecure RFCOMM (works with or without OS pairing if remote server socket is listening)
                 runCatching {
                     val s = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
                     s.connect()
                     connectedCtrlSocket = s
-                }.onFailure {
-                    // Attempt 2: Secure RFCOMM fallback for bonded Android 12–16 OEM devices
-                    kotlinx.coroutines.delay(250L)
+                }
+
+                // If unbonded and direct insecure RFCOMM did not immediately connect, trigger native Android system
+                // Bluetooth pairing request (which sends a native OS pairing notification to the remote mobile device!)
+                if (connectedCtrlSocket == null && runCatching { device.bondState == BluetoothDevice.BOND_NONE }.getOrDefault(false)) {
+                    runCatching { device.createBond() }
+                    var waitedMs = 0L
+                    while (waitedMs < 15_000L && runCatching { device.bondState != BluetoothDevice.BOND_BONDED }.getOrDefault(true)) {
+                        kotlinx.coroutines.delay(300L)
+                        waitedMs += 300L
+                        if (runCatching { device.bondState == BluetoothDevice.BOND_NONE }.getOrDefault(false) && waitedMs >= 2_400L) {
+                            break
+                        }
+                    }
+                    // Retry Insecure RFCOMM after bonding completes
+                    if (connectedCtrlSocket == null) {
+                        runCatching {
+                            val s = device.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID)
+                            s.connect()
+                            connectedCtrlSocket = s
+                        }
+                    }
+                }
+
+                // Attempt 2: Secure RFCOMM fallback for bonded Android 12–16 OEM devices
+                if (connectedCtrlSocket == null) {
+                    kotlinx.coroutines.delay(200L)
                     runCatching {
                         val s = device.createRfcommSocketToServiceRecord(CONTROL_UUID)
                         s.connect()
@@ -502,14 +552,30 @@ class BluetoothRfcommTransport(
                     }
                 }
 
+                // Attempt 3: Reflection RFCOMM channel fallback if SDP UUID cache was stale
+                if (connectedCtrlSocket == null) {
+                    runCatching { device.fetchUuidsWithSdp() }
+                    for (channel in listOf(1, 2, 3, 4)) {
+                        if (connectedCtrlSocket != null) break
+                        runCatching {
+                            val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                            val s = method.invoke(device, channel) as? BluetoothSocket
+                            if (s != null) {
+                                s.connect()
+                                connectedCtrlSocket = s
+                            }
+                        }
+                    }
+                }
+
                 val ctrlSocket = connectedCtrlSocket
                 if (ctrlSocket != null && ctrlSocket.isConnected) {
                     handleControlSocket(ctrlSocket, fallbackKey = initialPeerKey, isInitiator = true)
                 } else {
-                    Log.d(TAG, "BT Control connect failed for $mac (both insecure & secure RFCOMM)")
+                    Log.d(TAG, "BT Control connect failed for $mac (insecure, secure & channel RFCOMM)")
                     if (!hasMacConnected(mac)) {
                         updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
-                        onSocketConnectFailed(mac, "Bluetooth RFCOMM connection failed")
+                        onSocketConnectFailed(mac, "Bluetooth RFCOMM connection failed — ensure Bluetooth is on or accept pairing prompt on peer")
                     }
                 }
 
@@ -592,7 +658,12 @@ class BluetoothRfcommTransport(
         val initialKey = macToPeerKey[mac] ?: fallbackKey ?: "bt-$mac"
 
         if (remoteDevice != null) {
-            upsertDiscoveredBtDevice(remoteDevice, rssi = discoveredMap[mac]?.rssi ?: -50)
+            val prev = discoveredMap[mac]
+            upsertDiscoveredBtDevice(
+                device = remoteDevice,
+                rssi = prev?.rssi ?: -50,
+                hasLiveRssi = prev?.hasLiveRssi == true
+            )
         }
         updateDeviceConnectionStatus(mac, BtConnectionStatus.CONNECTED)
 
@@ -775,7 +846,8 @@ class BluetoothRfcommTransport(
     private fun upsertDiscoveredBtDevice(
         device: BluetoothDevice,
         rssi: Int,
-        forceSupportsUuid: Boolean = false
+        forceSupportsUuid: Boolean = false,
+        hasLiveRssi: Boolean = false
     ) {
         val mac = device.address?.uppercase() ?: return
         val existing = discoveredMap[mac]
@@ -812,11 +884,13 @@ class BluetoothRfcommTransport(
             else -> BtConnectionStatus.DISCONNECTED
         }
         val isPaired = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+        val effectiveLiveRssi = hasLiveRssi || (existing?.hasLiveRssi == true)
 
         discoveredMap[mac] = DiscoveredBtDevice(
             name = resolvedName.ifBlank { existing?.name?.takeIf { !isRawMacAddress(it) } ?: "SyncBridge Device" },
             macAddress = mac,
-            rssi = rssi,
+            rssi = if (hasLiveRssi) rssi else (existing?.rssi ?: rssi),
+            hasLiveRssi = effectiveLiveRssi,
             deviceClass = iconType,
             connectionStatus = currentStatus,
             isPaired = isPaired,
@@ -859,6 +933,7 @@ class BluetoothRfcommTransport(
             name = cleanName,
             macAddress = mac,
             rssi = rssi,
+            hasLiveRssi = true,
             deviceClass = if (isTablet) BtDeviceClassIcon.TABLET else (existing?.deviceClass ?: BtDeviceClassIcon.PHONE),
             connectionStatus = currentStatus,
             isPaired = existing?.isPaired ?: false,
@@ -930,7 +1005,12 @@ class BluetoothRfcommTransport(
             val existing = discoveredMap[mac]
             val isEligiblePhoneOrTablet = iconType != BtDeviceClassIcon.AUDIO
             if (isEligiblePhoneOrTablet || hasUuid || hasMacConnected(mac) || existing?.isBleVerifiedSyncBridge == true) {
-                upsertDiscoveredBtDevice(device, rssi = existing?.rssi ?: -55, forceSupportsUuid = hasUuid)
+                upsertDiscoveredBtDevice(
+                    device = device,
+                    rssi = existing?.rssi ?: -65,
+                    forceSupportsUuid = hasUuid,
+                    hasLiveRssi = existing?.hasLiveRssi == true
+                )
                 if (!hasUuid && isEligiblePhoneOrTablet) {
                     runCatching { device.fetchUuidsWithSdp() }
                 }
@@ -967,6 +1047,7 @@ class BluetoothRfcommTransport(
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_UUID)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

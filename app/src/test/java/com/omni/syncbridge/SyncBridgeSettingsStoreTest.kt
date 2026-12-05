@@ -99,8 +99,8 @@ class SyncBridgeSettingsStoreTest {
     @Test
     fun `host privacy and notification mirroring configs persist`() {
         val store = SyncBridgeSettingsStore(context)
-        // Strict opt-in defaults
-        assertFalse(store.allowHotspotPasswordSharing.value)
+        // Hotspot password sharing enabled by default; notification mirroring remains opt-in
+        assertTrue(store.allowHotspotPasswordSharing.value)
         assertFalse(store.mirrorAllNotifications.value)
         assertFalse(store.dismissedCommsCapabilityNotice.value)
         assertEquals(
@@ -109,6 +109,8 @@ class SyncBridgeSettingsStoreTest {
         )
         assertFalse(store.isNotificationAllowed("com.whatsapp"))
 
+        store.setAllowHotspotPasswordSharing(false)
+        assertFalse(store.allowHotspotPasswordSharing.value)
         store.setAllowHotspotPasswordSharing(true)
         assertTrue(store.allowHotspotPasswordSharing.value)
         store.setDismissedCommsCapabilityNotice(true)

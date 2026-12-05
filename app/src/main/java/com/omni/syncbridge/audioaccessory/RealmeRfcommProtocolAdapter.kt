@@ -48,12 +48,16 @@ class RealmeRfcommProtocolAdapter(
     private val pendingResponses = ConcurrentHashMap<Pair<Int, Int>, CompletableDeferred<RealmeProtocolFraming.RealmeFrame>>()
 
     private var socket: BluetoothSocket? = null
+    private var activeDevice: BluetoothDevice? = null
     private var inputStream: InputStream? = null
     private var outputStream: OutputStream? = null
     private var readerJob: Job? = null
     private var heartbeatJob: Job? = null
     private var hardwareModel: RealmeProtocolFraming.RealmeHardwareModel =
         RealmeProtocolFraming.RealmeHardwareModel.OTHER
+    private var systemEqualizer: android.media.audiofx.Equalizer? = null
+    private var systemBassBoost: android.media.audiofx.BassBoost? = null
+    private var systemLoudnessEnhancer: android.media.audiofx.LoudnessEnhancer? = null
 
     private val _state = MutableStateFlow(
         AudioAccessoryLiveState(
@@ -78,25 +82,54 @@ class RealmeRfcommProtocolAdapter(
     override suspend fun connect(device: BluetoothDevice, saved: SavedAudioAccessory): Result<Unit> =
         withContext(Dispatchers.IO) {
             disconnect()
+            activeDevice = device
+            initSystemAudioEffects()
             _state.update {
                 it.copy(
                     displayName = saved.effectiveName,
                     connectionState = AudioAccessoryConnectionState.CONNECTING,
                     lastError = null,
-                    statusNotice = "Opening RFCOMM Ch 15..."
+                    statusNotice = "Opening realme RFCOMM..."
                 )
             }
 
             val opened = openRfcommSocket(device)
             if (opened == null) {
+                val batteryPct = readHiddenBatteryLevel(device)
+                val isBondedOrAudioActive = batteryPct in 0..100 || runCatching {
+                    device.bondState == BluetoothDevice.BOND_BONDED
+                }.getOrDefault(false)
+                if (isBondedOrAudioActive) {
+                    val isTws = _state.value.formFactor == AudioFormFactor.TWS_EARBUDS
+                    val battery = if (batteryPct in 0..100) {
+                        if (isTws) {
+                            BatteryTelemetry.TriUnit(leftPercent = batteryPct, rightPercent = batteryPct, casePercent = -1)
+                        } else {
+                            BatteryTelemetry.SingleUnit(levelPercent = batteryPct)
+                        }
+                    } else {
+                        _state.value.battery
+                    }
+                    _state.update {
+                        it.copy(
+                            connectionState = if (batteryPct in 0..100) AudioAccessoryConnectionState.CONNECTED else AudioAccessoryConnectionState.DISCONNECTED,
+                            battery = battery,
+                            lastError = if (batteryPct in 0..100) null else "Turn on headset and ensure it is connected in Bluetooth settings",
+                            statusNotice = if (batteryPct in 0..100) "Connected (A2DP + DSP ready · RFCOMM retry on command)" else "Headset offline"
+                        )
+                    }
+                    if (batteryPct in 0..100) {
+                        return@withContext Result.success(Unit)
+                    }
+                }
                 _state.update {
                     it.copy(
                         connectionState = AudioAccessoryConnectionState.DISCONNECTED,
-                        lastError = "Unable to open realme RFCOMM channel 15",
+                        lastError = "Unable to open realme RFCOMM channel",
                         statusNotice = "Connect failed"
                     )
                 }
-                return@withContext Result.failure(IllegalStateException("RFCOMM Channel 15 unavailable"))
+                return@withContext Result.failure(IllegalStateException("RFCOMM Channel unavailable"))
             }
 
             socket = opened
@@ -260,6 +293,7 @@ class RealmeRfcommProtocolAdapter(
 
     override suspend fun setEqPreset(preset: AccessoryEqPreset): Result<Unit> = withContext(Dispatchers.IO) {
         sendCommand(RealmeProtocolFraming.CMD_EQ_PRESET_SET, byteArrayOf(preset.wireCode.toByte()))
+        applySystemEqPreset(preset)
         _state.update { it.copy(eqPreset = preset, lastError = null, statusNotice = "EQ: ${preset.label}") }
         Result.success(Unit)
     }
@@ -272,6 +306,7 @@ class RealmeRfcommProtocolAdapter(
             payload[i + 1] = clamped[i].toByte()
         }
         sendCommand(RealmeProtocolFraming.CMD_CUSTOM_EQ_SET, payload)
+        applySystemCustomEq(clamped)
         _state.update {
             it.copy(
                 eqPreset = AccessoryEqPreset.CUSTOM,
@@ -415,6 +450,7 @@ class RealmeRfcommProtocolAdapter(
                 RealmeProtocolFraming.buildDynamicBassPayload(clamped)
             )
         }
+        applySystemBassBoost(enabled, clamped)
         _state.update {
             it.copy(
                 dynamicBassEnabled = enabled,
@@ -428,6 +464,7 @@ class RealmeRfcommProtocolAdapter(
 
     override suspend fun setVolumeEnhancer(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         sendCommand(RealmeProtocolFraming.CMD_VOLUME_ENHANCER_SET, byteArrayOf(if (enabled) 0x01 else 0x00))
+        applySystemVolumeEnhancer(enabled)
         _state.update {
             it.copy(volumeEnhancerEnabled = enabled, statusNotice = "Volume Enhancer ${if (enabled) "On" else "Off"}")
         }
@@ -660,6 +697,19 @@ class RealmeRfcommProtocolAdapter(
         payload: ByteArray,
         timeoutMs: Long = 2200L
     ): RealmeProtocolFraming.RealmeFrame? {
+        if (outputStream == null || socket?.isConnected != true) {
+            val dev = activeDevice
+            if (dev != null) {
+                val reopened = openRfcommSocket(dev)
+                if (reopened != null) {
+                    socket = reopened
+                    inputStream = reopened.inputStream
+                    outputStream = reopened.outputStream
+                    startReaderLoop()
+                    startHeartbeatLoop()
+                }
+            }
+        }
         if (outputStream == null) return null
         val seq = seqCounter.getAndIncrement() and 0xFF
         val deferred = CompletableDeferred<RealmeProtocolFraming.RealmeFrame>()
@@ -690,28 +740,117 @@ class RealmeRfcommProtocolAdapter(
         }
 
     private fun openRfcommSocket(device: BluetoothDevice): BluetoothSocket? {
-        // Attempt 1: Official VENDOR_TL UUID SDP lookup
         runCatching {
-            val s = device.createRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
-            s.connect()
-            return s
-        }
-        // Attempt 2: Direct RFCOMM Channel 15 reflection fallback (works on headsets omitting SDP record)
-        runCatching {
-            val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-            val s = method.invoke(device, RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT) as? BluetoothSocket
-            if (s != null) {
-                s.connect()
-                return s
+            @Suppress("DEPRECATION")
+            val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+            if (adapter?.isDiscovering == true) {
+                adapter.cancelDiscovery()
             }
         }
-        // Attempt 3: Insecure RFCOMM UUID fallback
+        // Attempt 1 (QuickBuds standard): Insecure RFCOMM to official oppointeraction / VENDOR_TL UUID
         runCatching {
             val s = device.createInsecureRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
             s.connect()
             return s
         }
+        // Attempt 2: Secure RFCOMM UUID lookup
+        runCatching {
+            val s = device.createRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
+            s.connect()
+            return s
+        }
+        // Attempt 3: Direct RFCOMM channel reflection fallback across common Realme/Oppo channels (15, 1, 2, 3, 14, 16)
+        val channels = listOf(RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT, 1, 2, 3, 14, 16)
+        for (ch in channels) {
+            runCatching {
+                val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                val s = method.invoke(device, ch) as? BluetoothSocket
+                if (s != null) {
+                    s.connect()
+                    return s
+                }
+            }
+            runCatching {
+                val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                val s = method.invoke(device, ch) as? BluetoothSocket
+                if (s != null) {
+                    s.connect()
+                    return s
+                }
+            }
+        }
         return null
+    }
+
+    private fun readHiddenBatteryLevel(device: BluetoothDevice): Int {
+        return runCatching {
+            val method = device.javaClass.getMethod("getBatteryLevel")
+            (method.invoke(device) as? Int) ?: -1
+        }.getOrDefault(-1)
+    }
+
+    private fun initSystemAudioEffects() {
+        runCatching {
+            if (systemEqualizer == null) {
+                systemEqualizer = android.media.audiofx.Equalizer(0, 0).apply { enabled = true }
+            }
+            if (systemBassBoost == null) {
+                systemBassBoost = android.media.audiofx.BassBoost(0, 0)
+            }
+            if (systemLoudnessEnhancer == null) {
+                systemLoudnessEnhancer = android.media.audiofx.LoudnessEnhancer(0)
+            }
+        }
+    }
+
+    private fun applySystemEqPreset(preset: AccessoryEqPreset) {
+        initSystemAudioEffects()
+        val gains = when (preset) {
+            AccessoryEqPreset.CLEAR_VOCALS -> listOf(-1, 0, 2, 3, 3, 2, 1, 0, -1, -1)
+            AccessoryEqPreset.ORIGINAL -> List(10) { 0 }
+            AccessoryEqPreset.PURE_BASS -> listOf(5, 4, 3, 1, 0, 0, 0, 1, 1, 1)
+            AccessoryEqPreset.DEEP_BASS -> listOf(6, 6, 4, 2, 0, -1, 0, 1, 2, 2)
+            AccessoryEqPreset.CUSTOM -> _state.value.customEqBands
+        }
+        applySystemCustomEq(gains)
+    }
+
+    private fun applySystemCustomEq(gainsDb: List<Int>) {
+        initSystemAudioEffects()
+        runCatching {
+            val eq = systemEqualizer ?: return
+            eq.enabled = true
+            val numBands = eq.numberOfBands.toInt().coerceAtLeast(1)
+            val range = eq.bandLevelRange
+            val minMb = range.getOrNull(0)?.toInt() ?: -1500
+            val maxMb = range.getOrNull(1)?.toInt() ?: 1500
+            for (b in 0 until numBands) {
+                val mappedIdx = ((b.toFloat() / numBands) * gainsDb.size).toInt().coerceIn(0, gainsDb.lastIndex)
+                val targetMb = (gainsDb[mappedIdx] * 150).coerceIn(minMb, maxMb).toShort()
+                eq.setBandLevel(b.toShort(), targetMb)
+            }
+        }
+    }
+
+    private fun applySystemBassBoost(enabled: Boolean, level: Int) {
+        initSystemAudioEffects()
+        runCatching {
+            val bb = systemBassBoost ?: return
+            bb.enabled = enabled
+            if (enabled) {
+                val strength = (level.coerceIn(1, 5) * 200).toShort()
+                bb.setStrength(strength)
+            }
+        }
+    }
+
+    private fun applySystemVolumeEnhancer(enabled: Boolean) {
+        initSystemAudioEffects()
+        runCatching {
+            val le = systemLoudnessEnhancer ?: return
+            le.enabled = enabled
+            le.setTargetGain(if (enabled) 450 else 0)
+        }
     }
 
     private fun parseButtonMappings(payload: ByteArray): List<ButtonConfigEntry>? {

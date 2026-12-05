@@ -21,7 +21,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CameraAlt
@@ -87,7 +89,9 @@ fun QrPairingModal(
     selectedRole: TopologyMode = localPayload.topologyMode
 ) {
     val context = LocalContext.current
-    val isReceiverScannerMode = selectedRole == TopologyMode.RECEIVER
+    var isScannerMode by remember(selectedRole) {
+        mutableStateOf(selectedRole == TopologyMode.RECEIVER)
+    }
     var permissionDenied by remember { mutableStateOf(false) }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
 
@@ -125,8 +129,9 @@ fun QrPairingModal(
         }
     }
 
-    LaunchedEffect(isReceiverScannerMode, initialTransportMode) {
-        if (!isReceiverScannerMode) {
+    LaunchedEffect(isScannerMode, initialTransportMode) {
+        if (!isScannerMode) {
+            onStopCameraScan()
             if (initialTransportMode == QrTransportMode.WIFI) {
                 onPrepareWifiDirectQrGroup()
             }
@@ -171,7 +176,7 @@ fun QrPairingModal(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -192,7 +197,7 @@ fun QrPairingModal(
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
-                        val titlePrefix = if (isReceiverScannerMode) "Scan" else "Host"
+                        val titlePrefix = if (isScannerMode) "Scan" else "Show"
                         val transportTitle = if (initialTransportMode == QrTransportMode.BLUETOOTH) "Bluetooth QR" else "Wi-Fi QR"
                         Text(
                             text = "$titlePrefix $transportTitle",
@@ -218,7 +223,64 @@ fun QrPairingModal(
                     }
                 }
 
-                if (!isReceiverScannerMode) {
+                // Segmented Show QR | Scan QR switcher so either phone can show or scan
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val showSelected = !isScannerMode
+                        Surface(
+                            onClick = { isScannerMode = false },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (showSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .testTag("qr_tab_show_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "Show My QR",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (showSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                        val scanSelected = isScannerMode
+                        Surface(
+                            onClick = { isScannerMode = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (scanSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .testTag("qr_tab_scan_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "Scan Peer QR",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (scanSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!isScannerMode) {
                     ShowMinimalQrTabContent(
                         localPayload = effectivePayload,
                         qrBitmap = qrBitmap

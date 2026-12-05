@@ -579,7 +579,8 @@ fun OverviewScreen(
             item {
                 val webDropUrl = uiState.fileExplorer.webDropUrl
                 val ftpState = uiState.clipboardQuickShare.ftpServerState
-                val isDropReady = !webDropUrl.isNullOrBlank() || ftpState.isRunning
+                val hasActiveSharedFiles = uiState.clipboardQuickShare.hostedQuickShareItems.isNotEmpty()
+                val isDropReady = (hasActiveSharedFiles && !webDropUrl.isNullOrBlank()) || ftpState.isRunning
                 ElevatedCard(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.elevatedCardColors(
@@ -602,7 +603,8 @@ fun OverviewScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Wifi,
@@ -611,24 +613,25 @@ fun OverviewScreen(
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
-                                    text = "Quick Drop (Web & FTP · No App Needed)",
+                                    text = "Quick Drop",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Spacer(modifier = Modifier.width(8.dp))
                             FilledTonalButton(
                                 onClick = {
                                     onEnableQuickDropWebAndFtp()
                                     onTriggerHotspotWake()
                                 },
                                 shape = RoundedCornerShape(999.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                 modifier = Modifier.testTag("quick_drop_open_button")
                             ) {
                                 Text(
-                                    text = if (isDropReady) "Share / QR" else "Start Drop",
+                                    text = if (isDropReady) "Share / QR" else "Select Files",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -637,7 +640,7 @@ fun OverviewScreen(
                             }
                         }
 
-                        if (!webDropUrl.isNullOrBlank()) {
+                        if (isDropReady) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -647,15 +650,17 @@ fun OverviewScreen(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text(
-                                        text = "Web Browser Drop: $webDropUrl",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    if (hasActiveSharedFiles && !webDropUrl.isNullOrBlank()) {
+                                        Text(
+                                            text = "Web Browser Drop: $webDropUrl",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     if (ftpState.isRunning && ftpState.ftpUrl.isNotBlank()) {
                                         Text(
                                             text = "FTP Explorer: ${ftpState.ftpUrl}",
@@ -1082,6 +1087,7 @@ private fun MergedPeerDeviceCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Surface(
+                        modifier = Modifier.weight(1f, fill = false),
                         shape = RoundedCornerShape(999.dp),
                         color = if (isConnected) {
                             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)

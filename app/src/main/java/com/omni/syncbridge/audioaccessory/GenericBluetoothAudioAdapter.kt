@@ -50,6 +50,9 @@ class GenericBluetoothAudioAdapter(
     private var headsetProxy: BluetoothHeadset? = null
     private var targetDevice: BluetoothDevice? = null
     private var pollJob: Job? = null
+    private var systemEqualizer: android.media.audiofx.Equalizer? = null
+    private var systemBassBoost: android.media.audiofx.BassBoost? = null
+    private var systemLoudnessEnhancer: android.media.audiofx.LoudnessEnhancer? = null
 
     private val _state = MutableStateFlow(
         AudioAccessoryLiveState(
@@ -59,7 +62,12 @@ class GenericBluetoothAudioAdapter(
             adapterLabel = displayLabel,
             brand = AudioAccessoryBrand.GENERIC,
             formFactor = BluetoothAudioDetector.inferFormFactor(null, initialDisplayName),
-            capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH
+            capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH.copy(
+                supportsEqPresets = true,
+                supportsCustom10BandEq = true,
+                supportsDynamicBass = true,
+                supportsVolumeEnhancer = true
+            )
         )
     )
     override val state: StateFlow<AudioAccessoryLiveState> = _state.asStateFlow()
@@ -87,6 +95,7 @@ class GenericBluetoothAudioAdapter(
     override suspend fun connect(device: BluetoothDevice, saved: SavedAudioAccessory): Result<Unit> =
         withContext(Dispatchers.IO) {
             targetDevice = device
+            initSystemAudioEffects()
             _state.update {
                 it.copy(
                     displayName = saved.effectiveName,
@@ -115,6 +124,71 @@ class GenericBluetoothAudioAdapter(
             startBatteryPollLoop()
             Result.success(Unit)
         }
+
+    override suspend fun setEqPreset(preset: AccessoryEqPreset): Result<Unit> = withContext(Dispatchers.IO) {
+        initSystemAudioEffects()
+        val gains = when (preset) {
+            AccessoryEqPreset.CLEAR_VOCALS -> listOf(-1, 0, 2, 3, 3, 2, 1, 0, -1, -1)
+            AccessoryEqPreset.ORIGINAL -> List(10) { 0 }
+            AccessoryEqPreset.PURE_BASS -> listOf(5, 4, 3, 1, 0, 0, 0, 1, 1, 1)
+            AccessoryEqPreset.DEEP_BASS -> listOf(6, 6, 4, 2, 0, -1, 0, 1, 2, 2)
+            AccessoryEqPreset.CUSTOM -> _state.value.customEqBands
+        }
+        setCustomEq10Band(gains)
+        _state.update { it.copy(eqPreset = preset, statusNotice = "EQ: ${preset.label}") }
+        Result.success(Unit)
+    }
+
+    override suspend fun setCustomEq10Band(gainsDb: List<Int>): Result<Unit> = withContext(Dispatchers.IO) {
+        initSystemAudioEffects()
+        val clamped = (0 until 10).map { idx -> (gainsDb.getOrNull(idx) ?: 0).coerceIn(-6, 6) }
+        runCatching {
+            val eq = systemEqualizer ?: return@runCatching
+            eq.enabled = true
+            val numBands = eq.numberOfBands.toInt().coerceAtLeast(1)
+            val range = eq.bandLevelRange
+            val minMb = range.getOrNull(0)?.toInt() ?: -1500
+            val maxMb = range.getOrNull(1)?.toInt() ?: 1500
+            for (b in 0 until numBands) {
+                val mappedIdx = ((b.toFloat() / numBands) * clamped.size).toInt().coerceIn(0, clamped.lastIndex)
+                val targetMb = (clamped[mappedIdx] * 150).coerceIn(minMb, maxMb).toShort()
+                eq.setBandLevel(b.toShort(), targetMb)
+            }
+        }
+        _state.update { it.copy(eqPreset = AccessoryEqPreset.CUSTOM, customEqBands = clamped, statusNotice = "10-Band EQ applied") }
+        Result.success(Unit)
+    }
+
+    override suspend fun setDynamicBass(enabled: Boolean, level: Int): Result<Unit> = withContext(Dispatchers.IO) {
+        initSystemAudioEffects()
+        val clamped = level.coerceIn(1, 5)
+        runCatching {
+            val bb = systemBassBoost ?: return@runCatching
+            bb.enabled = enabled
+            if (enabled) bb.setStrength((clamped * 200).toShort())
+        }
+        _state.update { it.copy(dynamicBassEnabled = enabled, dynamicBassLevel = clamped, statusNotice = if (enabled) "Dynamic Bass Lv.$clamped" else "Dynamic Bass Off") }
+        Result.success(Unit)
+    }
+
+    override suspend fun setVolumeEnhancer(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        initSystemAudioEffects()
+        runCatching {
+            val le = systemLoudnessEnhancer ?: return@runCatching
+            le.enabled = enabled
+            le.setTargetGain(if (enabled) 450 else 0)
+        }
+        _state.update { it.copy(volumeEnhancerEnabled = enabled, statusNotice = "Volume Enhancer ${if (enabled) "On" else "Off"}") }
+        Result.success(Unit)
+    }
+
+    private fun initSystemAudioEffects() {
+        runCatching {
+            if (systemEqualizer == null) systemEqualizer = android.media.audiofx.Equalizer(0, 0).apply { enabled = true }
+            if (systemBassBoost == null) systemBassBoost = android.media.audiofx.BassBoost(0, 0)
+            if (systemLoudnessEnhancer == null) systemLoudnessEnhancer = android.media.audiofx.LoudnessEnhancer(0)
+        }
+    }
 
     override suspend fun disconnect() {
         pollJob?.cancel()

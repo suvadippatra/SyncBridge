@@ -317,8 +317,44 @@ fun AudioAccessoryWorkspaceScreen(
                 }
             }
 
-            // Noise Control Card (only rendered on hardware supporting ANC)
-            if (caps.supportsAnc) {
+            if (!isConnected) {
+                item {
+                    ElevatedCard(
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("accessory_disconnected_gate_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.BluetoothConnected,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text(
+                                text = "Connect to configure hardware controls",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "ANC, Equalizer, Multipoint, and button controls unlock automatically once the headset is connected.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Noise Control Card (only rendered when connected and hardware supports ANC)
+            if (isConnected && caps.supportsAnc) {
                 item {
                     ElevatedCard(
                         shape = RoundedCornerShape(22.dp),
@@ -372,8 +408,8 @@ fun AudioAccessoryWorkspaceScreen(
             }
 
             // Equalizer + Sound Effects Card
-            if (caps.supportsEqPresets || caps.supportsCustom10BandEq || caps.supportsSpatialAudio ||
-                caps.supportsDynamicBass || caps.supportsVolumeEnhancer
+            if (isConnected && (caps.supportsEqPresets || caps.supportsCustom10BandEq || caps.supportsSpatialAudio ||
+                caps.supportsDynamicBass || caps.supportsVolumeEnhancer)
             ) {
                 item {
                     AudioAccessoryEqualizerCard(
@@ -388,7 +424,7 @@ fun AudioAccessoryWorkspaceScreen(
             }
 
             // Multipoint Dual-Device Card
-            if (caps.supportsMultipointTable) {
+            if (isConnected && caps.supportsMultipointTable) {
                 item {
                     MultipointDualDeviceCard(
                         dualEnabled = liveState.dualConnectionEnabled,
@@ -403,7 +439,7 @@ fun AudioAccessoryWorkspaceScreen(
             }
 
             // Controls & Gestures Card
-            if (caps.supportsButtonRemap || caps.supportsTouchRemap || caps.supportsDualTouchHold) {
+            if (isConnected && (caps.supportsButtonRemap || caps.supportsTouchRemap || caps.supportsDualTouchHold)) {
                 item {
                     AudioAccessoryGesturesCard(
                         liveState = liveState,
@@ -414,8 +450,8 @@ fun AudioAccessoryWorkspaceScreen(
             }
 
             // Utilities Card (Game Mode, Auto-Answer, In-Ear Detection, Find My Phone, Fit Test, Find Earbuds)
-            if (caps.supportsGameMode || caps.supportsAutoAnswer || caps.supportsInEarDetection ||
-                caps.supportsFindMyPhone || caps.supportsFitTest || caps.supportsFindEarbuds
+            if (isConnected && (caps.supportsGameMode || caps.supportsAutoAnswer || caps.supportsInEarDetection ||
+                caps.supportsFindMyPhone || caps.supportsFitTest || caps.supportsFindEarbuds)
             ) {
                 item {
                     ElevatedCard(
@@ -518,7 +554,7 @@ fun AudioAccessoryWorkspaceScreen(
             }
 
             // Generic Bluetooth Fallback Actions
-            if (!caps.supportsAnc && !caps.supportsEqPresets && !caps.supportsMultipointTable) {
+            if (isConnected) {
                 item {
                     ElevatedCard(
                         shape = RoundedCornerShape(22.dp),

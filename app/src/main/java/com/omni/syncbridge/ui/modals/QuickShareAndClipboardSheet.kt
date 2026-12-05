@@ -127,7 +127,10 @@ fun QuickShareAndClipboardSheet(
         }
     }
 
+    val hasSelectedFiles = state.hostedQuickShareItems.isNotEmpty()
+
     val activeQrUrl = remember(
+        hasSelectedFiles,
         state.activeShareUrl,
         webDropUrl,
         state.ftpServerState.isRunning,
@@ -137,9 +140,9 @@ fun QuickShareAndClipboardSheet(
         when {
             showFtpQrInsteadOfHttp && state.ftpServerState.isRunning && state.ftpServerState.ftpUrl.isNotBlank() ->
                 state.ftpServerState.ftpUrl
-            state.activeShareUrl.isNotBlank() ->
+            hasSelectedFiles && state.activeShareUrl.isNotBlank() ->
                 state.activeShareUrl
-            !webDropUrl.isNullOrBlank() ->
+            hasSelectedFiles && !webDropUrl.isNullOrBlank() ->
                 webDropUrl
             state.ftpServerState.isRunning && state.ftpServerState.ftpUrl.isNotBlank() ->
                 state.ftpServerState.ftpUrl
@@ -167,10 +170,10 @@ fun QuickShareAndClipboardSheet(
             modifier = Modifier
                 .padding(16.dp)
                 .fillMaxWidth()
-                .widthIn(max = 460.dp)
-                .heightIn(max = 680.dp)
+                .widthIn(max = 430.dp)
+                .heightIn(max = 660.dp)
                 .testTag("quick_share_clipboard_sheet"),
-            shape = RoundedCornerShape(24.dp),
+            shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp
         ) {
@@ -178,9 +181,9 @@ fun QuickShareAndClipboardSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Header Row
+                // Minimalist Header Row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -197,7 +200,7 @@ fun QuickShareAndClipboardSheet(
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "Quick Share & Hub",
+                            text = "Quick Share",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -208,18 +211,20 @@ fun QuickShareAndClipboardSheet(
                             color = if (hasConnectedPeers) {
                                 MaterialTheme.colorScheme.secondaryContainer
                             } else {
-                                MaterialTheme.colorScheme.tertiaryContainer
+                                MaterialTheme.colorScheme.surfaceContainerHighest
                             }
                         ) {
                             Text(
-                                text = if (hasConnectedPeers) "Peer Linked" else "Standalone Ready",
+                                text = if (hasConnectedPeers) "Linked" else "Direct",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = if (hasConnectedPeers) {
                                     MaterialTheme.colorScheme.onSecondaryContainer
                                 } else {
-                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                    MaterialTheme.colorScheme.onSurfaceVariant
                                 },
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
@@ -238,43 +243,49 @@ fun QuickShareAndClipboardSheet(
                 }
 
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 8.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 6.dp)
                 ) {
-                    // 1. Local HTTP & Embedded FTP Server Card (Works with or without paired device)
+                    // Unified Minimalist File-First Share Card
                     item {
                         ElevatedCard(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp)
+                            shape = RoundedCornerShape(20.dp)
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                // Step 1: Select Files First
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Wifi,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Wi-Fi HTTP & FTP Server",
+                                            text = if (hasSelectedFiles) {
+                                                "${state.hostedQuickShareItems.size} file(s) ready"
+                                            } else {
+                                                "1. Select Files"
+                                            },
                                             style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
+                                            fontWeight = FontWeight.Bold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        if (hasSelectedFiles) {
+                                            Text(
+                                                text = state.hostedQuickShareItems.joinToString(", ") { it.fileName },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                     Spacer(Modifier.width(8.dp))
                                     Button(
@@ -290,20 +301,85 @@ fun QuickShareAndClipboardSheet(
                                         )
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            text = "Select Files",
+                                            text = if (hasSelectedFiles) "Change Files" else "Select Files",
                                             maxLines = 1,
                                             softWrap = false
                                         )
                                     }
                                 }
 
-                                // Embedded FTP Server Toggle Bar
+                                // Step 2: Choose Sharing Method (Bluetooth Push | App-to-App | Optional FTP)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            if (hostedUris.isNotEmpty()) {
+                                                onShareViaBluetoothOpp(hostedUris)
+                                            } else {
+                                                btOppFilePicker.launch(arrayOf("*/*"))
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("quick_share_bt_opp_button"),
+                                        shape = RoundedCornerShape(14.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Bluetooth,
+                                            contentDescription = "Bluetooth Push",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "Bluetooth",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (hostedUris.isNotEmpty() || manualClipInput.isNotBlank()) {
+                                                onShareViaSystemApp(
+                                                    hostedUris,
+                                                    manualClipInput.takeIf { it.isNotBlank() }
+                                                )
+                                            } else {
+                                                systemAppFilePicker.launch(arrayOf("*/*"))
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("quick_share_system_app_button"),
+                                        shape = RoundedCornerShape(14.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.IosShare,
+                                            contentDescription = "App-to-App Share",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "More Apps",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+
+                                // Optional FTP Folder Host (Off by default unless explicitly started)
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     color = if (state.ftpServerState.isRunning) {
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
                                     } else {
-                                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
+                                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f)
                                     },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -329,36 +405,24 @@ fun QuickShareAndClipboardSheet(
                                                 },
                                                 modifier = Modifier.size(18.dp)
                                             )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = if (state.ftpServerState.isRunning) {
-                                                        state.ftpServerState.ftpUrl
-                                                    } else {
-                                                        "FTP Server (Port ${state.ftpServerState.listenPort})"
-                                                    },
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    fontFamily = if (state.ftpServerState.isRunning) {
-                                                        FontFamily.Monospace
-                                                    } else {
-                                                        FontFamily.Default
-                                                    },
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = if (state.ftpServerState.isRunning) {
-                                                        "Anonymous LAN/Hotspot browse & upload"
-                                                    } else {
-                                                        "Share folder over Wi-Fi/Hotspot without app"
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
+                                            Text(
+                                                text = if (state.ftpServerState.isRunning) {
+                                                    state.ftpServerState.ftpUrl
+                                                } else {
+                                                    "Web / FTP Folder Host (Port ${state.ftpServerState.listenPort})"
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontFamily = if (state.ftpServerState.isRunning) {
+                                                    FontFamily.Monospace
+                                                } else {
+                                                    FontFamily.Default
+                                                },
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
+                                        Spacer(Modifier.width(8.dp))
                                         FilledTonalButton(
                                             onClick = {
                                                 val turningOn = !state.ftpServerState.isRunning
@@ -370,7 +434,7 @@ fun QuickShareAndClipboardSheet(
                                             modifier = Modifier.testTag("quick_share_ftp_toggle_button")
                                         ) {
                                             Text(
-                                                text = if (state.ftpServerState.isRunning) "Stop FTP" else "Start FTP",
+                                                text = if (state.ftpServerState.isRunning) "Stop FTP" else "Host FTP",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
@@ -380,7 +444,7 @@ fun QuickShareAndClipboardSheet(
                                     }
                                 }
 
-                                // Active QR & URL Display (either HTTP Quick Share or FTP Server)
+                                // Active QR & URL Display (shown ONLY after files are selected or FTP is explicitly started)
                                 if (activeQrUrl.isNotBlank()) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -392,7 +456,7 @@ fun QuickShareAndClipboardSheet(
                                                 bitmap = qrBitmap.asImageBitmap(),
                                                 contentDescription = "Quick Share Download QR",
                                                 modifier = Modifier
-                                                    .size(114.dp)
+                                                    .size(104.dp)
                                                     .clip(RoundedCornerShape(12.dp))
                                                     .background(Color.White)
                                                     .padding(6.dp)
@@ -414,9 +478,9 @@ fun QuickShareAndClipboardSheet(
                                                 )
                                                 Text(
                                                     text = if (activeQrUrl.startsWith("ftp://")) {
-                                                        "FTP Server Endpoint"
+                                                        "FTP Endpoint"
                                                     } else {
-                                                        "HTTP Direct Download"
+                                                        "Web Direct Download"
                                                     },
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.Bold,
@@ -430,25 +494,6 @@ fun QuickShareAndClipboardSheet(
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-                                            state.hostedQuickShareItems.take(3).forEach { hosted ->
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Verified,
-                                                        contentDescription = "SHA-256 Verified",
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(14.dp)
-                                                    )
-                                                    Text(
-                                                        text = "${hosted.fileName} · ${hosted.sha256Hex.take(8)}",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
                                             Row(
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 verticalAlignment = Alignment.CenterVertically
@@ -468,100 +513,16 @@ fun QuickShareAndClipboardSheet(
                                                     Spacer(Modifier.width(4.dp))
                                                     Text("Copy Link", maxLines = 1, softWrap = false)
                                                 }
-                                                if (state.hostedQuickShareItems.isNotEmpty()) {
+                                                if (hasSelectedFiles) {
                                                     TextButton(
                                                         onClick = onClearHostedQuickShare,
                                                         contentPadding = PaddingValues(0.dp)
                                                     ) {
-                                                        Text("Stop HTTP", maxLines = 1, softWrap = false)
+                                                        Text("Clear Files", maxLines = 1, softWrap = false)
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. Connectionless Direct Bluetooth & App-to-App Share Card
-                    item {
-                        ElevatedCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text(
-                                    text = "Direct Connectionless Share",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    FilledTonalButton(
-                                        onClick = {
-                                            if (hostedUris.isNotEmpty()) {
-                                                onShareViaBluetoothOpp(hostedUris)
-                                            } else {
-                                                btOppFilePicker.launch(arrayOf("*/*"))
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("quick_share_bt_opp_button"),
-                                        shape = RoundedCornerShape(12.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Bluetooth,
-                                            contentDescription = "Bluetooth Push",
-                                            modifier = Modifier.size(17.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = "Bluetooth Push",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-
-                                    OutlinedButton(
-                                        onClick = {
-                                            if (hostedUris.isNotEmpty() || manualClipInput.isNotBlank()) {
-                                                onShareViaSystemApp(
-                                                    hostedUris,
-                                                    manualClipInput.takeIf { it.isNotBlank() }
-                                                )
-                                            } else {
-                                                systemAppFilePicker.launch(arrayOf("*/*"))
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("quick_share_system_app_button"),
-                                        shape = RoundedCornerShape(12.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.IosShare,
-                                            contentDescription = "App-to-App Share",
-                                            modifier = Modifier.size(17.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = "App-to-App",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
                                     }
                                 }
                             }
