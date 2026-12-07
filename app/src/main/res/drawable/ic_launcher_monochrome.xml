@@ -4,10 +4,11 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Android 13+ Material You Themed Icon monochrome silhouette (0.95x scaled around center pivot) -->
+    <!-- Android 13+ Material You Themed Icon monochrome silhouette (0.95x scaled, -45 deg horizontal bridge) -->
     <group
         android:pivotX="54"
         android:pivotY="54"
+        android:rotation="-45"
         android:scaleX="0.95"
         android:scaleY="0.95">
         <!-- Upper-left interlocking device link arc -->

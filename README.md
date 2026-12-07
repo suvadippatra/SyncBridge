@@ -1,50 +1,52 @@
 # SyncBridge
 
 [![ARM64 build](https://img.shields.io/github/actions/workflow/status/suvadippatra/SyncBridge/build-apk.yml?label=ARM64%20build)](https://github.com/suvadippatra/SyncBridge/actions/workflows/build-apk.yml)
-
 [![minSdk 26](https://img.shields.io/badge/minSdk-26%20(Android%208.0)-blue.svg)](https://developer.android.com/about/versions/oreo)
-
 [![targetSdk 36](https://img.shields.io/badge/targetSdk-36%20(Android%2016)-green.svg)](https://developer.android.com)
-
 [![Architecture](https://img.shields.io/badge/Architecture-Clean%20P2P%20%7C%20Zero%20Cloud-orange.svg)](#build--architecture)
 
-SyncBridge is a high-performance, private peer-to-peer device bridge for Android. It seamlessly unites phone calls, SMS conversations, notification mirroring, multi-speaker synchronized audio/video playback, and remote file browsing across phones, tablets, and companion devices over local **Wi-Fi Direct**, **Local Hotspot**, **Bluetooth RFCOMM**, and **LAN**—with **zero cloud servers** and **zero internet dependency**.
+SyncBridge is a private, high-performance peer-to-peer device bridge for Android. It unites phone calls, SMS/OTP sync, voice announcements, notification mirroring, synchronized multi-speaker media playback, Bluetooth audio accessory controls, remote screen streaming, and file sharing across phones, tablets, and companion devices over **Bluetooth RFCOMM**, **BLE**, **Wi-Fi Direct**, **Local Hotspot**, **LAN/mDNS**, and **Offline Mesh**—with **zero cloud servers** and **zero internet dependency**.
 
 ---
 
 ## Key Features
 
-### 1. Universal Android Compatibility (Android 8.0 Oreo to Android 15+)
-- **Auto-Adapting Capability Matrix:** Automatically detects host and receiver OS capabilities upon connection.
-- **Android 8.0/8.1 (`minSdk = 26`) Support:** Full backward compatibility using `ITelecomService` reflection fallbacks for call termination, legacy notification channels, and core library desugaring.
-- **Android 14–16 Ready:** Compliant with single-use `MediaProjection` token lifecycles, runtime foreground service types (`connectedDevice`, `mediaPlayback`, `phoneCall`, `microphone`), and strict export rules.
+### 1. Multi-Transport P2P Engine & Persistent Background Sync
+- **Smart On-Demand Transport Escalation:** Stays strictly on Bluetooth RFCOMM when Bluetooth is selected, automatically escalating to high-bandwidth Wi-Fi Direct or LAN TCP only when heavy transfers (files, cinema streaming, or screen cast) require it.
+- **Mutual QR Pairing & Nearby Discovery:** Fast offline ZXing QR code pairing with symmetric handshake confirmation so both host and receiver verify and save each other reliably, alongside BLE role beacons and LAN mDNS discovery.
+- **Background Foreground Service & Auto-Heal:** Persistent `HybridTransportService` keeps connections alive in the background with watchdog recovery (`TransportWatchdogHealer`) and strict `bindProcessToNetwork(null)` cleanup on Wi-Fi teardown.
+- **Offline Mesh & Internet Sharing:** Supports Wi-Fi Aware (NAN) and BLE L2CAP mesh relays plus local companion internet proxy/VPN sharing.
 
-### 2. Super Battery & Thermal Optimization Engine (3-Tier Power Management)
-- **Active Tier (5s Heartbeat):** High-speed Wi-Fi Direct and Bluetooth active for instant streaming and file browsing.
-- **Standby Tier (5m Idle):** Automatically steps down high-power Wi-Fi radios while keeping Bluetooth RFCOMM connected.
-- **Connected (Eco) Tier (30m Idle or Battery < 20%):** Throttles heartbeat from 5s to 45s with Bluetooth blocking read active, allowing instant wake-ups (< 400ms) on incoming calls or manual taps.
-- **Strict Process Unbind:** Guaranteed `bindProcessToNetwork(null)` on all Wi-Fi teardown paths to prevent stranding cellular internet.
+### 2. 3-Tier Battery & Thermal Power Management
+- **Active Tier (5s Heartbeat):** Full-speed link ready for instant media streaming, screen cast, and file browsing.
+- **Standby Tier (5m Idle):** Steps down high-power Wi-Fi radios while maintaining an instant Bluetooth RFCOMM control link.
+- **Connected Eco Tier (30m Idle or Battery < 20%):** Throttles heartbeats to 45s while keeping blocking reads active for sub-400ms wake-ups on incoming calls, SMS, or manual actions.
 
-### 3. 2-Tier Cinema Watch Party & Multi-Speaker Studio
-- **Microsecond Clock Synchronization:** NTP 5-ping round-trip clock offset measurement and master speaker lead-delay adjustments.
-- **2-Tier Smooth Drift Correction:**
-  - *Zone 1 (< 25ms drift):* Pristine playback with zero intervention.
-  - *Zone 2 (25ms–150ms drift):* Pitch-preserving smooth playback speed nudge (`1.03f` / `0.97f`) via Media3 without audio stutter.
-  - *Zone 3 (> 150ms drift):* Hard seek synchronization lock.
-- **Immediate Drift Reset:** Automatically restores `PlaybackParameters(1.0f)` on pause and stop.
+### 3. Comms Hub, Dual-Persona Dialer & Voice Announcements
+- **Full Dialer & Call Handoff:** Responsive T9 keypad, live contact search, call log sync, explicit dual-SIM slot selection, and floating/overlay in-call controls.
+- **Smart SMS & OTP Extraction:** Real-time SMS/MMS conversations with automatic OTP detection and one-tap clipboard copy.
+- **Caller ID & SMS-to-Voice Announcements:** Optional hands-free spoken Caller ID on receiver devices and host-connected audio accessories, plus automatic SMS-to-voice read-aloud (`VoiceAnnouncementEngine`).
+- **Per-App Notification Filtering:** Mirror only chosen apps with clean formatting and live filter search.
 
-### 4. Zero Cross-Talk Per-Peer Isolated Workspaces
-- **Isolated Data Store:** Notifications, call logs, SMS threads, and directories are strictly partitioned by `peerId`.
-- **SIM-Less Tablet Gating:** Seamlessly disables cellular call and SMS controls when connected to SIM-less tablets, falling back to persistent saved peer profiles when offline.
+### 4. Cinema Watch Party, Multi-Speaker Studio & Bluetooth Accessories
+- **Microsecond Clock Sync & 2-Tier Drift Correction:** NTP-style round-trip clock alignment with pitch-preserving smooth playback nudging (`25ms–150ms`) and hard-lock correction (`>150ms`) via Media3.
+- **Live Audio & Spatial Studio:** Multi-speaker group playback, live microphone/system audio capture, spatial audio mixing, and Walkie-Talkie mode.
+- **Bluetooth Audio Accessory Bridge:** Live connection tracking, battery readout, and non-blocking hardware accessory controls (including Realme RFCOMM protocol framing and generic Bluetooth audio profiles) that clear immediately upon disconnect and honestly report unsupported features.
 
-### 5. Bank-Grade Security & Privacy Guard
-- **Automatic Banking Protection:** `BankingAppPauseGuard` detects when Google Pay, PhonePe, Paytm, or banking applications enter the foreground and immediately halts `MediaProjection` and microphone capture.
-- **Token-Guarded Embedded Server:** `AuthenticatedNanoHttpServer` validates session auth tokens and authorized peer IPs across all file, media stream, and thumbnail endpoints (`403 Forbidden` protection).
+### 5. Remote Screen, Universal Cast, Files & Clipboard
+- **Remote Screen & Touch Injection:** Embedded WebSocket screen streamer with remote touch gestures and native viewer client.
+- **Universal Cast & Desktop Extensions:** Hardware-accelerated screen casting, CameraX Smart Webcam with auto-framing, external display desktop presentation, and AR glasses IMU tracking.
+- **Authenticated File Explorer & Quick Share:** Byte-range HTTP file/video streaming via NanoHTTPD, WebP thumbnail caching, standalone FTP share server, and instant cross-device clipboard sync.
 
-### 6. Full Comms Hub & Dual-Persona Dialer
-- **Integrated Dialer:** Responsive T9 keypad, live contact search, recent call log history, and in-call overlay dialog.
-- **Smart SMS & OTP Extraction:** Real-time SMS conversation view with automatic OTP context detection and one-tap clipboard copy.
-- **Honest Capability UI:** Gracefully dims Hold and DTMF controls with a lock badge when SyncBridge is not the active default dialer.
+### 6. Zero-Trust Security & Privacy Guard
+- **Modern End-to-End Cryptography:** Built on Google Tink (`X25519` / `Ed25519` key exchange, `HKDF`, and `XChaCha20-Poly1305` ratcheting), per-device TLS keystores, and token-sealed resource endpoints (`403 Forbidden` enforcement for unauthorized IPs or tokens).
+- **Banking App Pause Guard:** Automatically pauses `MediaProjection` and microphone capture whenever UPI or banking apps enter the foreground.
+- **Per-Peer Isolated Workspaces:** Strictly partitions notifications, call logs, SMS threads, and file views by `peerId`, with SIM-less tablet gating.
+
+### 7. Minimalist Material 3 UI & Android 8–16 Compatibility
+- **Adaptive Layouts:** Optimized across phones, foldables, tablets, and desktop/DeX screens using Material 3 `WindowSizeClass` and a tablet workspace shell.
+- **Customizable Appearance:** Dynamic Material 3 color theming with Day / Night / Auto theme modes, selectable font styles (Normal, Bold, Premium), and an in-Settings visual help guide instead of cluttered inline subtitles.
+- **Smooth Android 8.0 (`minSdk 26`) to Android 16 (`targetSdk 36`) Experience:** Auto-adapting OS capability matrix, core library desugaring, reflection fallbacks for legacy telecom APIs, and full-card onboarding animations with flicker-free 2D parallax transitions tuned for older devices.
 
 ---
 
@@ -52,14 +54,18 @@ SyncBridge is a high-performance, private peer-to-peer device bridge for Android
 
 | Dependency | Version | Purpose |
 |---|---|---|
-| **[Jetpack Compose & Material 3](https://developer.android.com/jetpack/compose)** | `BOM 2024.09.00` | Declarative, adaptive UI for phones, foldables, and tablets |
-| **[AndroidX Media3 (ExoPlayer)](https://github.com/androidx/media)** | `1.6.1` | Ultra-low latency synchronized audio & video playback engine |
-| **[NanoHTTPD](https://github.com/NanoHttpd/nanohttpd)** | `2.3.1` | Lightweight, embedded HTTP server for byte-range media streaming and file sharing |
-| **[ZXing Core](https://github.com/zxing/zxing)** | `3.5.3` | Fast offline QR code generation and barcode scanning for instant P2P pairing |
-| **[Kotlinx Serialization JSON](https://github.com/Kotlin/kotlinx.serialization)** | `1.8.1` | Type-safe, high-performance binary/JSON packet serialization |
-| **[Kotlinx Coroutines](https://github.com/Kotlin/kotlinx.coroutines)** | `1.10.2` | High-concurrency reactive transport pipelines and event loops |
-| **[Desugar JDK Libs](https://github.com/google/desugar_jdk_libs)** | `2.0.4` | Java 8+ API polyfills for Android 8.0/8.1 runtime compatibility |
-| **[AndroidX Navigation Compose](https://developer.android.com/guide/navigation)** | `2.8.9` | Type-safe navigation routing across app screens |
+| **[Jetpack Compose & Material 3](https://developer.android.com/jetpack/compose)** | `BOM 2024.09.00` | Declarative UI, Material 3 theming, adaptive `WindowSizeClass`, and animations |
+| **[AndroidX Core, Activity & Lifecycle](https://developer.android.com/jetpack/androidx)** | `1.18.0` / `1.10.1` / `2.8.7` | Core Android KTX extensions, Compose activity host, and lifecycle-aware `ViewModel` state |
+| **[AndroidX Media3 (ExoPlayer)](https://github.com/androidx/media)** | `1.6.1` | Low-latency synchronized audio/video playback, media sessions, and drift correction |
+| **[AndroidX CameraX](https://developer.android.com/training/camerax)** | `1.5.0` | Camera preview, QR scanner pipeline, and Smart Webcam auto-framing |
+| **[Google Tink Android](https://github.com/tink-crypto/tink-java)** | `1.15.0` | Zero-trust cryptography (`X25519`, `Ed25519`, `HKDF`, `XChaCha20-Poly1305`) |
+| **[NanoHTTPD](https://github.com/NanoHttpd/nanohttpd)** | `2.3.1` | Embedded HTTP server for authenticated byte-range media streaming and file browsing |
+| **[Java-WebSocket](https://github.com/TooTallNate/Java-WebSocket)** | `1.5.7` | Low-latency WebSocket server and client for remote screen streaming and touch input |
+| **[ZXing Core](https://github.com/zxing/zxing)** | `3.5.3` | Offline QR code generation and barcode decoding for P2P pairing |
+| **[Kotlinx Serialization JSON](https://github.com/Kotlin/kotlinx.serialization)** | `1.8.1` | Type-safe control packet and settings serialization |
+| **[Kotlinx Coroutines](https://github.com/Kotlin/kotlinx.coroutines)** | `1.10.2` | Concurrent transport pipelines, audio DSP loops, and reactive state flows |
+| **[Desugar JDK Libs](https://github.com/google/desugar_jdk_libs)** | `2.0.4` | Java 8+ standard library APIs on Android 8.0/8.1 |
+| **[JUnit 4](https://junit.org/junit4/) & [Robolectric](https://robolectric.org/)** | `4.13.2` / `4.16.1` | Fast local JVM unit and Compose UI test verification |
 
 ---
 
@@ -67,44 +73,33 @@ SyncBridge is a high-performance, private peer-to-peer device bridge for Android
 
 ```
 app/src/main/java/com/omni/syncbridge/
-├── ProtocolModels.kt                  # Unified control packets, capability matrices, and UI models
-├── HybridTransportService.kt          # Multi-transport foreground service (ConnectedDevice, Audio, Comms)
-├── audio/                             # Multi-speaker audio engine, cinema sync, and live capture
-│   ├── MultiSpeakerAudioEngine.kt
-│   ├── LiveMicAndSystemCaptureEngine.kt
-│   ├── SynchronizedMediaPlayerController.kt
-│   ├── AudioClockSyncController.kt
-│   ├── MediaSyncExecutionHelper.kt
-│   ├── StudioGroupCoordinator.kt
-│   ├── UdpAndBtAudioTransport.kt
-│   └── ProportionalPlayerView.kt
-├── transport/                         # P2P multi-transport orchestration & power engine
-│   ├── TransportRouter.kt
-│   ├── TransportPacketCoordinator.kt
-│   ├── TransportWatchdogHealer.kt
-│   ├── IdlePowerStateController.kt
-│   ├── HotspotConnectionCoordinator.kt
-│   └── WifiDirectQrPairingManager.kt
-├── files/                             # Authenticated file server & WebP thumbnail generator
-│   ├── AuthenticatedNanoHttpServer.kt
-│   └── WebpThumbnailEngine.kt
-├── security/                          # Financial app detection & privacy guards
-│   └── BankingAppPauseGuard.kt
-└── ui/                                # Material 3 adaptive screens & domain controllers
-    ├── viewmodel/
-    ├── comms/
-    ├── onboarding/
-    └── modals/
+├── MainActivity.kt                    # Adaptive entry point & permission/overlay wiring
+├── ProtocolModels.kt                  # Unified control packets, capability matrices, and models
+├── HybridTransportService.kt          # Persistent multi-transport foreground service
+├── audio/                             # Multi-speaker engine, cinema sync, spatial mixer, TTS voice announcements
+├── audioaccessory/                    # Bluetooth audio accessory detection & RFCOMM protocol adapters
+├── cast/                              # Universal Cast & hardware codec pipeline
+├── clipboard/                         # Cross-device clipboard sync, Quick Share, and standalone FTP server
+├── data/                              # Settings persistence & activity log store
+├── desktop/                           # Desktop presentation, Smart Webcam (CameraX), AR glasses IMU tracker
+├── files/                             # Authenticated NanoHTTPD file server & WebP thumbnail engine
+├── mesh/                              # Wi-Fi Aware (NAN) & BLE L2CAP offline mesh routing
+├── network/                           # Companion internet proxy & VPN service
+├── power/                             # OS version & power capability gate monitor
+├── remote/                            # WebSocket remote screen streamer, viewer client & touch injector
+├── security/                          # Tink crypto, ratchet engine, device TLS keystore & banking app guard
+├── service/                           # Audio capture foreground service & InCallService bridge
+├── telephony/                         # Contacts, calls, SMS/MMS engines & content observers
+├── transport/                         # Transport router, BLE beacons, RFCOMM mux, watchdog & QR pairing
+└── ui/                                # Material 3 adaptive screens, onboarding, comms, settings & ViewModels
 ```
 
 ### Compiling via GitHub Actions (ARM64-v8a with R8 Shrinking)
 
-SyncBridge includes manually triggered (`workflow_dispatch`) APK build workflows at [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml) (**Build APK (Manual)**) and [`.github/workflows/release-apk.yml`](.github/workflows/release-apk.yml) (**Release APK (Manual)**).
-
-Running a workflow from the Actions tab performs:
-1. Shallow checkout + Temurin JDK 21 and Gradle cache restore.
-2. Fast release APK compilation (`assembleRelease -x lintVitalAnalyzeRelease`) with R8 optimization and resource shrinking—skipping debug builds and `testDebugUnitTest`.
-3. Direct publishing of `SyncBridge-arm64-v8a-release.apk` to the `ci-latest` or versioned GitHub Release without redundant artifact uploads.
+SyncBridge includes manually triggered (`workflow_dispatch`) workflows in [`.github/workflows/`](.github/workflows):
+- [`build-apk.yml`](.github/workflows/build-apk.yml) — Builds the R8-shrunk release APK (`arm64-v8a`) and publishes to `ci-latest`.
+- [`release-apk.yml`](.github/workflows/release-apk.yml) — Builds and publishes a versioned GitHub Release APK.
+- [`create-signing-key.yml`](.github/workflows/create-signing-key.yml) — Utility workflow for generating a release signing keystore.
 
 ### Compiling Locally
 
@@ -113,13 +108,13 @@ Running a workflow from the Actions tab performs:
 git clone https://github.com/suvadippatra/SyncBridge.git
 cd SyncBridge
 
-# Build the release APK directly (skips testDebugUnitTest for faster local APK builds)
+# Build the release APK
 ./gradlew assembleRelease
 
-# Optional: run unit tests separately when validating changes
-./gradlew testDebugUnitTest
+# Run local JVM unit & Robolectric UI tests
+./gradlew :app:testDebugUnitTest
 
-# The compressed ARM64 APK will be generated at:
+# Output APK location:
 # app/build/outputs/apk/release/app-release.apk
 ```
 
