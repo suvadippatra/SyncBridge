@@ -200,11 +200,14 @@ fun AudioAccessoryEqualizerCard(
             }
 
             if (caps.supportsDynamicBass) {
+                var draftBassLevel by remember(liveState.macAddress, liveState.dynamicBassLevel) {
+                    androidx.compose.runtime.mutableIntStateOf(liveState.dynamicBassLevel)
+                }
                 MinimalToggleRow(
                     label = "Dynamic Bass",
                     checked = liveState.dynamicBassEnabled,
                     testTag = "accessory_dynamic_bass_switch",
-                    onCheckedChange = { enabled -> onSetDynamicBass(enabled, liveState.dynamicBassLevel) }
+                    onCheckedChange = { enabled -> onSetDynamicBass(enabled, draftBassLevel) }
                 )
                 if (liveState.dynamicBassEnabled) {
                     Row(
@@ -212,14 +215,15 @@ fun AudioAccessoryEqualizerCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Level ${liveState.dynamicBassLevel}",
+                            text = "Level $draftBassLevel",
                             style = MaterialTheme.typography.labelMedium,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.width(68.dp)
                         )
                         Slider(
-                            value = liveState.dynamicBassLevel.toFloat(),
-                            onValueChange = { onSetDynamicBass(true, it.roundToInt().coerceIn(1, 5)) },
+                            value = draftBassLevel.toFloat(),
+                            onValueChange = { draftBassLevel = it.roundToInt().coerceIn(1, 5) },
+                            onValueChangeFinished = { onSetDynamicBass(true, draftBassLevel) },
                             valueRange = 1f..5f,
                             steps = 3,
                             modifier = Modifier

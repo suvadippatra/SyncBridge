@@ -331,6 +331,21 @@ class TransportRouterTest {
         assertEquals("AbCdEfGh12345678", decoded?.sessionAuthToken)
 
         router.connectFromQrPayload(decoded!!)
+        // Unverified QR scan must not prematurely save the peer on only one side before socket handshake
+        assertEquals(null, router.settingsStore.getSavedPeer("node-qrhost"))
+
+        // Once live socket handshake completes, both sides promote and save the verified peer
+        router.processIncomingPacketForTest(
+            peerKey = "lan-192.168.49.1",
+            btAddress = null,
+            fallbackName = "Pixel 9 Host",
+            rawPacket = ControlPacket.HandshakeHelloPacket(
+                deviceId = "node-qrhost",
+                deviceName = "Pixel 9 Host",
+                topologyMode = TopologyMode.HOST
+            ),
+            transport = TransportType.HOTSPOT_AP
+        )
         val saved = router.settingsStore.getSavedPeer("node-qrhost")
         assertNotNull(saved)
         assertEquals("", saved?.btMac)
@@ -393,15 +408,16 @@ class TransportRouterTest {
         router.settingsStore.setWakeOnDemandCommandsEnabled(true)
         router.settingsStore.setBackgroundAutoReconnectDefault(true)
 
-        // Save a Default Device while offline
-        router.connectFromQrPayload(
-            ControlPacket.QrPairingPayload(
+        // Seed a verified Default Device that is currently offline/asleep
+        router.settingsStore.upsertSavedPeer(
+            SavedPeerRecord(
                 deviceId = "node-sleephost",
-                deviceName = "Sleeping SIM Host",
+                customName = "Sleeping SIM Host",
                 btMac = "AA:BB:CC:DD:EE:77",
-                lastKnownIp = "192.168.1.77",
+                lastIp = "192.168.1.77",
                 hasSimCard = true,
-                topologyMode = TopologyMode.HOST
+                topologyMode = TopologyMode.HOST,
+                isDefault = true
             )
         )
         assertEquals(0, router.peers.value.size)

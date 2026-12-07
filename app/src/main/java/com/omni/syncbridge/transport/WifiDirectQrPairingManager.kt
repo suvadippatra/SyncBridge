@@ -391,39 +391,46 @@ class WifiDirectQrPairingManager(
                 val displayRotation = runCatching { textureView.display?.rotation }.getOrNull()
                     ?: wm?.defaultDisplay?.rotation
                     ?: Surface.ROTATION_0
-                val displayRotationDeg = when (displayRotation) {
-                    Surface.ROTATION_90 -> 90
-                    Surface.ROTATION_180 -> 180
-                    Surface.ROTATION_270 -> 270
-                    else -> 0
-                }
-                val baseRotationDeg = if (isFrontFacingCamera) {
-                    (360 - ((sensorOrientationDegrees + displayRotationDeg) % 360)) % 360
-                } else {
-                    (sensorOrientationDegrees - displayRotationDeg + 360) % 360
-                }
-                val rotationDeg = (baseRotationDeg + manualPreviewRotationOffsetDeg) % 360
 
                 val rawW = negotiatedCaptureWidth.toFloat().coerceAtLeast(1f)
                 val rawH = negotiatedCaptureHeight.toFloat().coerceAtLeast(1f)
+                val viewRect = android.graphics.RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
 
-                // Step 1: Undo TextureView's default stretch of (rawW, rawH) -> (viewWidth, viewHeight)
-                // so the sensor image has 1:1 square pixels centered at (centerX, centerY).
-                matrix.postScale(rawW / viewWidth.toFloat(), rawH / viewHeight.toFloat(), centerX, centerY)
-
-                // Step 2: Rotate the square-pixel sensor image by rotationDeg around (centerX, centerY).
-                if (rotationDeg != 0) {
-                    matrix.postRotate(rotationDeg.toFloat(), centerX, centerY)
+                // Android's TextureView already applies SurfaceTexture.getTransformMatrix() internally,
+                // which rotates the camera sensor stream to upright portrait when displayRotation == ROTATION_0.
+                // Therefore we must NOT apply an extra 90-degree sensorOrientation rotation in portrait!
+                if (displayRotation == Surface.ROTATION_90 || displayRotation == Surface.ROTATION_270) {
+                    val bufferRect = android.graphics.RectF(0f, 0f, rawH, rawW)
+                    bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+                    matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
+                    val scale = maxOf(
+                        viewHeight.toFloat() / rawH,
+                        viewWidth.toFloat() / rawW
+                    )
+                    matrix.postScale(scale, scale, centerX, centerY)
+                    matrix.postRotate((90 * (displayRotation - 2)).toFloat(), centerX, centerY)
+                } else {
+                    // Portrait (ROTATION_0) or Reverse-Portrait (ROTATION_180):
+                    // SurfaceTexture already delivers an upright portrait buffer of effective aspect (uprightW, uprightH)
+                    // stretched into (viewWidth, viewHeight). Un-stretch it to 1:1 square pixels and center-crop.
+                    val uprightW = if (sensorOrientationDegrees % 180 != 0) rawH else rawW
+                    val uprightH = if (sensorOrientationDegrees % 180 != 0) rawW else rawH
+                    val coverScale = maxOf(
+                        viewWidth.toFloat() / uprightW,
+                        viewHeight.toFloat() / uprightH
+                    )
+                    val scaleX = (uprightW / viewWidth.toFloat()) * coverScale
+                    val scaleY = (uprightH / viewHeight.toFloat()) * coverScale
+                    matrix.postScale(scaleX, scaleY, centerX, centerY)
+                    if (displayRotation == Surface.ROTATION_180) {
+                        matrix.postRotate(180f, centerX, centerY)
+                    }
                 }
 
-                // Step 3: Uniformly scale the rotated image to cover (viewWidth, viewHeight) (center-crop).
-                val rotatedW = if (rotationDeg % 180 != 0) rawH else rawW
-                val rotatedH = if (rotationDeg % 180 != 0) rawW else rawH
-                val coverScale = maxOf(
-                    viewWidth.toFloat() / rotatedW,
-                    viewHeight.toFloat() / rotatedH
-                )
-                matrix.postScale(coverScale, coverScale, centerX, centerY)
+                if (manualPreviewRotationOffsetDeg != 0) {
+                    matrix.postRotate(manualPreviewRotationOffsetDeg.toFloat(), centerX, centerY)
+                }
+
                 textureView.setTransform(matrix)
             }
         }
@@ -599,6 +606,7 @@ class WifiDirectQrPairingManager(
             val portStr = normalized.controlPort.takeUnless { it == LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT }?.toString().orEmpty()
             val safeSsid = normalized.wifiDirectSsid.replace("|", "")
             val safePass = normalized.wifiDirectPassphrase.replace("|", "")
+            val psmStr = normalized.l2capPsm.takeIf { it > 0 }?.toString().orEmpty()
             return listOf(
                 "SB1",
                 modeCode,
@@ -613,7 +621,8 @@ class WifiDirectQrPairingManager(
                 safeSsid,
                 safePass,
                 normalized.sessionAuthToken.replace("|", ""),
-                normalized.verificationCode6Digit.replace("|", "")
+                normalized.verificationCode6Digit.replace("|", ""),
+                psmStr
             ).joinToString("|")
         }
 
@@ -639,6 +648,7 @@ class WifiDirectQrPairingManager(
             val pass = parts[11].trim()
             val token = parts[12].trim()
             val pin6 = parts.getOrNull(13)?.trim().orEmpty()
+            val l2capPsm = parts.getOrNull(14)?.trim()?.toIntOrNull()?.coerceIn(0, 65535) ?: 0
             return ControlPacket.QrPairingPayload(
                 deviceId = deviceId,
                 deviceName = deviceName,
@@ -655,7 +665,8 @@ class WifiDirectQrPairingManager(
                 sessionAuthToken = token,
                 hasSimCard = hasSim,
                 qrTransportMode = mode,
-                verificationCode6Digit = pin6
+                verificationCode6Digit = pin6,
+                l2capPsm = l2capPsm
             )
         }
 
@@ -730,7 +741,7 @@ class WifiDirectQrPairingManager(
                 return null
             }
 
-            // Fast path 1: center 70% reticle crop (ignores outer clutter and focuses on viewfinder box)
+            // Fast path 1: center 72% reticle crop (ignores outer clutter and focuses on viewfinder box)
             if (width >= 200 && height >= 200) {
                 val cropW = (width * 0.72f).toInt()
                 val cropH = (height * 0.72f).toInt()
@@ -740,21 +751,34 @@ class WifiDirectQrPairingManager(
                 tryDecodeSource(croppedSource)?.let { return it }
             }
 
-            // Path 2: full frame
+            // Path 2: full frame (0 deg)
             val fullSource = PlanarYUVLuminanceSource(packed, width, height, 0, 0, width, height, false)
             tryDecodeSource(fullSource)?.let { return it }
 
-            // Path 3: 90-degree clockwise rotation for portrait camera orientation
-            return runCatching {
-                val rotated = ByteArray(width * height)
+            // Path 3: 90-degree clockwise rotation (portrait sensor orientation)
+            runCatching {
+                val rotated90 = ByteArray(width * height)
                 for (y in 0 until height) {
                     val rowOffset = y * width
                     for (x in 0 until width) {
-                        rotated[x * height + (height - 1 - y)] = packed[rowOffset + x]
+                        rotated90[x * height + (height - 1 - y)] = packed[rowOffset + x]
                     }
                 }
-                val rotatedSource = PlanarYUVLuminanceSource(rotated, height, width, 0, 0, height, width, false)
-                tryDecodeSource(rotatedSource)
+                val rotatedSource90 = PlanarYUVLuminanceSource(rotated90, height, width, 0, 0, height, width, false)
+                tryDecodeSource(rotatedSource90)
+            }.getOrNull()?.let { return it }
+
+            // Path 4: 270-degree counter-clockwise rotation (reverse sensor / front camera orientation)
+            return runCatching {
+                val rotated270 = ByteArray(width * height)
+                for (y in 0 until height) {
+                    val rowOffset = y * width
+                    for (x in 0 until width) {
+                        rotated270[(width - 1 - x) * height + y] = packed[rowOffset + x]
+                    }
+                }
+                val rotatedSource270 = PlanarYUVLuminanceSource(rotated270, height, width, 0, 0, height, width, false)
+                tryDecodeSource(rotatedSource270)
             }.getOrNull()
         }
 

@@ -131,27 +131,6 @@ fun PermissionOnboardingScreen(
         onPermissionsUpdated()
     }
 
-    // Animated Material 3 Circular Background Shapes (Zero Triangles)
-    val infiniteTransition = rememberInfiniteTransition(label = "onboarding_circles")
-    val orbitAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 20000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "circle_orbit"
-    )
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 0.86f,
-        targetValue = 1.14f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "circle_pulse"
-    )
-
     val primaryColor = MaterialTheme.colorScheme.primary
     val tertiaryColor = MaterialTheme.colorScheme.tertiary
     val secondaryColor = MaterialTheme.colorScheme.secondary
@@ -169,19 +148,15 @@ fun PermissionOnboardingScreen(
         ) {
             val isWideTablet = maxWidth >= 680.dp
 
-            // Pure Material UI Circular Shapes Background Animation
+            // Pure Material UI Circular Shapes Background (static to eliminate Android 8 HWUI layer flicker)
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
                 val minDim = size.minDimension
-                val rad = Math.toRadians(orbitAngle.toDouble())
 
-                // Top-left pulsing concentric circular rings
-                val c1 = Offset(
-                    x = w * 0.20f + (cos(rad) * 14.dp.toPx()).toFloat(),
-                    y = h * 0.20f + (sin(rad) * 14.dp.toPx()).toFloat()
-                )
-                val r1 = minDim * 0.14f * pulseScale
+                // Top-left concentric circular rings
+                val c1 = Offset(x = w * 0.20f, y = h * 0.20f)
+                val r1 = minDim * 0.14f
                 drawCircle(
                     color = primaryColor.copy(alpha = 0.08f),
                     radius = r1,
@@ -194,12 +169,9 @@ fun PermissionOnboardingScreen(
                     style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
                 )
 
-                // Top-right orbiting circular tonal ring
-                val c2 = Offset(
-                    x = w * 0.80f - (sin(rad) * 16.dp.toPx()).toFloat(),
-                    y = h * 0.24f + (cos(rad) * 12.dp.toPx()).toFloat()
-                )
-                val r2 = minDim * 0.11f * (2f - pulseScale)
+                // Top-right circular tonal ring
+                val c2 = Offset(x = w * 0.80f, y = h * 0.24f)
+                val r2 = minDim * 0.11f
                 drawCircle(
                     color = secondaryColor.copy(alpha = 0.10f),
                     radius = r2,
@@ -213,11 +185,8 @@ fun PermissionOnboardingScreen(
                 )
 
                 // Bottom-right soft circular aura & ring
-                val c3 = Offset(
-                    x = w * 0.78f + (cos(rad * 0.8) * 18.dp.toPx()).toFloat(),
-                    y = h * 0.78f - (sin(rad * 0.8) * 18.dp.toPx()).toFloat()
-                )
-                val r3 = minDim * 0.15f * pulseScale
+                val c3 = Offset(x = w * 0.78f, y = h * 0.78f)
+                val r3 = minDim * 0.15f
                 drawCircle(
                     color = tertiaryColor.copy(alpha = 0.08f),
                     radius = r3,
@@ -231,10 +200,7 @@ fun PermissionOnboardingScreen(
                 )
 
                 // Bottom-left subtle circular accent orb
-                val c4 = Offset(
-                    x = w * 0.18f - (sin(rad) * 12.dp.toPx()).toFloat(),
-                    y = h * 0.76f + (cos(rad) * 12.dp.toPx()).toFloat()
-                )
+                val c4 = Offset(x = w * 0.18f, y = h * 0.76f)
                 drawCircle(
                     color = primaryColor.copy(alpha = 0.09f),
                     radius = minDim * 0.09f,
@@ -246,7 +212,7 @@ fun PermissionOnboardingScreen(
             Surface(
                 shape = if (isWideTablet) RoundedCornerShape(32.dp) else RoundedCornerShape(0.dp),
                 color = if (isWideTablet) {
-                    MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.94f)
+                    MaterialTheme.colorScheme.surfaceContainerLow
                 } else {
                     MaterialTheme.colorScheme.surface.copy(alpha = 0f)
                 },
@@ -299,12 +265,12 @@ fun PermissionOnboardingScreen(
                         val alreadyGranted = remember(pageIndex, refreshTick) {
                             PermissionRequirementChecker.isOnboardingStepSatisfied(context, step)
                         }
-                        // Cubic Scale & 3D Depth Transition Effect
+                        // Smooth 2D Cubic Scale Transition (no 3D perspective rotationY to avoid Android 8 HWUI flicker)
                         val pageOffset = (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
                         val absOffset = abs(pageOffset).coerceIn(0f, 1f)
                         val cubicProgress = 1f - (absOffset * absOffset * (3f - 2f * absOffset))
-                        val scaleFactor = 0.88f + (0.12f * cubicProgress)
-                        val alphaFactor = 0.45f + (0.55f * cubicProgress)
+                        val scaleFactor = 0.92f + (0.08f * cubicProgress)
+                        val alphaFactor = if (absOffset < 0.02f) 1f else (0.55f + (0.45f * cubicProgress))
 
                         Box(
                             modifier = Modifier
@@ -313,8 +279,6 @@ fun PermissionOnboardingScreen(
                                     scaleX = scaleFactor
                                     scaleY = scaleFactor
                                     alpha = alphaFactor
-                                    rotationY = pageOffset * -12f
-                                    cameraDistance = 14f * density
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -457,9 +421,9 @@ private fun OnboardingStepCard(
     ElevatedCard(
         shape = RoundedCornerShape(30.dp),
         colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f)
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
         ),
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 4.dp),
+        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp),
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 6.dp)

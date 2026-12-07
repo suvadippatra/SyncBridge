@@ -746,7 +746,8 @@ sealed interface ControlPacket {
         val port: Int = controlPort,
         val sessionPin: String? = sessionAuthToken,
         val qrTransportMode: QrTransportMode = QrTransportMode.WIFI,
-        val verificationCode6Digit: String = ""
+        val verificationCode6Digit: String = "",
+        val l2capPsm: Int = 0
     ) : ControlPacket
 
     @Serializable

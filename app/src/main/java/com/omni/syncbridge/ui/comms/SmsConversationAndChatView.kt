@@ -10,10 +10,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -208,14 +210,22 @@ fun DrillDownSmsChatThreadView(
     onCallSender: () -> Unit,
     onBack: () -> Unit,
     showBackButton: Boolean,
-    onCopyOtp: (String) -> Unit = {}
+    onCopyOtp: (String) -> Unit = {},
+    activeSpeakingMessageId: Long? = null,
+    onSpeakMessage: (messageId: Long, senderDisplayName: String, body: String) -> Unit = { _, _, _ -> },
+    onStopSpeaking: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val resolvedSenderLabel = if (!senderName.isNullOrBlank()) senderName else address
     // Verified OTP check on incoming messages
     val latestVerifiedOtp = remember(messages) {
         messages.lastOrNull { !it.isOutgoing }?.let { msg ->
             PersonalDataSyncManager.extractOtpCode(msg.body)
         }
+    }
+    val latestIncomingMessage = remember(messages) {
+        messages.lastOrNull { !it.isOutgoing && it.body.isNotBlank() }
+            ?: messages.lastOrNull { it.body.isNotBlank() }
     }
 
     Column(
@@ -237,15 +247,41 @@ fun DrillDownSmsChatThreadView(
                         Spacer(modifier = Modifier.width(8.dp))
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = if (!senderName.isNullOrBlank()) senderName else address, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        Text(text = resolvedSenderLabel, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         if (!senderName.isNullOrBlank() && senderName != address) {
                             Text(text = address, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
 
-                IconButton(onClick = onCallSender, modifier = Modifier.testTag("sms_chat_call_button")) {
-                    Icon(Icons.Default.Call, contentDescription = "Call $address", tint = MaterialTheme.colorScheme.primary)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (latestIncomingMessage != null) {
+                        val isThreadSpeaking = activeSpeakingMessageId != null
+                        IconButton(
+                            onClick = {
+                                if (isThreadSpeaking) {
+                                    onStopSpeaking()
+                                } else {
+                                    val speakerLabel = if (latestIncomingMessage.isOutgoing) "You" else resolvedSenderLabel
+                                    onSpeakMessage(
+                                        latestIncomingMessage.messageId,
+                                        speakerLabel,
+                                        latestIncomingMessage.body
+                                    )
+                                }
+                            },
+                            modifier = Modifier.testTag("sms_chat_speak_latest_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isThreadSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = if (isThreadSpeaking) "Stop voice read-aloud" else "Read latest SMS aloud",
+                                tint = if (isThreadSpeaking) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    IconButton(onClick = onCallSender, modifier = Modifier.testTag("sms_chat_call_button")) {
+                        Icon(Icons.Default.Call, contentDescription = "Call $address", tint = MaterialTheme.colorScheme.primary)
+                    }
                 }
             }
         }
@@ -337,11 +373,42 @@ fun DrillDownSmsChatThreadView(
                                 }
                             }
                             val metadataLine = buildSmsMetadataCaption(msg)
+                            val isMsgSpeaking = activeSpeakingMessageId == msg.messageId
                             Row(
                                 modifier = Modifier.align(Alignment.End),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (msg.body.isNotBlank()) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (isMsgSpeaking) {
+                                            MaterialTheme.colorScheme.errorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
+                                        },
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clickable {
+                                                val speakerLabel = if (isOutgoing) "You" else resolvedSenderLabel
+                                                onSpeakMessage(msg.messageId, speakerLabel, msg.body)
+                                            }
+                                            .testTag("sms_msg_speak_button_${msg.messageId}")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = if (isMsgSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                                                contentDescription = if (isMsgSpeaking) "Stop speaking message" else "Read message aloud",
+                                                tint = if (isMsgSpeaking) {
+                                                    MaterialTheme.colorScheme.onErrorContainer
+                                                } else {
+                                                    if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 if (msg.isMms) {
                                     Text(
                                         text = "MMS",

@@ -593,12 +593,12 @@ class RemoteFileAndStreamServer(
                     selectedPeerHost = null,
                     entries = emptyList(),
                     isLoading = true,
-                    isTransportElevating = true,
+                    isBluetoothFallbackActive = true,
+                    isTransportElevating = false,
                     lastError = null,
-                    statusNote = "Bluetooth link — loading files & waking Wi-Fi..."
+                    statusNote = "Browsing over Bluetooth..."
                 )
                 onRequestBtFileList?.invoke(_state.value.currentPath)
-                onRequestHighBandwidthElevation()
             }
             else -> _state.value = _state.value.copy(selectedPeerHost = null, currentPath = "", parentPath = null, entries = emptyList(), isLoading = false, isTransportElevating = false, lastError = null, statusNote = PeerOfflineException.DEFAULT_MESSAGE)
         }
@@ -636,12 +636,11 @@ class RemoteFileAndStreamServer(
                 _state.value = _state.value.copy(
                     isLoading = true,
                     isBluetoothFallbackActive = true,
-                    isTransportElevating = true,
+                    isTransportElevating = false,
                     activeBucketFilter = bucketFilter,
                     lastError = null,
-                    statusNote = "Browsing over Bluetooth — waking Wi-Fi Direct..."
+                    statusNote = "Browsing over Bluetooth..."
                 )
-                onRequestHighBandwidthElevation()
                 return@withContext Result.failure(IOException("Bluetooth directory request sent"))
             }
             val err = PeerOfflineException()
@@ -673,11 +672,10 @@ class RemoteFileAndStreamServer(
                 _state.value = _state.value.copy(
                     isLoading = true,
                     isBluetoothFallbackActive = true,
-                    isTransportElevating = true,
+                    isTransportElevating = false,
                     lastError = null,
-                    statusNote = "Wi-Fi link busy — browsing over Bluetooth & waking Wi-Fi Direct..."
+                    statusNote = "Browsing over Bluetooth..."
                 )
-                onRequestHighBandwidthElevation()
             } else {
                 _state.value = _state.value.copy(isLoading = false, lastError = err.message, statusNote = "Browse failed: ${err.message}")
             }

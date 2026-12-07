@@ -270,6 +270,25 @@ class SyncBridgeSettingsStore(context: Context) {
     val wakeOnDemandCommandsEnabled: StateFlow<Boolean> =
         _wakeOnDemandCommandsEnabled.asStateFlow()
 
+    // 9. Optional Voice Announcements (Caller ID on Receiver, Caller ID on Host Audio Accessories, SMS-to-Voice)
+    private val _announceCallerIdOnReceiver = MutableStateFlow(
+        prefs.getBoolean(KEY_ANNOUNCE_CALLER_ID_RECEIVER, false)
+    )
+    val announceCallerIdOnReceiver: StateFlow<Boolean> =
+        _announceCallerIdOnReceiver.asStateFlow()
+
+    private val _announceCallerIdOnHostAccessories = MutableStateFlow(
+        prefs.getBoolean(KEY_ANNOUNCE_CALLER_ID_HOST_ACCESSORIES, false)
+    )
+    val announceCallerIdOnHostAccessories: StateFlow<Boolean> =
+        _announceCallerIdOnHostAccessories.asStateFlow()
+
+    private val _autoReadIncomingSmsAloud = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_READ_INCOMING_SMS_ALOUD, false)
+    )
+    val autoReadIncomingSmsAloud: StateFlow<Boolean> =
+        _autoReadIncomingSmsAloud.asStateFlow()
+
     fun refreshFormFactor(smallestScreenWidthDp: Int) {
         _deviceFormFactor.value = detectFormFactor(smallestScreenWidthDp)
     }
@@ -303,6 +322,21 @@ class SyncBridgeSettingsStore(context: Context) {
     fun setWakeOnDemandCommandsEnabled(enabled: Boolean) {
         _wakeOnDemandCommandsEnabled.value = enabled
         prefs.edit().putBoolean(KEY_WAKE_ON_DEMAND_COMMANDS_ENABLED, enabled).apply()
+    }
+
+    fun setAnnounceCallerIdOnReceiver(enabled: Boolean) {
+        _announceCallerIdOnReceiver.value = enabled
+        prefs.edit().putBoolean(KEY_ANNOUNCE_CALLER_ID_RECEIVER, enabled).apply()
+    }
+
+    fun setAnnounceCallerIdOnHostAccessories(enabled: Boolean) {
+        _announceCallerIdOnHostAccessories.value = enabled
+        prefs.edit().putBoolean(KEY_ANNOUNCE_CALLER_ID_HOST_ACCESSORIES, enabled).apply()
+    }
+
+    fun setAutoReadIncomingSmsAloud(enabled: Boolean) {
+        _autoReadIncomingSmsAloud.value = enabled
+        prefs.edit().putBoolean(KEY_AUTO_READ_INCOMING_SMS_ALOUD, enabled).apply()
     }
 
     fun setHasCompletedPermissionOnboarding(completed: Boolean) {
@@ -759,6 +793,9 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_WAKE_ON_DEMAND_COMMANDS_ENABLED = "wake_on_demand_commands_enabled"
         private const val KEY_SAVED_AUDIO_ACCESSORIES = "saved_audio_accessories_json"
         private const val KEY_SHOW_DEVICE_LATENCY_TELEMETRY = "show_device_latency_telemetry"
+        private const val KEY_ANNOUNCE_CALLER_ID_RECEIVER = "announce_caller_id_receiver"
+        private const val KEY_ANNOUNCE_CALLER_ID_HOST_ACCESSORIES = "announce_caller_id_host_accessories"
+        private const val KEY_AUTO_READ_INCOMING_SMS_ALOUD = "auto_read_incoming_sms_aloud"
 
         fun detectFormFactor(smallestScreenWidthDp: Int): DeviceFormFactor =
             if (smallestScreenWidthDp >= 600) DeviceFormFactor.TABLET else DeviceFormFactor.PHONE

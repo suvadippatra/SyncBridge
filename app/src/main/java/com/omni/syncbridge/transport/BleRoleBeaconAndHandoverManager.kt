@@ -83,9 +83,16 @@ class BleRoleBeaconAndHandoverManager(
     @Volatile
     private var hasRetriedWithoutScanResponseName: Boolean = false
 
+    @Volatile
+    private var lastAdvertisedPsm: Int = -1
+
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             isAdvertising = true
+            val currentPsm = (l2capPsmProvider?.invoke() ?: 0).coerceIn(0, 65535)
+            if (currentPsm > 0 && currentPsm != lastAdvertisedPsm) {
+                refreshAdvertisingIfActive()
+            }
         }
 
         override fun onStartFailure(errorCode: Int) {
@@ -140,7 +147,6 @@ class BleRoleBeaconAndHandoverManager(
 
     fun refreshAdvertisingIfActive() {
         val req = lastAdvertiseRequest ?: return
-        if (!isAdvertising) return
         stopAdvertising()
         hasRetriedWithoutScanResponseName = false
         startAdvertisingInternal(req, includeScanResponseDeviceName = true)
@@ -154,22 +160,16 @@ class BleRoleBeaconAndHandoverManager(
         if (!adapter.isEnabled || !hasAdvertisePermission()) return
         val advertiser = runCatching { adapter.bluetoothLeAdvertiser }.getOrNull() ?: return
         val dynamicPsm = (l2capPsmProvider?.invoke() ?: 0).coerceIn(0, 65535)
-        val blindTag = if (includeScanResponseDeviceName) {
-            blindTagSecretProvider?.invoke()
-                ?.takeIf { it.size >= 8 }
-                ?.let { BlindTagGenerator.computeBlindTag(it) }
-        } else {
-            null
-        }
-        val payloadBytes = if (dynamicPsm > 0 || blindTag != null) {
+        lastAdvertisedPsm = dynamicPsm
+        val payloadBytes = if (dynamicPsm > 0) {
             encodeServiceDataV2(
                 deviceId = request.localDeviceId,
                 deviceName = request.localDeviceName,
                 role = request.role,
                 isTablet = request.isTablet,
                 l2capPsm = dynamicPsm,
-                blindTag = blindTag,
-                maxInlineNameBytes = if (includeScanResponseDeviceName) 3 else MAX_SERVICE_DATA_NAME_BYTES
+                blindTag = null,
+                maxInlineNameBytes = 6
             )
         } else {
             encodeServiceData(

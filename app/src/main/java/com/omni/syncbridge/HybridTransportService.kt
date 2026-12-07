@@ -133,11 +133,23 @@ class HybridTransportService : Service() {
                     router.setRole(hubMode)
                     router.setBackpackMode(backpackMode)
                 }
-                val hasActiveConnection = router.peers.value.isNotEmpty() || backpackMode
+                val hasSavedAutoReconnect = router.settingsStore.backgroundAutoReconnectDefault.value &&
+                    router.settingsStore.savedPeers.value.isNotEmpty()
+                val liveConnectedPeers = router.peers.value.filter {
+                    it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED
+                }
+                val hasActiveConnection = liveConnectedPeers.isNotEmpty() ||
+                    backpackMode ||
+                    hasSavedAutoReconnect
                 if (hasActiveConnection) {
+                    val hasActiveWifiPeer = liveConnectedPeers.any {
+                        it.activeTransport == TransportType.WIFI_DIRECT ||
+                            it.activeTransport == TransportType.HOTSPOT_AP ||
+                            it.activeTransport == TransportType.LAN_MDNS
+                    }
                     val (title, body) = formatCleanNotificationStatus(
-                        peerNames = router.peers.value.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
-                        hasWifiLink = router.health.value.tcpConnectedCount > 0 || router.health.value.wifiDirectStatus.isGroupFormed,
+                        peerNames = liveConnectedPeers.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
+                        hasWifiLink = hasActiveWifiPeer,
                         hasBluetoothLink = router.health.value.bluetoothConnectedCount > 0,
                         isBackpackMode = backpackMode
                     )
@@ -157,6 +169,21 @@ class HybridTransportService : Service() {
                 observeActiveWorkForPowerLocks()
                 return START_STICKY
             }
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val shouldKeepAlive = router.peers.value.isNotEmpty() ||
+            router.health.value.isBackpackMode ||
+            (router.settingsStore.backgroundAutoReconnectDefault.value &&
+                router.settingsStore.savedPeers.value.isNotEmpty())
+        if (shouldKeepAlive) {
+            start(
+                context = applicationContext,
+                hubMode = router.settingsStore.resolveIsHubRole(),
+                backpackMode = router.health.value.isBackpackMode
+            )
         }
     }
 
@@ -221,13 +248,23 @@ class HybridTransportService : Service() {
                 router.audioEngine.state,
                 router.powerTaskGateMonitor.state
             ) { peers, health, fileState, audioState, powerGate ->
-                val shouldShowNotification = peers.isNotEmpty() || health.isBackpackMode
+                val hasSavedAutoReconnect = router.settingsStore.backgroundAutoReconnectDefault.value &&
+                    router.settingsStore.savedPeers.value.isNotEmpty()
+                val connectedPeers = peers.filter {
+                    it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED
+                }
+                val shouldShowNotification = connectedPeers.isNotEmpty() || health.isBackpackMode || hasSavedAutoReconnect
                 val isTransferring = fileState.isUploading || fileState.isDownloading
                 val transferName = if (isTransferring) fileState.transferLabel else null
                 val transferPct = fileState.transferProgress?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                val hasActiveWifiPeer = connectedPeers.any {
+                    it.activeTransport == TransportType.WIFI_DIRECT ||
+                        it.activeTransport == TransportType.HOTSPOT_AP ||
+                        it.activeTransport == TransportType.LAN_MDNS
+                }
                 val (title, body) = formatCleanNotificationStatus(
-                    peerNames = peers.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
-                    hasWifiLink = health.tcpConnectedCount > 0 || health.wifiDirectStatus.isGroupFormed,
+                    peerNames = connectedPeers.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
+                    hasWifiLink = hasActiveWifiPeer,
                     hasBluetoothLink = health.bluetoothConnectedCount > 0,
                     isBackpackMode = health.isBackpackMode,
                     isLowBatterySaver = powerGate.isLowBatteryGated,
@@ -235,7 +272,7 @@ class HybridTransportService : Service() {
                     activeTransferPercent = transferPct,
                     isSharingAudio = audioState.hasActiveMediaOrStream
                 )
-                val peerLines = peers.take(4).map { peer ->
+                val peerLines = connectedPeers.take(4).map { peer ->
                     val name = (peer.customAliasName ?: peer.deviceName).ifBlank { "Device" }
                     val transportLabel = when (peer.activeTransport) {
                         TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
@@ -303,7 +340,7 @@ class HybridTransportService : Service() {
             ) { audio, files, health ->
                 val needsLowLatencyWifi = audio.hasActiveMediaOrStream || files.activeTransfers.isNotEmpty()
                 val hasActivePeers = health.bluetoothConnectedCount > 0 || health.tcpConnectedCount > 0
-                val needsCpuWakeLock = needsLowLatencyWifi || health.isBackpackMode || hasActivePeers
+                val needsCpuWakeLock = needsLowLatencyWifi || health.isBackpackMode || hasActivePeers || health.isAutoHealing
                 needsCpuWakeLock to needsLowLatencyWifi
             }
                 .distinctUntilChanged()
@@ -736,7 +773,6 @@ class HybridTransportService : Service() {
             }
 
             val linkLabel = when {
-                hasWifiLink && hasBluetoothLink -> "Wi-Fi & Bluetooth"
                 hasWifiLink -> "Wi-Fi"
                 hasBluetoothLink -> "Bluetooth"
                 else -> "Direct Link"

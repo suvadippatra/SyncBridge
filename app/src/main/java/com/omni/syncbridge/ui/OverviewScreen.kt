@@ -195,6 +195,14 @@ fun OverviewScreen(
         mergedDevices.filter { it.livePeer == null }
     }
 
+    var prevConnectedMergedCount by remember { androidx.compose.runtime.mutableIntStateOf(connectedMergedDevices.size) }
+    androidx.compose.runtime.LaunchedEffect(connectedMergedDevices.size) {
+        if (showAddDeviceSheet && connectedMergedDevices.size > prevConnectedMergedCount) {
+            showAddDeviceSheet = false
+        }
+        prevConnectedMergedCount = connectedMergedDevices.size
+    }
+
     val isAnyConnecting = uiState.discoveredBtDevices.any { it.connectionStatus == BtConnectionStatus.CONNECTING }
 
     val effectiveLifecycleState = when {
@@ -1176,18 +1184,23 @@ private fun MergedPeerDeviceCard(
                         icon = Icons.Default.Thermostat,
                         text = String.format(Locale.US, "%.1f°C", live.tempCelsius)
                     )
-                    TelemetryChip(
-                        icon = Icons.Default.Wifi,
-                        text = "Wi-Fi ${live.wifiSignalPercent}%"
-                    )
+                    val isBtOnlyLink = live.activeTransport == TransportType.BLUETOOTH_RFCOMM ||
+                        live.activeTransport == TransportType.BLE_GATT
+                    if (isBtOnlyLink) {
+                        TelemetryChip(
+                            icon = Icons.Default.BluetoothConnected,
+                            text = "BT ${live.btSignalPercent}%"
+                        )
+                    } else {
+                        TelemetryChip(
+                            icon = Icons.Default.Wifi,
+                            text = "Wi-Fi ${live.wifiSignalPercent}%"
+                        )
+                    }
                     val cellTypePrefix = live.cellularNetworkType.ifBlank { "SIM" }
                     TelemetryChip(
                         icon = Icons.Default.SignalCellularAlt,
                         text = if (live.hasSimCard) "$cellTypePrefix ${live.cellularSignalBars}/4" else "No SIM"
-                    )
-                    TelemetryChip(
-                        icon = Icons.Default.BluetoothConnected,
-                        text = "BT ${live.btSignalPercent}%"
                     )
                 }
             }
@@ -1234,7 +1247,7 @@ private fun BluetoothAudioAccessoryCard(
     onRemove: () -> Unit
 ) {
     val isConnected = liveState?.connectionState == com.omni.syncbridge.audioaccessory.AudioAccessoryConnectionState.CONNECTED
-    val batteryLabel = when (val b = liveState?.battery) {
+    val batteryLabel = if (!isConnected) null else when (val b = liveState?.battery) {
         is com.omni.syncbridge.audioaccessory.BatteryTelemetry.SingleUnit -> "${b.levelPercent}%"
         is com.omni.syncbridge.audioaccessory.BatteryTelemetry.TriUnit ->
             listOfNotNull(
@@ -1305,9 +1318,9 @@ private fun BluetoothAudioAccessoryCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (isConnected) "Connected" else saved.formFactor.label,
+                        text = if (isConnected) "Connected" else "Disconnected",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = if (isConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.SemiBold
                     )
                     if (batteryLabel != null) {

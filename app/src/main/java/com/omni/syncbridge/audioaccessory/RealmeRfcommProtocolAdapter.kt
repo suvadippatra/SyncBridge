@@ -34,7 +34,8 @@ import java.util.concurrent.atomic.AtomicInteger
 class RealmeRfcommProtocolAdapter(
     private val macAddress: String,
     private val initialDisplayName: String,
-    private val onFindPhoneTriggered: (Boolean) -> Unit = {}
+    private val onFindPhoneTriggered: (Boolean) -> Unit = {},
+    private val isAudioConnectedProvider: (String) -> Boolean = { false }
 ) : AudioAccessoryProtocolAdapter {
 
     override val adapterId: String = AdapterIds.REALME_RFCOMM
@@ -53,6 +54,8 @@ class RealmeRfcommProtocolAdapter(
     private var outputStream: OutputStream? = null
     private var readerJob: Job? = null
     private var heartbeatJob: Job? = null
+    @Volatile
+    private var isVendorRfcommVerified: Boolean = false
     private var hardwareModel: RealmeProtocolFraming.RealmeHardwareModel =
         RealmeProtocolFraming.RealmeHardwareModel.OTHER
     private var systemEqualizer: android.media.audiofx.Equalizer? = null
@@ -83,6 +86,22 @@ class RealmeRfcommProtocolAdapter(
         withContext(Dispatchers.IO) {
             disconnect()
             activeDevice = device
+            val isLiveAudioConnected = isAudioConnectedProvider(macAddress)
+            if (!isLiveAudioConnected && !isDeviceSystemConnected(device)) {
+                _state.update {
+                    it.copy(
+                        displayName = saved.effectiveName,
+                        connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                        battery = BatteryTelemetry.Unknown,
+                        isVendorControlSupported = false,
+                        vendorUnsupportedNotice = null,
+                        lastError = "Headset is disconnected. Turn on your neckband/earbuds to connect.",
+                        statusNotice = "Disconnected"
+                    )
+                }
+                return@withContext Result.failure(IllegalStateException("Headset is not connected over Bluetooth audio"))
+            }
+
             initSystemAudioEffects()
             _state.update {
                 it.copy(
@@ -93,98 +112,113 @@ class RealmeRfcommProtocolAdapter(
                 )
             }
 
-            val opened = openRfcommSocket(device)
-            if (opened == null) {
-                val batteryPct = readHiddenBatteryLevel(device)
-                val isSystemBtConnected = isDeviceSystemConnected(device) || batteryPct in 0..100
-                val isBondedOrAudioActive = isSystemBtConnected || runCatching {
-                    device.bondState == BluetoothDevice.BOND_BONDED
-                }.getOrDefault(false)
-                if (isBondedOrAudioActive) {
-                    val isTws = _state.value.formFactor == AudioFormFactor.TWS_EARBUDS
-                    val battery = if (batteryPct in 0..100) {
-                        if (isTws) {
-                            BatteryTelemetry.TriUnit(leftPercent = batteryPct, rightPercent = batteryPct, casePercent = -1)
-                        } else {
-                            BatteryTelemetry.SingleUnit(levelPercent = batteryPct)
-                        }
-                    } else {
-                        _state.value.battery
+            val opened = openRfcommSocket(device, isLiveAudioConnected = isLiveAudioConnected)
+            if (opened != null) {
+                socket = opened
+                inputStream = opened.inputStream
+                outputStream = opened.outputStream
+                startReaderLoop()
+                _state.update {
+                    it.copy(
+                        connectionState = AudioAccessoryConnectionState.HANDSHAKING,
+                        statusNotice = "Handshaking..."
+                    )
+                }
+
+                // 1. Fast Handshake & Model Probe (600ms timeout so UI never lags)
+                val handshakeFrame = sendCommand(RealmeProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01), timeoutMs = 600L)
+                val productFrame = sendCommand(RealmeProtocolFraming.CMD_PRODUCT_ID, byteArrayOf(0x01), timeoutMs = 600L)
+                val batteryFrame = if (handshakeFrame == null && productFrame == null) {
+                    sendCommand(RealmeProtocolFraming.CMD_BATTERY, byteArrayOf(0x01), timeoutMs = 600L)
+                } else {
+                    null
+                }
+                isVendorRfcommVerified = handshakeFrame != null || productFrame != null || batteryFrame != null
+                if (isVendorRfcommVerified) {
+                    val detectedModelId = productFrame?.let {
+                        RealmeProtocolFraming.parseProductModelId(it.payload)
+                    } ?: saved.modelCode.ifBlank { "GENERIC" }
+                    hardwareModel = RealmeProtocolFraming.RealmeHardwareModel.fromModelId(detectedModelId)
+                    val resolvedFormFactor = when {
+                        hardwareModel != RealmeProtocolFraming.RealmeHardwareModel.OTHER -> hardwareModel.formFactor
+                        saved.formFactor != AudioFormFactor.UNKNOWN_AUDIO -> saved.formFactor
+                        else -> BluetoothAudioDetector.inferFormFactor(null, saved.effectiveName)
                     }
+                    val resolvedCaps = if (hardwareModel != RealmeProtocolFraming.RealmeHardwareModel.OTHER) {
+                        hardwareModel.capabilities
+                    } else {
+                        inferInitialCapabilities(saved.effectiveName)
+                    }
+
                     _state.update {
                         it.copy(
-                            connectionState = if (isSystemBtConnected) AudioAccessoryConnectionState.CONNECTED else AudioAccessoryConnectionState.DISCONNECTED,
-                            battery = battery,
-                            lastError = if (isSystemBtConnected) null else "Turn on headset and ensure it is connected in Bluetooth settings",
-                            statusNotice = if (isSystemBtConnected) "Connected (A2DP + DSP ready · RFCOMM retry on command)" else "Headset offline"
+                            modelCode = hardwareModel.modelId,
+                            modelDisplayName = hardwareModel.displayName,
+                            formFactor = resolvedFormFactor,
+                            capabilities = resolvedCaps,
+                            isVendorControlSupported = true,
+                            vendorUnsupportedNotice = null,
+                            connectionState = AudioAccessoryConnectionState.CONNECTED,
+                            statusNotice = "Connected (${hardwareModel.modelId})"
                         )
                     }
-                    if (isSystemBtConnected) {
-                        return@withContext Result.success(Unit)
+
+                    subscribePushEvents()
+                    refreshAll()
+                    startHeartbeatLoop()
+                    return@withContext Result.success(Unit)
+                } else {
+                    // Socket opened on a generic SPP/RFCOMM port that does not speak realme VENDOR_TL
+                    readerJob?.cancel()
+                    readerJob = null
+                    runCatching { inputStream?.close() }
+                    runCatching { outputStream?.close() }
+                    runCatching { opened.close() }
+                    inputStream = null
+                    outputStream = null
+                    socket = null
+                }
+            }
+
+            // If we reach here, vendor RFCOMM is unsupported/unavailable. Only stay connected if A2DP/HFP audio is actually connected!
+            if (isLiveAudioConnected) {
+                isVendorRfcommVerified = false
+                val batteryPct = readHiddenBatteryLevel(device)
+                val isTws = _state.value.formFactor == AudioFormFactor.TWS_EARBUDS
+                val battery = if (batteryPct in 0..100) {
+                    if (isTws) {
+                        BatteryTelemetry.TriUnit(leftPercent = batteryPct, rightPercent = batteryPct, casePercent = null)
+                    } else {
+                        BatteryTelemetry.SingleUnit(levelPercent = batteryPct)
                     }
+                } else {
+                    BatteryTelemetry.Unknown
                 }
                 _state.update {
                     it.copy(
-                        connectionState = AudioAccessoryConnectionState.DISCONNECTED,
-                        lastError = "Unable to open realme RFCOMM channel",
-                        statusNotice = "Connect failed"
+                        connectionState = AudioAccessoryConnectionState.CONNECTED,
+                        battery = battery,
+                        capabilities = AudioAccessoryCapabilities.SYSTEM_DSP_FALLBACK,
+                        isVendorControlSupported = false,
+                        vendorUnsupportedNotice = "Proprietary realme RFCOMM controls (ANC / Button Remap / Multipoint) are unsupported by this firmware channel. Real-time System DSP Equalizer & Bass Boost are active.",
+                        lastError = null,
+                        statusNotice = "Connected (Bluetooth Audio + System DSP)"
                     )
                 }
-                return@withContext Result.failure(IllegalStateException("RFCOMM Channel unavailable"))
-            }
-
-            socket = opened
-            inputStream = opened.inputStream
-            outputStream = opened.outputStream
-
-            startReaderLoop()
-            _state.update {
-                it.copy(
-                    connectionState = AudioAccessoryConnectionState.HANDSHAKING,
-                    statusNotice = "Handshaking..."
-                )
-            }
-
-            // 1. Handshake
-            sendCommand(RealmeProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01))
-
-            // 2. Model Auto-Detection
-            val productFrame = sendCommand(RealmeProtocolFraming.CMD_PRODUCT_ID, byteArrayOf(0x01))
-            val detectedModelId = productFrame?.let {
-                RealmeProtocolFraming.parseProductModelId(it.payload)
-            } ?: saved.modelCode.ifBlank { "GENERIC" }
-            hardwareModel = RealmeProtocolFraming.RealmeHardwareModel.fromModelId(detectedModelId)
-            val resolvedFormFactor = when {
-                hardwareModel != RealmeProtocolFraming.RealmeHardwareModel.OTHER -> hardwareModel.formFactor
-                saved.formFactor != AudioFormFactor.UNKNOWN_AUDIO -> saved.formFactor
-                else -> BluetoothAudioDetector.inferFormFactor(null, saved.effectiveName)
-            }
-            val resolvedCaps = if (hardwareModel != RealmeProtocolFraming.RealmeHardwareModel.OTHER) {
-                hardwareModel.capabilities
-            } else {
-                inferInitialCapabilities(saved.effectiveName)
+                return@withContext Result.success(Unit)
             }
 
             _state.update {
                 it.copy(
-                    modelCode = hardwareModel.modelId,
-                    modelDisplayName = hardwareModel.displayName,
-                    formFactor = resolvedFormFactor,
-                    capabilities = resolvedCaps,
-                    connectionState = AudioAccessoryConnectionState.CONNECTED,
-                    statusNotice = "Connected (${hardwareModel.modelId})"
+                    connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                    battery = BatteryTelemetry.Unknown,
+                    isVendorControlSupported = false,
+                    vendorUnsupportedNotice = null,
+                    lastError = "Headset is disconnected",
+                    statusNotice = "Disconnected"
                 )
             }
-
-            // 3. Subscribe to real-time push telemetry
-            subscribePushEvents()
-
-            // 4. Initial full state sync
-            refreshAll()
-
-            // 5. Start 20s Keep-Alive Heartbeat
-            startHeartbeatLoop()
-            Result.success(Unit)
+            return@withContext Result.failure(IllegalStateException("Headset is disconnected"))
         }
 
     override suspend fun disconnect() {
@@ -192,6 +226,7 @@ class RealmeRfcommProtocolAdapter(
         heartbeatJob = null
         readerJob?.cancel()
         readerJob = null
+        isVendorRfcommVerified = false
 
         pendingResponses.values.forEach { it.cancel() }
         pendingResponses.clear()
@@ -206,8 +241,10 @@ class RealmeRfcommProtocolAdapter(
         _state.update {
             it.copy(
                 connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                battery = BatteryTelemetry.Unknown,
                 isFitTestRunning = false,
                 isFindBudsActive = false,
+                lastError = null,
                 statusNotice = "Disconnected"
             )
         }
@@ -270,11 +307,16 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun setAncMode(mode: AncMode): Result<Unit> = withContext(Dispatchers.IO) {
-        if (!_state.value.capabilities.supportsAnc) {
-            return@withContext Result.failure(UnsupportedOperationException("ANC unsupported on this model"))
+        if (!_state.value.capabilities.supportsAnc || !isVendorRfcommVerified) {
+            _state.update { it.copy(lastError = "ANC control unsupported on current Bluetooth channel") }
+            return@withContext Result.failure(UnsupportedOperationException("ANC unsupported"))
         }
         val resp = sendCommand(RealmeProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte()))
-        if (resp != null && resp.payload.isNotEmpty() && resp.payload[0] == RealmeProtocolFraming.ERR_NOT_IN_EAR) {
+        if (resp == null) {
+            _state.update { it.copy(lastError = "Headset did not acknowledge ANC command") }
+            return@withContext Result.failure(IllegalStateException("No ANC response"))
+        }
+        if (resp.payload.isNotEmpty() && resp.payload[0] == RealmeProtocolFraming.ERR_NOT_IN_EAR) {
             _state.update { it.copy(lastError = "Wear both earbuds to switch ANC", isWornInEar = false) }
             return@withContext Result.failure(IllegalStateException("Earbuds not in ear"))
         }
@@ -516,10 +558,18 @@ class RealmeRfcommProtocolAdapter(
         enabled: Boolean,
         updater: (AudioAccessoryLiveState) -> AudioAccessoryLiveState
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        sendCommand(
+        if (!isVendorRfcommVerified) {
+            _state.update { it.copy(lastError = "Control unsupported on current Bluetooth channel") }
+            return@withContext Result.failure(UnsupportedOperationException("Vendor RFCOMM unavailable"))
+        }
+        val resp = sendCommand(
             RealmeProtocolFraming.CMD_FEATURE_SWITCH_SET,
             byteArrayOf(featureId, if (enabled) 0x01 else 0x00)
         )
+        if (resp == null) {
+            _state.update { it.copy(lastError = "Headset did not acknowledge command") }
+            return@withContext Result.failure(IllegalStateException("No response"))
+        }
         _state.update { updater(it).copy(lastError = null) }
         Result.success(Unit)
     }
@@ -571,14 +621,16 @@ class RealmeRfcommProtocolAdapter(
             } catch (_: Exception) {
                 // Socket closed or dropped
             } finally {
+                isVendorRfcommVerified = false
                 _state.update {
                     if (it.connectionState != AudioAccessoryConnectionState.DISCONNECTED) {
                         it.copy(
                             connectionState = AudioAccessoryConnectionState.DISCONNECTED,
-                            statusNotice = "RFCOMM link closed"
+                            battery = BatteryTelemetry.Unknown,
+                            statusNotice = "Disconnected"
                         )
                     } else {
-                        it
+                        it.copy(battery = BatteryTelemetry.Unknown)
                     }
                 }
             }
@@ -696,22 +748,11 @@ class RealmeRfcommProtocolAdapter(
     private suspend fun sendCommand(
         cmd: Int,
         payload: ByteArray,
-        timeoutMs: Long = 2200L
+        timeoutMs: Long = 700L
     ): RealmeProtocolFraming.RealmeFrame? {
         if (outputStream == null || socket?.isConnected != true) {
-            val dev = activeDevice
-            if (dev != null) {
-                val reopened = openRfcommSocket(dev)
-                if (reopened != null) {
-                    socket = reopened
-                    inputStream = reopened.inputStream
-                    outputStream = reopened.outputStream
-                    startReaderLoop()
-                    startHeartbeatLoop()
-                }
-            }
+            return null
         }
-        if (outputStream == null) return null
         val seq = seqCounter.getAndIncrement() and 0xFF
         val deferred = CompletableDeferred<RealmeProtocolFraming.RealmeFrame>()
         val key = cmd to seq
@@ -758,7 +799,7 @@ class RealmeRfcommProtocolAdapter(
         }
     }
 
-    private fun openRfcommSocket(device: BluetoothDevice): BluetoothSocket? {
+    private fun openRfcommSocket(device: BluetoothDevice, isLiveAudioConnected: Boolean): BluetoothSocket? {
         runCatching {
             @Suppress("DEPRECATION")
             val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
@@ -766,10 +807,13 @@ class RealmeRfcommProtocolAdapter(
                 adapter.cancelDiscovery()
             }
         }
-        val systemConnected = isDeviceSystemConnected(device) || readHiddenBatteryLevel(device) in 0..100
-        val primaryTimeoutMs = if (systemConnected) 2200L else 1500L
+        val systemConnected = isLiveAudioConnected || isDeviceSystemConnected(device)
+        if (!systemConnected) {
+            return null
+        }
+        val primaryTimeoutMs = 550L
 
-        // Attempt 1 (QuickBuds standard): Insecure RFCOMM to official oppointeraction / VENDOR_TL UUID
+        // Attempt 1: Insecure RFCOMM to official oppointeraction / VENDOR_TL UUID
         runCatching {
             val s = device.createInsecureRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
             if (connectSocketWithTimeout(s, primaryTimeoutMs)) return s
@@ -779,26 +823,19 @@ class RealmeRfcommProtocolAdapter(
             val s = device.createRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
             if (connectSocketWithTimeout(s, primaryTimeoutMs)) return s
         }
-        if (!systemConnected) {
-            // Device is not ACL-connected to the phone; avoid slow multi-channel probing
-            return null
-        }
-        // Attempt 3: Direct RFCOMM channel reflection fallback across primary Realme/Oppo channels (15, 1, 2)
-        val channels = listOf(RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT, 1, 2)
-        for (ch in channels) {
-            runCatching {
-                val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
-                val s = method.invoke(device, ch) as? BluetoothSocket
-                if (s != null && connectSocketWithTimeout(s, 1400L)) {
-                    return s
-                }
+        // Attempt 3: Direct RFCOMM Channel 15 reflection fallback
+        runCatching {
+            val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+            val s = method.invoke(device, RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT) as? BluetoothSocket
+            if (s != null && connectSocketWithTimeout(s, 450L)) {
+                return s
             }
-            runCatching {
-                val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                val s = method.invoke(device, ch) as? BluetoothSocket
-                if (s != null && connectSocketWithTimeout(s, 1400L)) {
-                    return s
-                }
+        }
+        runCatching {
+            val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+            val s = method.invoke(device, RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT) as? BluetoothSocket
+            if (s != null && connectSocketWithTimeout(s, 450L)) {
+                return s
             }
         }
         return null
@@ -916,7 +953,8 @@ class RealmeRfcommProtocolAdapter(
  * Factory registering the realme RFCOMM Channel 15 protocol inside [AudioAccessoryAdapterRegistry].
  */
 class RealmeAdapterFactory(
-    private val onFindPhoneTriggered: (Boolean) -> Unit
+    private val onFindPhoneTriggered: (Boolean) -> Unit,
+    private val isAudioConnectedProvider: (String) -> Boolean = { false }
 ) : AudioAccessoryAdapterFactory {
 
     override val adapterId: String = AdapterIds.REALME_RFCOMM
@@ -934,7 +972,8 @@ class RealmeAdapterFactory(
         return RealmeRfcommProtocolAdapter(
             macAddress = macAddress,
             initialDisplayName = displayName,
-            onFindPhoneTriggered = onFindPhoneTriggered
+            onFindPhoneTriggered = onFindPhoneTriggered,
+            isAudioConnectedProvider = isAudioConnectedProvider
         )
     }
 

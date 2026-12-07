@@ -178,6 +178,12 @@ class SyncBridgeSettingsStoreTest {
         store.setFontPreset(AppFontPreset.BOLD)
         store.setDynamicColor(false)
         store.setMaterialPalette(MaterialThemePalette.EMERALD)
+        assertFalse(store.announceCallerIdOnReceiver.value)
+        assertFalse(store.announceCallerIdOnHostAccessories.value)
+        assertFalse(store.autoReadIncomingSmsAloud.value)
+        store.setAnnounceCallerIdOnReceiver(true)
+        store.setAnnounceCallerIdOnHostAccessories(true)
+        store.setAutoReadIncomingSmsAloud(true)
 
         val reloaded = SyncBridgeSettingsStore(context)
         assertEquals(TopologyMode.HOST, reloaded.topologyMode.value)
@@ -197,6 +203,109 @@ class SyncBridgeSettingsStoreTest {
         assertEquals(AppFontPreset.BOLD, reloaded.fontPreset.value)
         assertFalse(reloaded.dynamicColor.value)
         assertEquals(MaterialThemePalette.EMERALD, reloaded.materialPalette.value)
+        assertTrue(reloaded.announceCallerIdOnReceiver.value)
+        assertTrue(reloaded.announceCallerIdOnHostAccessories.value)
+        assertTrue(reloaded.autoReadIncomingSmsAloud.value)
+    }
+
+    @Test
+    fun `voice announcement engine announces caller id on receiver and host accessory and converts sms to voice`() {
+        val spokenLog = mutableListOf<Pair<String, String>>()
+        val engine = com.omni.syncbridge.audio.VoiceAnnouncementEngine(context).apply {
+            testSpeakInterceptor = { text, utteranceId ->
+                spokenLog.add(utteranceId to text)
+            }
+        }
+
+        // 1. Disabled by default -> does not speak
+        val disabledResult = engine.announceIncomingCallIfEligible(
+            callId = "call-1",
+            callerDisplayName = "Alice Vance",
+            phoneNumber = "+15550199",
+            isSpam = false,
+            isReceiverDevice = true,
+            enabledOnReceiver = false,
+            enabledOnHostAccessories = false,
+            isHostAccessoryConnected = false
+        )
+        assertFalse(disabledResult)
+        assertTrue(spokenLog.isEmpty())
+
+        // 2. Receiver enabled -> announces caller ID
+        val receiverResult = engine.announceIncomingCallIfEligible(
+            callId = "call-1",
+            callerDisplayName = "Alice Vance",
+            phoneNumber = "+15550199",
+            isSpam = false,
+            isReceiverDevice = true,
+            enabledOnReceiver = true,
+            enabledOnHostAccessories = false,
+            isHostAccessoryConnected = false
+        )
+        assertTrue(receiverResult)
+        assertEquals(1, spokenLog.size)
+        assertTrue(spokenLog.last().second.contains("Incoming call from Alice Vance"))
+
+        // 3. Host enabled WITHOUT connected audio accessory -> stays silent (never blurts in backpack)
+        val hostNoAccessoryResult = engine.announceIncomingCallIfEligible(
+            callId = "call-2",
+            callerDisplayName = "Bob Builder",
+            phoneNumber = "+15550122",
+            isSpam = false,
+            isReceiverDevice = false,
+            enabledOnReceiver = false,
+            enabledOnHostAccessories = true,
+            isHostAccessoryConnected = false
+        )
+        assertFalse(hostNoAccessoryResult)
+        assertEquals(1, spokenLog.size)
+
+        // 4. Host enabled WITH connected audio accessory -> announces caller ID + spam warning
+        val hostWithAccessoryResult = engine.announceIncomingCallIfEligible(
+            callId = "call-3",
+            callerDisplayName = "Telemarketer",
+            phoneNumber = "+15550133",
+            isSpam = true,
+            isReceiverDevice = false,
+            enabledOnReceiver = false,
+            enabledOnHostAccessories = true,
+            isHostAccessoryConnected = true
+        )
+        assertTrue(hostWithAccessoryResult)
+        assertEquals(2, spokenLog.size)
+        assertTrue(spokenLog.last().second.contains("Spam warning. Incoming call from Telemarketer"))
+
+        // 5. Auto SMS-to-voice announcement
+        val smsAutoResult = engine.announceIncomingSmsIfEligible(
+            senderDisplayName = "Carol",
+            body = "Meeting starts in 5 minutes",
+            timestampMs = 1700000101L,
+            autoReadEnabled = true
+        )
+        assertTrue(smsAutoResult)
+        assertEquals(3, spokenLog.size)
+        assertTrue(spokenLog.last().second.contains("Message from Carol: Meeting starts in 5 minutes"))
+
+        // 6. On-demand toggleSpeakSmsMessage starts & stops speaking
+        val started = engine.toggleSpeakSmsMessage(
+            messageId = 202L,
+            senderDisplayName = "Dave",
+            body = "Can you call me back?"
+        )
+        assertTrue(started)
+        assertTrue(engine.isSpeaking.value)
+        assertEquals(202L, engine.activeSpeakingMessageId.value)
+
+        val toggledOff = engine.toggleSpeakSmsMessage(
+            messageId = 202L,
+            senderDisplayName = "Dave",
+            body = "Can you call me back?"
+        )
+        assertFalse(toggledOff)
+        assertFalse(engine.isSpeaking.value)
+        assertNull(engine.activeSpeakingMessageId.value)
+
+        engine.destroy()
     }
 
     @Test

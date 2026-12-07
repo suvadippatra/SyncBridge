@@ -1032,7 +1032,12 @@ fun OmniSyncAppUI(
                                     onMeshTypingChanged = { viewModel.sendOfflineMeshTyping(it) },
                                     onSendMeshVoiceMarker = { target -> viewModel.sendOfflineMeshVoiceMarker(target) },
                                     onPlayMeshVoiceClip = { b64 -> viewModel.playOfflineMeshVoiceClip(b64) },
-                                    onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) }
+                                    onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
+                                    activeSpeakingSmsMessageId = uiState.activeSpeakingSmsMessageId,
+                                    onSpeakSmsMessage = { msgId, sender, body ->
+                                        viewModel.toggleSpeakSmsMessage(msgId, sender, body)
+                                    },
+                                    onStopSpeakingSms = { viewModel.stopVoiceAnnouncement() }
                                 )
                             }
 
@@ -1156,6 +1161,15 @@ fun OmniSyncAppUI(
                                 },
                                 onShowDeviceLatencyTelemetryChange = { enabled ->
                                     viewModel.setShowDeviceLatencyTelemetry(enabled)
+                                },
+                                onAnnounceCallerIdOnReceiverChange = { enabled ->
+                                    viewModel.setAnnounceCallerIdOnReceiver(enabled)
+                                },
+                                onAnnounceCallerIdOnHostAccessoriesChange = { enabled ->
+                                    viewModel.setAnnounceCallerIdOnHostAccessories(enabled)
+                                },
+                                onAutoReadIncomingSmsAloudChange = { enabled ->
+                                    viewModel.setAutoReadIncomingSmsAloud(enabled)
                                 }
                             )
                         }
@@ -2702,7 +2716,12 @@ private fun WorkspacePaneForPeer(
         onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
         onRequestHostStorageAccess = { viewModel.requestHostStoragePermission(peerId) },
         showDeviceLatencyTelemetry = uiState.showDeviceLatencyTelemetry,
-        networkTelemetry = uiState.networkTelemetry
+        networkTelemetry = uiState.networkTelemetry,
+        activeSpeakingSmsMessageId = uiState.activeSpeakingSmsMessageId,
+        onSpeakSmsMessage = { msgId, sender, body ->
+            viewModel.toggleSpeakSmsMessage(msgId, sender, body)
+        },
+        onStopSpeakingSms = { viewModel.stopVoiceAnnouncement() }
     )
 }
 

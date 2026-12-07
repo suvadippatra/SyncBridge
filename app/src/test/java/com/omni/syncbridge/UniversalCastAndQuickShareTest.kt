@@ -29,12 +29,21 @@ class UniversalCastAndQuickShareTest {
 
         val (singleTitle, singleBody) = HybridTransportService.formatCleanNotificationStatus(
             peerNames = listOf("Galaxy Tab S9"),
-            hasWifiLink = true,
+            hasWifiLink = false,
             hasBluetoothLink = true,
             isBackpackMode = false
         )
         assertEquals("Connected to Galaxy Tab S9", singleTitle)
-        assertEquals("Wi-Fi & Bluetooth · Active", singleBody)
+        assertEquals("Bluetooth · Active", singleBody)
+
+        val (wifiElevatedTitle, wifiElevatedBody) = HybridTransportService.formatCleanNotificationStatus(
+            peerNames = listOf("Galaxy Tab S9"),
+            hasWifiLink = true,
+            hasBluetoothLink = true,
+            isBackpackMode = false
+        )
+        assertEquals("Connected to Galaxy Tab S9", wifiElevatedTitle)
+        assertEquals("Wi-Fi · Active", wifiElevatedBody)
 
         val (transferTitle, transferBody) = HybridTransportService.formatCleanNotificationStatus(
             peerNames = listOf("Pixel 9 Pro"),

@@ -54,11 +54,12 @@ fun OnboardingScene(
     val tertiary = MaterialTheme.colorScheme.tertiary
     val secondary = MaterialTheme.colorScheme.secondary
     val outline = MaterialTheme.colorScheme.outline
-    val tileSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val tileSurfaceColor = MaterialTheme.colorScheme.surfaceContainer
+    val shouldAnimate = isActive && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
 
     Surface(
         shape = RoundedCornerShape(24.dp),
-        color = tileSurfaceColor.copy(alpha = 0.55f),
+        color = tileSurfaceColor,
         border = BorderStroke(
             width = 1.dp,
             color = primary.copy(alpha = 0.16f)
@@ -84,11 +85,11 @@ fun OnboardingScene(
             contentAlignment = Alignment.Center
         ) {
             when (stepId) {
-                "bluetooth_wifi" -> DiscoverySonarScene(primary, tertiary, outline, isActive)
-                "calls_contacts" -> RingingCallHandoffScene(primary, tertiary, secondary, isActive)
-                "sms_otp" -> SmsOtpAutoCopyScene(primary, tertiary, outline, isActive)
-                "storage_files" -> CurvedFileStreamScene(primary, tertiary, secondary, isActive)
-                else -> BellAndBatteryShieldScene(primary, tertiary, secondary, outline, isActive)
+                "bluetooth_wifi" -> DiscoverySonarScene(primary, tertiary, outline, shouldAnimate)
+                "calls_contacts" -> RingingCallHandoffScene(primary, tertiary, secondary, shouldAnimate)
+                "sms_otp" -> SmsOtpAutoCopyScene(primary, tertiary, outline, shouldAnimate)
+                "storage_files" -> CurvedFileStreamScene(primary, tertiary, secondary, shouldAnimate)
+                else -> BellAndBatteryShieldScene(primary, tertiary, secondary, outline, shouldAnimate)
             }
         }
     }
@@ -101,16 +102,21 @@ private fun DiscoverySonarScene(
     outline: Color,
     isActive: Boolean
 ) {
-    val transition = rememberInfiniteTransition(label = "sonar_scene")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = if (isActive) 1f else 0.5f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sonar_phase"
-    )
+    val phase = if (isActive) {
+        val transition = rememberInfiniteTransition(label = "sonar_scene")
+        val animated by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2400, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sonar_phase"
+        )
+        animated
+    } else {
+        0.5f
+    }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val safeMarginX = 28.dp.toPx()
@@ -249,25 +255,34 @@ private fun RingingCallHandoffScene(
     secondary: Color,
     isActive: Boolean
 ) {
-    val transition = rememberInfiniteTransition(label = "call_scene")
-    val shake by transition.animateFloat(
-        initialValue = -7f,
-        targetValue = if (isActive) 7f else 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "phone_shake"
-    )
-    val wavePhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = if (isActive) 1f else 0.5f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "voice_wave"
-    )
+    val shake: Float
+    val wavePhase: Float
+    if (isActive) {
+        val transition = rememberInfiniteTransition(label = "call_scene")
+        val s by transition.animateFloat(
+            initialValue = -7f,
+            targetValue = 7f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "phone_shake"
+        )
+        val w by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1800, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "voice_wave"
+        )
+        shake = s
+        wavePhase = w
+    } else {
+        shake = 0f
+        wavePhase = 0.5f
+    }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val leftX = size.width * 0.16f
@@ -342,16 +357,21 @@ private fun SmsOtpAutoCopyScene(
     outline: Color,
     isActive: Boolean
 ) {
-    val transition = rememberInfiniteTransition(label = "otp_scene")
-    val progress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = if (isActive) 6.5f else 6f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "otp_digits"
-    )
+    val progress = if (isActive) {
+        val transition = rememberInfiniteTransition(label = "otp_scene")
+        val p by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 6.5f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "otp_digits"
+        )
+        p
+    } else {
+        6f
+    }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val cy = size.height / 2f
@@ -395,16 +415,21 @@ private fun CurvedFileStreamScene(
     secondary: Color,
     isActive: Boolean
 ) {
-    val transition = rememberInfiniteTransition(label = "file_scene")
-    val flight by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = if (isActive) 1f else 0.5f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "file_flight"
-    )
+    val flight = if (isActive) {
+        val transition = rememberInfiniteTransition(label = "file_scene")
+        val f by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "file_flight"
+        )
+        f
+    } else {
+        0.5f
+    }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val startX = size.width * 0.16f
@@ -505,25 +530,34 @@ private fun BellAndBatteryShieldScene(
     outline: Color,
     isActive: Boolean
 ) {
-    val transition = rememberInfiniteTransition(label = "bell_battery_scene")
-    val flowPhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = if (isActive) 1f else 0.55f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "notif_flow_phase"
-    )
-    val pulse by transition.animateFloat(
-        initialValue = 0.88f,
-        targetValue = if (isActive) 1.12f else 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "notif_pulse"
-    )
+    val flowPhase: Float
+    val pulse: Float
+    if (isActive) {
+        val transition = rememberInfiniteTransition(label = "bell_battery_scene")
+        val f by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "notif_flow_phase"
+        )
+        val p by transition.animateFloat(
+            initialValue = 0.88f,
+            targetValue = 1.12f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "notif_pulse"
+        )
+        flowPhase = f
+        pulse = p
+    } else {
+        flowPhase = 0.55f
+        pulse = 1.0f
+    }
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val safePadX = 24.dp.toPx()

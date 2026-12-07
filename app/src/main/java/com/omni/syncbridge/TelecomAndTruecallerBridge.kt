@@ -63,7 +63,10 @@ class TelecomAndTruecallerBridge(
     private val context: Context,
     private val headphoneController: HeadphoneMultipointController,
     private val onSendPacket: (ControlPacket) -> Boolean,
-    private val onCallEnded: () -> Unit = {}
+    private val onCallEnded: () -> Unit = {},
+    private val onHostIncomingCallHook: (ControlPacket.CallEventPacket) -> Unit = {},
+    private val onRemoteIncomingCallHook: (ControlPacket.CallEventPacket) -> Unit = {},
+    private val onCallTerminatedHook: (String) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -814,6 +817,11 @@ class TelecomAndTruecallerBridge(
 
         onSendPacket(packet)
         headphoneController.onCallStateUpdated(packet.callId, callState)
+        if (callState == CallSyncState.RINGING) {
+            onHostIncomingCallHook(packet)
+        } else if (isEnded) {
+            onCallTerminatedHook(packet.callId)
+        }
 
         val updatedRecent = if (isEnded) {
             onCallEnded()
@@ -885,6 +893,9 @@ class TelecomAndTruecallerBridge(
         )
 
         onSendPacket(updatedPacket)
+        if (callState == CallSyncState.RINGING) {
+            onHostIncomingCallHook(updatedPacket)
+        }
 
         _state.value = _state.value.copy(
             activeCall = updatedPacket,
@@ -909,10 +920,13 @@ class TelecomAndTruecallerBridge(
         if (isEnded) {
             stopDurationTicker()
             cancelRemoteCallDndBypassNotification()
+            onCallTerminatedHook(packet.callId)
         } else if (packet.state == CallSyncState.RINGING) {
             postRemoteCallDndBypassNotification(packet)
+            onRemoteIncomingCallHook(packet)
         } else if (packet.state == CallSyncState.ACTIVE) {
             cancelRemoteCallDndBypassNotification()
+            onCallTerminatedHook(packet.callId)
             ensureDurationTickerRunning()
         } else if (packet.state == CallSyncState.HOLDING) {
             durationTickerJob?.cancel()

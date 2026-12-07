@@ -47,15 +47,9 @@ class MainActivity : ComponentActivity() {
             val useDarkTheme = resolveUseDarkTheme(uiState.themeMode)
 
             LaunchedEffect(useDarkTheme) {
-                val barStyle = if (useDarkTheme) {
-                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-                } else {
-                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
-                }
-                enableEdgeToEdge(
-                    statusBarStyle = barStyle,
-                    navigationBarStyle = barStyle
-                )
+                val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+                insetsController.isAppearanceLightStatusBars = !useDarkTheme
+                insetsController.isAppearanceLightNavigationBars = !useDarkTheme
                 if (isInMultiWindowMode) {
                     WindowCompat.setDecorFitsSystemWindows(window, true)
                 }

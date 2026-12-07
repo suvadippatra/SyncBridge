@@ -68,7 +68,10 @@ fun CommsHubScreen(
     onMeshTypingChanged: (Boolean) -> Unit = {},
     onSendMeshVoiceMarker: (String) -> Unit = {},
     onPlayMeshVoiceClip: (String) -> Unit = {},
-    onSendDtmf: (Char) -> Unit = {}
+    onSendDtmf: (Char) -> Unit = {},
+    activeSpeakingSmsMessageId: Long? = null,
+    onSpeakSmsMessage: (messageId: Long, senderDisplayName: String, body: String) -> Unit = { _, _, _ -> },
+    onStopSpeakingSms: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val config = LocalConfiguration.current
@@ -325,7 +328,21 @@ fun CommsHubScreen(
                         rightPane = {
                             if (selectedSection == 2 && activeChatAddress != null) {
                                 val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
-                                DrillDownSmsChatThreadView(address = activeChatAddress!!, senderName = activeChatName, messages = messages, draftBody = smsDraftBody, onDraftChange = { smsDraftBody = it }, onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } }, onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) }, onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null }, showBackButton = false, onCopyOtp = onCopyOtp)
+                                DrillDownSmsChatThreadView(
+                                    address = activeChatAddress!!,
+                                    senderName = activeChatName,
+                                    messages = messages,
+                                    draftBody = smsDraftBody,
+                                    onDraftChange = { smsDraftBody = it },
+                                    onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } },
+                                    onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) },
+                                    onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null },
+                                    showBackButton = false,
+                                    onCopyOtp = onCopyOtp,
+                                    activeSpeakingMessageId = activeSpeakingSmsMessageId,
+                                    onSpeakMessage = onSpeakSmsMessage,
+                                    onStopSpeaking = onStopSpeakingSms
+                                )
                             } else {
                                 NativeT9DialpadView(
                                     dialInput = dialInput,
@@ -350,7 +367,21 @@ fun CommsHubScreen(
                     2 -> {
                         if (activeChatAddress != null) {
                             val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
-                            DrillDownSmsChatThreadView(address = activeChatAddress!!, senderName = activeChatName, messages = messages, draftBody = smsDraftBody, onDraftChange = { smsDraftBody = it }, onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } }, onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) }, onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null }, showBackButton = true, onCopyOtp = onCopyOtp)
+                            DrillDownSmsChatThreadView(
+                                address = activeChatAddress!!,
+                                senderName = activeChatName,
+                                messages = messages,
+                                draftBody = smsDraftBody,
+                                onDraftChange = { smsDraftBody = it },
+                                onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } },
+                                onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) },
+                                onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null },
+                                showBackButton = true,
+                                onCopyOtp = onCopyOtp,
+                                activeSpeakingMessageId = activeSpeakingSmsMessageId,
+                                onSpeakMessage = onSpeakSmsMessage,
+                                onStopSpeaking = onStopSpeakingSms
+                            )
                         } else {
                             SmsThreadsListView(smsThreads = personalData.smsThreads, hasMore = personalData.hasMoreSmsThreads, activeChatAddress = null, onSelectThread = { t -> activeChatThreadId = t.threadId; activeChatAddress = t.address; activeChatName = t.contactName; onSelectSmsThread(t.threadId, t.address) }, onSyncSmsThreads = onSyncSmsThreads, onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) })
                         }

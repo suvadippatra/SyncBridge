@@ -110,6 +110,7 @@ class PersonalDataSyncManager(
     private val localDeviceIdProvider: () -> String = { "" },
     private val autoCopyOtpProvider: () -> Boolean = { true },
     private val isBluetoothOnlyProvider: () -> Boolean = { false },
+    private val onIncomingSmsForVoiceAnnouncement: (senderDisplayName: String, body: String, timestampMs: Long) -> Unit = { _, _, _ -> },
     private val onSendPacket: (ControlPacket) -> Boolean
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -936,6 +937,8 @@ class PersonalDataSyncManager(
                 "Incoming SMS from $sender synced"
             }
         )
+        val resolvedSenderName = lookupContactNameByNumber(sender) ?: sender
+        onIncomingSmsForVoiceAnnouncement(resolvedSenderName, body, timestampMs)
         return otpPayload
     }
 
@@ -1022,6 +1025,16 @@ class PersonalDataSyncManager(
                 }
             }
             postHighPriorityOtpNotification(otp)
+        }
+
+        // Trigger optional SMS voice announcement if a brand-new incoming message arrived in the latest thread
+        if (packet.pageOffset == 0 && packet.threadId == null) {
+            val newestThread = packet.threads.maxByOrNull { it.lastTimestampMs }
+            val newestIncoming = newestThread?.recentMessages?.lastOrNull { !it.isOutgoing }
+            if (newestThread != null && newestIncoming != null && (now - newestIncoming.timestampMs) <= 45_000L) {
+                val senderLabel = newestThread.contactName?.takeIf { it.isNotBlank() } ?: newestThread.address
+                onIncomingSmsForVoiceAnnouncement(senderLabel, newestIncoming.body, newestIncoming.timestampMs)
+            }
         }
     }
 

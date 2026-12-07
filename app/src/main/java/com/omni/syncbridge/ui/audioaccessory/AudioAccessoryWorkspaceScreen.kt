@@ -302,7 +302,7 @@ fun AudioAccessoryWorkspaceScreen(
                             }
                         }
 
-                        BatteryStrip(liveState.battery)
+                        BatteryStrip(if (isConnected) liveState.battery else BatteryTelemetry.Unknown)
 
                         if (liveState.lastError != null) {
                             Surface(
@@ -336,6 +336,38 @@ fun AudioAccessoryWorkspaceScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("Stop Find My Phone Ring")
                             }
+                        }
+                    }
+                }
+            }
+
+            if (isConnected && !liveState.isVendorControlSupported && !liveState.vendorUnsupportedNotice.isNullOrBlank()) {
+                item {
+                    ElevatedCard(
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("accessory_vendor_unsupported_card")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.BluetoothConnected,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Text(
+                                text = liveState.vendorUnsupportedNotice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
                 }

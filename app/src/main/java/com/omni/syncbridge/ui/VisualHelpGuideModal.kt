@@ -173,6 +173,15 @@ private val VISUAL_HELP_ITEMS = listOf(
         summary = "Sends Ed25519-signed, forward-secret X3DH + Symmetric Chain Ratchet encrypted messages and 8 kHz IMA-ADPCM PTT voice clips without internet or routers using Pairless BLE Insecure L2CAP CoC, Wi-Fi Aware NAN, and SyncBridge LAN/BT relay with StoreDigest epidemic sync (up to 7 hops), LRU deduplication, and 3-second typing indicators.",
         howToUse = "Open Phone/Comms -> tap the 'Mesh' segment tab to chat or send playable PTT voice clips across nearby devices.",
         sketchType = HelpSketchType.CALL_SMS_RELAY
+    ),
+    VisualHelpItem(
+        id = "caller_id_and_sms_voice",
+        category = HelpCategory.COMMS,
+        title = "Caller ID Voice Announcement & SMS-to-Voice Reader",
+        badge = "Settings -> Audio / Comms",
+        summary = "Optionally speaks incoming Caller ID aloud on Receiver devices or on Bluetooth earbuds, neckbands, and wired headsets connected to the Host (never over the Host's internal speaker in a backpack). Also converts incoming SMS and text messages to voice automatically or on demand via the speaker button inside any SMS chat thread.",
+        howToUse = "Enable toggles in Settings -> Audio & Headphones or Notifications & OTP, or tap the Speaker icon on any SMS bubble.",
+        sketchType = HelpSketchType.HEADPHONE_SWITCH
     )
 )
 

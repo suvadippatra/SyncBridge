@@ -376,7 +376,7 @@ class BluetoothRfcommTransport(
         }
     }
 
-    fun connectToDevice(macAddress: String) {
+    fun connectToDevice(macAddress: String, l2capPsmOverride: Int = 0) {
         val normalizedMac = macAddress.trim().uppercase()
         if (normalizedMac.isBlank()) return
         if (!isBluetoothEnabled() || !hasConnectPermission()) {
@@ -390,6 +390,16 @@ class BluetoothRfcommTransport(
         isRunning = true
         registerStateReceiver()
         startAcceptLoops()
+        if (l2capPsmOverride > 0) {
+            discoveredMap.compute(normalizedMac) { _, existing ->
+                (existing ?: DiscoveredBtDevice(
+                    name = "SyncBridge Peer",
+                    macAddress = normalizedMac,
+                    supportsSyncBridgeUuid = true,
+                    isBleVerifiedSyncBridge = true
+                )).copy(l2capPsm = l2capPsmOverride)
+            }
+        }
         val device = liveDeviceHandles[normalizedMac]
             ?: runCatching { adapter.getRemoteDevice(normalizedMac) }.getOrNull()
             ?: run {
@@ -537,7 +547,8 @@ class BluetoothRfcommTransport(
             (cleanId.isNotEmpty() && entry.peerDeviceId.isNotEmpty() && (
                 entry.peerDeviceId.equals(cleanId, ignoreCase = true) ||
                     entry.peerDeviceId.equals(shortId, ignoreCase = true) ||
-                    cleanId.startsWith(entry.peerDeviceId, ignoreCase = true)
+                    cleanId.startsWith(entry.peerDeviceId, ignoreCase = true) ||
+                    entry.peerDeviceId.startsWith(shortId, ignoreCase = true)
                 )) ||
                 (cleanName.isNotEmpty() && entry.name.isNotEmpty() && (
                     entry.name.equals(cleanName, ignoreCase = true) ||

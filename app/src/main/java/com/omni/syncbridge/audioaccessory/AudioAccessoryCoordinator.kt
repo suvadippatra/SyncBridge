@@ -32,22 +32,49 @@ class AudioAccessoryCoordinator(
 
     val registry: AudioAccessoryAdapterRegistry = AudioAccessoryAdapterRegistry(
         factories = listOf(
-            RealmeAdapterFactory(onFindPhoneTriggered = { ringing -> handleFindMyPhoneAlert(ringing) }),
+            RealmeAdapterFactory(
+                onFindPhoneTriggered = { ringing -> handleFindMyPhoneAlert(ringing) },
+                isAudioConnectedProvider = { mac -> detector.isDeviceAudioConnected(mac) }
+            ),
             GenericBluetoothAdapterFactory(
                 context = context.applicationContext,
                 headphoneControllerProvider = headphoneControllerProvider
             )
-            // Future adapters plug in here without touching Detector, ViewModel, or UI:
-            // SonyMdrProtocolAdapterFactory(...),
-            // SamsungBudsProtocolAdapterFactory(...),
-            // NothingCmfProtocolAdapterFactory(...)
         )
     )
 
     val detector: BluetoothAudioDetector = BluetoothAudioDetector(
         context = context.applicationContext,
         registry = registry,
-        savedMacsProvider = { settingsStore.savedAudioAccessories.value.map { it.macAddress }.toSet() }
+        savedMacsProvider = { settingsStore.savedAudioAccessories.value.map { it.macAddress }.toSet() },
+        onAudioConnectionChanged = { mac, isConnected ->
+            val normalized = mac.uppercase()
+            val isSaved = settingsStore.savedAudioAccessories.value.any {
+                it.macAddress.equals(normalized, ignoreCase = true)
+            }
+            if (isSaved) {
+                scope.launch(Dispatchers.IO) {
+                    if (isConnected) {
+                        connectAccessory(normalized)
+                    } else {
+                        reconnectJobs.remove(normalized)?.cancel()
+                        activeAdapters[normalized]?.disconnect()
+                        _uiState.update { state ->
+                            val prev = state.liveStatesByMac[normalized] ?: return@update state
+                            state.copy(
+                                liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
+                                    connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                                    battery = BatteryTelemetry.Unknown,
+                                    isFitTestRunning = false,
+                                    isFindBudsActive = false,
+                                    statusNotice = "Disconnected"
+                                ))
+                            )
+                        }
+                    }
+                }
+            }
+        }
     )
 
     private val activeAdapters = ConcurrentHashMap<String, AudioAccessoryProtocolAdapter>()
@@ -245,6 +272,7 @@ class AudioAccessoryCoordinator(
             state.copy(
                 liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
                     connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                    battery = BatteryTelemetry.Unknown,
                     statusNotice = "Disconnected"
                 ))
             )

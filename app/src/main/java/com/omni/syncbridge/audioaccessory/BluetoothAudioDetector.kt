@@ -35,7 +35,8 @@ import java.util.concurrent.ConcurrentHashMap
 class BluetoothAudioDetector(
     private val context: Context,
     private val registry: AudioAccessoryAdapterRegistry,
-    private val savedMacsProvider: () -> Set<String>
+    private val savedMacsProvider: () -> Set<String>,
+    private val onAudioConnectionChanged: (macAddress: String, isConnected: Boolean) -> Unit = { _, _ -> }
 ) {
     private val bluetoothManager: BluetoothManager? =
         context.getSystemService(BluetoothManager::class.java)
@@ -90,8 +91,39 @@ class BluetoothAudioDetector(
                     _isScanning.value = false
                 }
 
-                BluetoothDevice.ACTION_ACL_CONNECTED,
-                BluetoothDevice.ACTION_ACL_DISCONNECTED,
+                BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                    refreshBondedCandidates()
+                    val device = extractBluetoothDevice(intent)
+                    val mac = device?.address?.uppercase()
+                    if (!mac.isNullOrBlank() && isDeviceAudioConnected(mac)) {
+                        onAudioConnectionChanged(mac, true)
+                    }
+                }
+
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                    val device = extractBluetoothDevice(intent)
+                    val mac = device?.address?.uppercase()
+                    refreshBondedCandidates()
+                    if (!mac.isNullOrBlank()) {
+                        onAudioConnectionChanged(mac, false)
+                    }
+                }
+
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
+                    val device = extractBluetoothDevice(intent)
+                    val mac = device?.address?.uppercase()
+                    val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
+                    refreshBondedCandidates()
+                    if (!mac.isNullOrBlank()) {
+                        if (state == BluetoothProfile.STATE_CONNECTED) {
+                            onAudioConnectionChanged(mac, true)
+                        } else if (state == BluetoothProfile.STATE_DISCONNECTED && !isDeviceAudioConnected(mac)) {
+                            onAudioConnectionChanged(mac, false)
+                        }
+                    }
+                }
+
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
                     refreshBondedCandidates()
                 }
@@ -214,7 +246,7 @@ class BluetoothAudioDetector(
         publishSortedCandidates()
     }
 
-    private fun isDeviceAudioConnected(mac: String): Boolean {
+    fun isDeviceAudioConnected(mac: String): Boolean {
         val target = mac.uppercase()
         val a2dpHit = runCatching {
             a2dpProxy?.connectedDevices?.any { it.address.equals(target, ignoreCase = true) } == true
@@ -243,6 +275,8 @@ class BluetoothAudioDetector(
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

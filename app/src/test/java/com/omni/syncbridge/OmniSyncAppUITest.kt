@@ -115,12 +115,22 @@ class OmniSyncAppUITest {
         composeRule.onNodeWithTag("cast_receiver_full_screen").assertDoesNotExist()
         composeRule.onNodeWithTag("persistent_status_bar").assertIsDisplayed()
 
-        // Save a peer via QR payload -> offline tabs remain hidden until live connectedPeers is non-empty
+        // Unverified QR scan stays pending until live handshake completes (no one-sided saved peer card)
         composeRule.runOnUiThread<Unit> {
             vm.connectFromQrPayload(
                 ControlPacket.QrPairingPayload(
+                    deviceId = "peer-unverified",
+                    deviceName = "Unverified Host",
+                    btMac = "AA:BB:CC:DD:EE:99",
+                    hasSimCard = true,
+                    topologyMode = TopologyMode.HOST
+                )
+            )
+            // Seed a previously verified saved peer to test offline workspace inspection
+            vm.upsertSavedPeer(
+                SavedPeerRecord(
                     deviceId = "peer-pixel",
-                    deviceName = "Pixel Host",
+                    customName = "Pixel Host",
                     btMac = "AA:BB:CC:DD:EE:01",
                     hasSimCard = true,
                     topologyMode = TopologyMode.HOST
@@ -128,6 +138,7 @@ class OmniSyncAppUITest {
             )
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("peer_card_peer-unverified").assertDoesNotExist()
         composeRule.onNodeWithTag("nav_studio").assertDoesNotExist()
         composeRule.onNodeWithTag("nav_comms").assertDoesNotExist()
         composeRule.onNodeWithTag("nav_files").assertDoesNotExist()

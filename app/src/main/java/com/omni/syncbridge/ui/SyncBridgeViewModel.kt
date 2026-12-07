@@ -135,7 +135,12 @@ data class SyncBridgeUiState(
     val showDeviceLatencyTelemetry: Boolean = false,
     val networkTelemetry: com.omni.syncbridge.transport.NetworkTelemetryDashboardState =
         com.omni.syncbridge.transport.NetworkTelemetryDashboardState(),
-    val remoteAppCatalog: List<RemoteAppEntry> = emptyList()
+    val remoteAppCatalog: List<RemoteAppEntry> = emptyList(),
+    val announceCallerIdOnReceiver: Boolean = false,
+    val announceCallerIdOnHostAccessories: Boolean = false,
+    val autoReadIncomingSmsAloud: Boolean = false,
+    val isSpeakingVoiceAnnouncement: Boolean = false,
+    val activeSpeakingSmsMessageId: Long? = null
 )
 
 /**
@@ -206,6 +211,9 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt, targetDeviceId = targetId, preferLowPowerBt = preferBt) ?: false
             }
         )
+    }
+    private val fallbackVoiceAnnouncementEngine by lazy {
+        com.omni.syncbridge.audio.VoiceAnnouncementEngine(application)
     }
     private val fallbackAudioAccessoryCoordinator by lazy {
         com.omni.syncbridge.audioaccessory.AudioAccessoryCoordinator(
@@ -317,7 +325,10 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             localSpeakerMonitorEnabled = settingsStore.localSpeakerMonitorEnabled.value,
             backgroundAutoReconnectDefault = settingsStore.backgroundAutoReconnectDefault.value,
             wakeOnDemandCommandsEnabled = settingsStore.wakeOnDemandCommandsEnabled.value,
-            showDeviceLatencyTelemetry = settingsStore.showDeviceLatencyTelemetry.value
+            showDeviceLatencyTelemetry = settingsStore.showDeviceLatencyTelemetry.value,
+            announceCallerIdOnReceiver = settingsStore.announceCallerIdOnReceiver.value,
+            announceCallerIdOnHostAccessories = settingsStore.announceCallerIdOnHostAccessories.value,
+            autoReadIncomingSmsAloud = settingsStore.autoReadIncomingSmsAloud.value
         )
     )
     val uiState: StateFlow<SyncBridgeUiState> = _uiState.asStateFlow()
@@ -606,6 +617,19 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                         )
                     }
                 }
+            }
+            launch {
+                combine(
+                    router.voiceAnnouncementEngine.isSpeaking,
+                    router.voiceAnnouncementEngine.activeSpeakingMessageId
+                ) { speaking, msgId ->
+                    _uiState.update {
+                        it.copy(
+                            isSpeakingVoiceAnnouncement = speaking,
+                            activeSpeakingSmsMessageId = msgId
+                        )
+                    }
+                }.collect()
             }
         }
     }
@@ -1505,6 +1529,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(isConnectingPeerId = null) }
     }
     fun disconnectBluetoothDevice(deviceId: String) { (boundRouter ?: HybridTransportService.activeRouter)?.disconnectBtDevice(deviceId) }
+    fun upsertSavedPeer(record: SavedPeerRecord) { settingsStore.upsertSavedPeer(record); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
     fun removeSavedPeer(deviceId: String) { settingsStore.removeSavedPeer(deviceId); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
     fun renameSavedPeer(deviceId: String, name: String) { settingsStore.renameSavedPeer(deviceId, name); _uiState.update { it.copy(savedPeers = settingsStore.savedPeers.value) } }
     fun setDefaultSavedPeer(deviceId: String) { settingsStore.setDefaultPeerId(deviceId); _uiState.update { it.copy(defaultPeerId = deviceId, savedPeers = settingsStore.savedPeers.value) } }
@@ -1539,7 +1564,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
     fun prepareBluetoothQrHost() {
         val router = boundRouter ?: HybridTransportService.activeRouter
-        router?.startBtDiscoveryScan()
+        router?.prepareBluetoothQrHost()
         val updated = buildLocalQrPairingPayload(QrTransportMode.BLUETOOTH)
         _uiState.update { it.copy(localQrPairingPayload = updated) }
     }
@@ -1605,29 +1630,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
     fun connectFromQrPayload(payload: ControlPacket.QrPairingPayload) {
-        val existingSaved = settingsStore.getSavedPeer(payload.deviceId)
-        val fastIp = payload.lanIpv4.ifBlank { payload.lastKnownIp.orEmpty() }
-        val s = SavedPeerRecord(
-            deviceId = payload.deviceId,
-            customName = existingSaved?.customName?.ifBlank { payload.deviceName } ?: payload.deviceName,
-            btMac = payload.btMac.ifBlank { existingSaved?.btMac.orEmpty() },
-            wifiDirectMac = payload.wifiDirectMac.ifBlank { existingSaved?.wifiDirectMac.orEmpty() },
-            lastIp = fastIp.ifBlank { existingSaved?.lastIp },
-            isDefault = true,
-            savedHotspotSsid = payload.wifiDirectSsid.ifBlank { existingSaved?.savedHotspotSsid },
-            savedHotspotPassword = payload.wifiDirectPassphrase.ifBlank { existingSaved?.savedHotspotPassword },
-            hasSimCard = payload.hasSimCard || (existingSaved?.hasSimCard == true),
-            topologyMode = payload.topologyMode,
-            sessionAuthToken = payload.sessionAuthToken.ifBlank { existingSaved?.sessionAuthToken.orEmpty() }
-        )
-        settingsStore.upsertSavedPeer(s)
         val targetKey = payload.deviceId.ifBlank {
             payload.btMac.ifBlank { payload.lanIpv4.ifBlank { payload.groupOwnerIp } }
         }
         _uiState.update {
             it.copy(
-                savedPeers = settingsStore.savedPeers.value,
-                defaultPeerId = payload.deviceId,
                 isConnectingPeerId = targetKey
             )
         }
@@ -1659,6 +1666,44 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         settingsStore.setWakeOnDemandCommandsEnabled(enabled)
         _uiState.update { it.copy(wakeOnDemandCommandsEnabled = enabled) }
     }
+    fun setAnnounceCallerIdOnReceiver(enabled: Boolean) {
+        settingsStore.setAnnounceCallerIdOnReceiver(enabled)
+        _uiState.update { it.copy(announceCallerIdOnReceiver = enabled) }
+        if (!enabled) activeVoiceAnnouncementEngine().stopSpeaking()
+    }
+    fun setAnnounceCallerIdOnHostAccessories(enabled: Boolean) {
+        settingsStore.setAnnounceCallerIdOnHostAccessories(enabled)
+        _uiState.update { it.copy(announceCallerIdOnHostAccessories = enabled) }
+        if (!enabled) activeVoiceAnnouncementEngine().stopSpeaking()
+    }
+    fun setAutoReadIncomingSmsAloud(enabled: Boolean) {
+        settingsStore.setAutoReadIncomingSmsAloud(enabled)
+        _uiState.update { it.copy(autoReadIncomingSmsAloud = enabled) }
+        if (!enabled) activeVoiceAnnouncementEngine().stopSpeaking()
+    }
+    fun toggleSpeakSmsMessage(messageId: Long, senderDisplayName: String, body: String) {
+        val engine = activeVoiceAnnouncementEngine()
+        val started = engine.toggleSpeakSmsMessage(messageId, senderDisplayName, body)
+        _uiState.update {
+            it.copy(
+                isSpeakingVoiceAnnouncement = started,
+                activeSpeakingSmsMessageId = if (started) messageId else null
+            )
+        }
+    }
+    fun stopVoiceAnnouncement() {
+        activeVoiceAnnouncementEngine().stopSpeaking()
+        _uiState.update {
+            it.copy(
+                isSpeakingVoiceAnnouncement = false,
+                activeSpeakingSmsMessageId = null
+            )
+        }
+    }
+    private fun activeVoiceAnnouncementEngine(): com.omni.syncbridge.audio.VoiceAnnouncementEngine =
+        (boundRouter ?: HybridTransportService.activeRouter)?.voiceAnnouncementEngine
+            ?: fallbackVoiceAnnouncementEngine
+
     fun wakeDefaultPeerNow(preferredPeerId: String? = null): Boolean {
         return (boundRouter ?: HybridTransportService.activeRouter)?.wakeAndReconnectDefaultPeer(preferredPeerId) ?: false
     }

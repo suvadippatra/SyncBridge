@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -1154,4 +1155,63 @@ fun ProAdvancedSettingsCard(
         }
     }
 }
+
+@Composable
+fun VoiceAnnouncementSettingsCard(
+    announceCallerIdOnReceiver: Boolean,
+    announceCallerIdOnHostAccessories: Boolean,
+    autoReadIncomingSmsAloud: Boolean,
+    onAnnounceCallerIdOnReceiverChange: (Boolean) -> Unit,
+    onAnnounceCallerIdOnHostAccessoriesChange: (Boolean) -> Unit,
+    onAutoReadIncomingSmsAloudChange: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_category_voice_announcements"),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "CALLER ID & SMS VOICE ANNOUNCEMENTS",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+
+            MinimalistSwitchRow(
+                icon = Icons.Outlined.RecordVoiceOver,
+                title = "Announce Caller ID on Receiver Devices",
+                checked = announceCallerIdOnReceiver,
+                onCheckedChange = onAnnounceCallerIdOnReceiverChange,
+                switchTestTag = "announce_caller_id_receiver_switch"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            MinimalistSwitchRow(
+                icon = Icons.AutoMirrored.Filled.VolumeUp,
+                title = "Announce Caller ID on Host Audio Accessories",
+                checked = announceCallerIdOnHostAccessories,
+                onCheckedChange = onAnnounceCallerIdOnHostAccessoriesChange,
+                switchTestTag = "announce_caller_id_host_accessories_switch"
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            MinimalistSwitchRow(
+                icon = Icons.AutoMirrored.Outlined.Message,
+                title = "Convert Incoming SMS & Texts to Voice",
+                checked = autoReadIncomingSmsAloud,
+                onCheckedChange = onAutoReadIncomingSmsAloudChange,
+                switchTestTag = "auto_read_incoming_sms_aloud_switch"
+            )
+        }
+    }
+}
+
 

@@ -208,6 +208,9 @@ class TransportRouter(
     @Volatile
     private var pendingQrBtTargetName: String? = null
 
+    @Volatile
+    private var pendingQrBtTargetPsm: Int = 0
+
     val bleRoleBeaconManager: BleRoleBeaconAndHandoverManager = BleRoleBeaconAndHandoverManager(
         context = context.applicationContext,
         onBeaconPeerDiscovered = { beacon ->
@@ -231,9 +234,11 @@ class TransportRouter(
                     (beacon.deviceName.equals(qrTargetName, ignoreCase = true) ||
                         qrTargetName.startsWith(beacon.deviceName, ignoreCase = true)))
             if (matchesQrTarget) {
+                val psmOverride = if (beacon.l2capPsm > 0) beacon.l2capPsm else pendingQrBtTargetPsm
                 pendingQrBtTargetDeviceId = null
                 pendingQrBtTargetName = null
-                connectBtDevice(beacon.macAddress)
+                pendingQrBtTargetPsm = 0
+                connectBtDevice(beacon.macAddress, l2capPsmOverride = psmOverride)
             }
         },
         l2capPsmProvider = {
@@ -491,6 +496,9 @@ class TransportRouter(
             headphoneControllerProvider = { headphoneController }
         )
     }
+    val voiceAnnouncementEngine: com.omni.syncbridge.audio.VoiceAnnouncementEngine by lazy {
+        com.omni.syncbridge.audio.VoiceAnnouncementEngine(context.applicationContext)
+    }
     val personalDataSyncManager: PersonalDataSyncManager by lazy {
         PersonalDataSyncManager(
             context = context,
@@ -501,6 +509,14 @@ class TransportRouter(
                 list.isNotEmpty() && list.all {
                     it.ipAddress.isNullOrBlank() && it.activeTransport == TransportType.BLUETOOTH_RFCOMM
                 }
+            },
+            onIncomingSmsForVoiceAnnouncement = { senderName, body, ts ->
+                voiceAnnouncementEngine.announceIncomingSmsIfEligible(
+                    senderDisplayName = senderName,
+                    body = body,
+                    timestampMs = ts,
+                    autoReadEnabled = settingsStore.autoReadIncomingSmsAloud.value
+                )
             },
             onSendPacket = { pkt ->
                 val targetPeerId = personalDataSyncManager.state.value.activePeerId.takeIf { it.isNotBlank() }
@@ -513,7 +529,39 @@ class TransportRouter(
             context = context,
             headphoneController = headphoneController,
             onSendPacket = { sendPacket(it) },
-            onCallEnded = { personalDataSyncManager.onCallEnded() }
+            onCallEnded = { personalDataSyncManager.onCallEnded() },
+            onHostIncomingCallHook = { packet ->
+                val hasActiveAccessory = voiceAnnouncementEngine.isHostAudioAccessoryConnected(
+                    extraBondedConnectedCheck = audioAccessoryCoordinator.uiState.value.liveStatesByMac.values.any {
+                        it.connectionState == com.omni.syncbridge.audioaccessory.AudioAccessoryConnectionState.CONNECTED
+                    } || headphoneController.state.value.bondedHeadphones.any { it.isConnected }
+                )
+                voiceAnnouncementEngine.announceIncomingCallIfEligible(
+                    callId = packet.callId,
+                    callerDisplayName = TelecomAndTruecallerBridge.resolveBestDisplayName(packet),
+                    phoneNumber = packet.phoneNumber,
+                    isSpam = packet.isSpam,
+                    isReceiverDevice = false,
+                    enabledOnReceiver = settingsStore.announceCallerIdOnReceiver.value,
+                    enabledOnHostAccessories = settingsStore.announceCallerIdOnHostAccessories.value,
+                    isHostAccessoryConnected = hasActiveAccessory
+                )
+            },
+            onRemoteIncomingCallHook = { packet ->
+                voiceAnnouncementEngine.announceIncomingCallIfEligible(
+                    callId = packet.callId,
+                    callerDisplayName = TelecomAndTruecallerBridge.resolveBestDisplayName(packet),
+                    phoneNumber = packet.phoneNumber,
+                    isSpam = packet.isSpam,
+                    isReceiverDevice = true,
+                    enabledOnReceiver = settingsStore.announceCallerIdOnReceiver.value,
+                    enabledOnHostAccessories = settingsStore.announceCallerIdOnHostAccessories.value
+                )
+            },
+            onCallTerminatedHook = { callId ->
+                voiceAnnouncementEngine.stopSpeaking()
+                voiceAnnouncementEngine.clearCallAnnouncementHistory(callId)
+            }
         )
     }
     /**
@@ -696,6 +744,7 @@ class TransportRouter(
         activePendingPairing = null
         pendingQrBtTargetDeviceId = null
         pendingQrBtTargetName = null
+        pendingQrBtTargetPsm = 0
         pendingOutboundPairIntents.clear()
         _connectingPeerId.value = null
         peerMap.clear()
@@ -710,6 +759,7 @@ class TransportRouter(
         fileAndStreamServer.destroy()
         personalDataSyncManager.destroy()
         telecomBridge.destroy()
+        voiceAnnouncementEngine.destroy()
         headphoneController.destroy()
         walkieTalkieController.destroy()
         audioEngine.release()
@@ -1338,18 +1388,36 @@ class TransportRouter(
             btMac = if (mode == QrTransportMode.BLUETOOTH) localBtMac else "",
             wifiDirectMac = "",
             topologyMode = settingsStore.topologyMode.value,
-            lastKnownIp = currentLanIp,
-            lanIpv4 = currentLanIp.orEmpty(),
+            lastKnownIp = if (mode == QrTransportMode.BLUETOOTH) null else currentLanIp,
+            lanIpv4 = if (mode == QrTransportMode.BLUETOOTH) "" else currentLanIp.orEmpty(),
             lanPrefixLength = 24,
-            wifiDirectSsid = activeGroup?.wifiDirectSsid?.ifBlank { wfStatus.groupNetworkName.orEmpty() } ?: wfStatus.groupNetworkName.orEmpty(),
-            wifiDirectPassphrase = activeGroup?.wifiDirectPassphrase.orEmpty(),
+            wifiDirectSsid = if (mode == QrTransportMode.BLUETOOTH) "" else (activeGroup?.wifiDirectSsid?.ifBlank { wfStatus.groupNetworkName.orEmpty() } ?: wfStatus.groupNetworkName.orEmpty()),
+            wifiDirectPassphrase = if (mode == QrTransportMode.BLUETOOTH) "" else activeGroup?.wifiDirectPassphrase.orEmpty(),
             groupOwnerIp = wfStatus.groupOwnerIp ?: WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP,
             controlPort = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
             sessionAuthToken = token,
             hasSimCard = hasSim,
             qrTransportMode = mode,
-            verificationCode6Digit = pin6
+            verificationCode6Digit = pin6,
+            l2capPsm = if (mode == QrTransportMode.BLUETOOTH) bluetoothTransport.listeningControlL2capPsm else 0
         )
+    }
+
+    fun prepareBluetoothQrHost() {
+        settingsStore.setConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
+        if (lanTransport.connectedPeerIds().isEmpty()) {
+            lanTransport.stop()
+        }
+        val effectiveRole = if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
+        bluetoothTransport.start()
+        bluetoothTransport.stopDiscoveryScan()
+        bleRoleBeaconManager.startAdvertisingRole(
+            localDeviceId = localDeviceId,
+            localDeviceName = localDeviceName,
+            role = effectiveRole,
+            isTablet = settingsStore.deviceFormFactor.value == DeviceFormFactor.TABLET
+        )
+        refreshHealthInternal("Bluetooth QR host ready (RFCOMM & L2CAP listening)")
     }
 
     fun prepareWifiDirectQrGroup(onUpdated: (ControlPacket.QrPairingPayload) -> Unit = {}) {
@@ -1376,9 +1444,6 @@ class TransportRouter(
         val targetPort = if (payload.controlPort > 0) payload.controlPort else LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT
         val effectiveBtMac = payload.btMac.ifBlank {
             bluetoothTransport.findMacByDeviceIdOrName(payload.deviceId, payload.deviceName)
-                ?: discoveredBtDevices.value.firstOrNull {
-                    it.peerDeviceId == payload.deviceId || it.name.equals(payload.deviceName, ignoreCase = true)
-                }?.macAddress
                 ?: existingSaved?.btMac.orEmpty()
         }
 
@@ -1390,7 +1455,7 @@ class TransportRouter(
             customName = existingSaved?.customName ?: payload.deviceName,
             btMac = effectiveBtMac,
             wifiDirectMac = payload.wifiDirectMac.ifBlank { existingSaved?.wifiDirectMac.orEmpty() },
-            lastIp = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH && fastLanIp.isBlank()) existingSaved?.lastIp else targetIp,
+            lastIp = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) existingSaved?.lastIp else targetIp,
             isDefault = existingSaved?.isDefault ?: settingsStore.savedPeers.value.isEmpty(),
             savedHotspotSsid = payload.wifiDirectSsid.ifBlank { existingSaved?.savedHotspotSsid },
             savedHotspotPassword = payload.wifiDirectPassphrase.ifBlank { existingSaved?.savedHotspotPassword },
@@ -1401,7 +1466,6 @@ class TransportRouter(
         if (payload.deviceId.isNotBlank()) {
             pendingQrPeerRecords[payload.deviceId] = pendingRecord
         }
-        settingsStore.upsertSavedPeer(pendingRecord)
 
         // Register an OutboundPairIntent carrying the QR sessionAuthToken so that as soon as the
         // Bluetooth or Wi-Fi socket connects and receives HandshakeHelloPacket, the scanner dispatches
@@ -1414,44 +1478,31 @@ class TransportRouter(
             transport = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) TransportType.BLUETOOTH_RFCOMM else TransportType.WIFI_DIRECT,
             initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8),
             btMac = effectiveBtMac,
-            ipAddress = targetIp.takeIf { it.isNotBlank() },
+            ipAddress = if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) null else targetIp.takeIf { it.isNotBlank() },
             savedTokenHmac = qrToken
         )
         if (payload.deviceId.isNotBlank()) pendingOutboundPairIntents[payload.deviceId] = qrPairIntent
         if (effectiveBtMac.isNotBlank()) pendingOutboundPairIntents[effectiveBtMac.uppercase()] = qrPairIntent
-        if (targetIp.isNotBlank()) pendingOutboundPairIntents[targetIp] = qrPairIntent
+        if (payload.qrTransportMode != QrTransportMode.BLUETOOTH && targetIp.isNotBlank()) {
+            pendingOutboundPairIntents[targetIp] = qrPairIntent
+        }
 
         if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) {
+            settingsStore.setConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
+            if (lanTransport.connectedPeerIds().isEmpty()) {
+                lanTransport.stop()
+            }
             bluetoothTransport.start()
             if (effectiveBtMac.isNotBlank()) {
                 pendingQrBtTargetDeviceId = null
                 pendingQrBtTargetName = null
-                connectBtDevice(effectiveBtMac)
+                pendingQrBtTargetPsm = 0
+                connectBtDevice(effectiveBtMac, l2capPsmOverride = payload.l2capPsm)
             } else {
                 pendingQrBtTargetDeviceId = payload.deviceId
                 pendingQrBtTargetName = payload.deviceName
+                pendingQrBtTargetPsm = payload.l2capPsm
                 startBtDiscoveryScan()
-            }
-            // If the QR payload also includes a shared Wi-Fi/Hotspot LAN IP, try a parallel fast TCP link
-            if (fastLanIp.isNotBlank() && fastLanIp != WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP) {
-                if (!lanTransport.isRunning) lanTransport.start(_health.value.isHubRole)
-                ensureFileServerStarted()
-                scope.launch {
-                    val fastConnected = lanTransport.tryFastConnectToHost(
-                        host = fastLanIp,
-                        port = targetPort,
-                        expectedPeerId = payload.deviceId,
-                        timeoutMs = 1500
-                    )
-                    if (fastConnected) {
-                        packetCoordinator.upsertDiscoveredPeer(
-                            peerId = payload.deviceId,
-                            host = fastLanIp,
-                            tcpPort = targetPort,
-                            transport = TransportType.LAN_MDNS
-                        )
-                    }
-                }
             }
             refreshHealthInternal("Connecting Bluetooth QR -> ${payload.deviceName}")
             return
@@ -1860,6 +1911,20 @@ class TransportRouter(
         val token = localQrToken
 
         if (autoAccept) {
+            val confirm = ControlPacket.PairConfirmPacket(
+                sessionId = packet.sessionId,
+                senderDeviceId = localDeviceId,
+                senderDeviceName = localDeviceName,
+                senderRole = effectiveRole,
+                accepted = true,
+                verificationCode = code,
+                sessionAuthToken = token
+            )
+            sendPacket(
+                confirm,
+                targetDeviceId = packet.initiatorDeviceId.takeIf { it.isNotBlank() },
+                preferLowPowerBt = transport == TransportType.BLUETOOTH_RFCOMM
+            )
             promoteVerifiedPeer(
                 peerId = packet.initiatorDeviceId,
                 peerName = packet.initiatorDeviceName,
@@ -1869,7 +1934,15 @@ class TransportRouter(
                 ipAddress = peerMap[packet.initiatorDeviceId]?.ipAddress,
                 sessionAuthToken = token
             )
+            sendPacket(
+                ControlPacket.HeartbeatPacket(
+                    state = getLocalPeerSnapshot(),
+                    sentAtEpochMs = System.currentTimeMillis()
+                ),
+                targetDeviceId = packet.initiatorDeviceId.takeIf { it.isNotBlank() }
+            )
             publishPeersInternal()
+            flushPendingWakeCommands(packet.initiatorDeviceId)
             replayActiveNotificationsToPeer(packet.initiatorDeviceId)
             triggerAutoPersonalDataSyncOnConnect(packet.initiatorDeviceId)
         } else {
@@ -2053,6 +2126,10 @@ class TransportRouter(
 
     fun startBtDiscoveryScan(): Boolean {
         isScanningActive = true
+        settingsStore.setConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
+        if (lanTransport.connectedPeerIds().isEmpty()) {
+            lanTransport.stop()
+        }
         val effectiveRole = if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
         bluetoothTransport.start()
         bleRoleBeaconManager.startAdvertisingRole(
@@ -2091,13 +2168,17 @@ class TransportRouter(
         refreshHealthInternal("Discovery scan stopped")
     }
 
-    fun connectBtDevice(macAddress: String) {
+    fun connectBtDevice(macAddress: String, l2capPsmOverride: Int = 0) {
         val normalized = macAddress.trim().uppercase()
+        settingsStore.setConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
+        if (lanTransport.connectedPeerIds().isEmpty()) {
+            lanTransport.stop()
+        }
         if (_connectingPeerId.value == null && normalized.isNotBlank()) {
             _connectingPeerId.value = normalized
         }
-        bluetoothTransport.connectToDevice(macAddress)
-        refreshHealthInternal("Connecting Bluetooth RFCOMM -> $macAddress")
+        bluetoothTransport.connectToDevice(macAddress, l2capPsmOverride = l2capPsmOverride)
+        refreshHealthInternal("Connecting Bluetooth -> $macAddress")
     }
 
     fun disconnectBtDevice(macAddress: String) {
@@ -2228,9 +2309,11 @@ class TransportRouter(
                     if (!qrId.isNullOrBlank() || !qrName.isNullOrBlank()) {
                         val matchedMac = bluetoothTransport.findMacByDeviceIdOrName(qrId.orEmpty(), qrName.orEmpty())
                         if (!matchedMac.isNullOrBlank()) {
+                            val psmOverride = pendingQrBtTargetPsm
                             pendingQrBtTargetDeviceId = null
                             pendingQrBtTargetName = null
-                            connectBtDevice(matchedMac)
+                            pendingQrBtTargetPsm = 0
+                            connectBtDevice(matchedMac, l2capPsmOverride = psmOverride)
                         }
                     }
                 }

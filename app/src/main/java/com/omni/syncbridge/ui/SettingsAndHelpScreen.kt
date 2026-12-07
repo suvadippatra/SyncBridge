@@ -121,7 +121,10 @@ fun SettingsAndHelpScreen(
     onLowBatteryGateChange: (Boolean) -> Unit = {},
     onBackgroundAutoReconnectChange: (Boolean) -> Unit = {},
     onWakeOnDemandCommandsChange: (Boolean) -> Unit = {},
-    onShowDeviceLatencyTelemetryChange: (Boolean) -> Unit = {}
+    onShowDeviceLatencyTelemetryChange: (Boolean) -> Unit = {},
+    onAnnounceCallerIdOnReceiverChange: (Boolean) -> Unit = {},
+    onAnnounceCallerIdOnHostAccessoriesChange: (Boolean) -> Unit = {},
+    onAutoReadIncomingSmsAloudChange: (Boolean) -> Unit = {}
 ) {
     var showVisualHelpModal by rememberSaveable { mutableStateOf(false) }
     var activeSubPage by rememberSaveable {
@@ -185,13 +188,23 @@ fun SettingsAndHelpScreen(
             }
 
             PixelSettingsSubPage.NOTIFICATIONS -> {
-                NotificationsAndOtpSettingsCard(
-                    autoCopyIncomingOtp = uiState.autoCopyIncomingOtp,
-                    twoWayNotificationDismissSync = uiState.twoWayNotificationDismissSync,
-                    onAutoCopyIncomingOtpChange = onAutoCopyIncomingOtpChange,
-                    onTwoWayNotificationDismissSyncChange = onTwoWayNotificationDismissSyncChange,
-                    onOpenAppFilterPage = { activeSubPage = PixelSettingsSubPage.NOTIFICATION_APP_FILTER }
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    NotificationsAndOtpSettingsCard(
+                        autoCopyIncomingOtp = uiState.autoCopyIncomingOtp,
+                        twoWayNotificationDismissSync = uiState.twoWayNotificationDismissSync,
+                        onAutoCopyIncomingOtpChange = onAutoCopyIncomingOtpChange,
+                        onTwoWayNotificationDismissSyncChange = onTwoWayNotificationDismissSyncChange,
+                        onOpenAppFilterPage = { activeSubPage = PixelSettingsSubPage.NOTIFICATION_APP_FILTER }
+                    )
+                    VoiceAnnouncementSettingsCard(
+                        announceCallerIdOnReceiver = uiState.announceCallerIdOnReceiver,
+                        announceCallerIdOnHostAccessories = uiState.announceCallerIdOnHostAccessories,
+                        autoReadIncomingSmsAloud = uiState.autoReadIncomingSmsAloud,
+                        onAnnounceCallerIdOnReceiverChange = onAnnounceCallerIdOnReceiverChange,
+                        onAnnounceCallerIdOnHostAccessoriesChange = onAnnounceCallerIdOnHostAccessoriesChange,
+                        onAutoReadIncomingSmsAloudChange = onAutoReadIncomingSmsAloudChange
+                    )
+                }
             }
 
             PixelSettingsSubPage.AUDIO_HEADPHONES -> {
@@ -203,6 +216,14 @@ fun SettingsAndHelpScreen(
                         onSelectHeadphone = onSelectHeadphone,
                         onRefreshHeadphones = onRefreshHeadphones,
                         onBackpackFirewallChange = onBackpackFirewallChange
+                    )
+                    VoiceAnnouncementSettingsCard(
+                        announceCallerIdOnReceiver = uiState.announceCallerIdOnReceiver,
+                        announceCallerIdOnHostAccessories = uiState.announceCallerIdOnHostAccessories,
+                        autoReadIncomingSmsAloud = uiState.autoReadIncomingSmsAloud,
+                        onAnnounceCallerIdOnReceiverChange = onAnnounceCallerIdOnReceiverChange,
+                        onAnnounceCallerIdOnHostAccessoriesChange = onAnnounceCallerIdOnHostAccessoriesChange,
+                        onAutoReadIncomingSmsAloudChange = onAutoReadIncomingSmsAloudChange
                     )
                     Surface(
                         shape = RoundedCornerShape(28.dp),

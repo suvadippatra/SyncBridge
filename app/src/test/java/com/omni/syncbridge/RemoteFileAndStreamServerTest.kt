@@ -190,7 +190,7 @@ class RemoteFileAndStreamServerTest {
     }
 
     @Test
-    fun `opening FileExplorer when only Bluetooth is connected triggers auto-transport elevation`() {
+    fun `opening FileExplorer when only Bluetooth is connected stays on Bluetooth until heavy transfer elevates`() {
         val btOnlyPeer = PeerDeviceState(
             deviceId = "node-tablet",
             deviceName = "Bagged Tablet",
@@ -209,9 +209,16 @@ class RemoteFileAndStreamServerTest {
 
         server.onFileExplorerOpened(listOf(btOnlyPeer), health)
 
+        // Lightweight directory browsing over Bluetooth must NOT force Wi-Fi elevation
+        assertEquals(0, elevationTriggeredCount)
+        assertFalse(server.state.value.isTransportElevating)
+        assertTrue(server.state.value.isBluetoothFallbackActive)
+        assertNull(server.state.value.selectedPeerHost)
+
+        // Heavy file transfer / streaming explicitly triggers Wi-Fi elevation
+        server.switchSlowBtTransferToWifi()
         assertEquals(1, elevationTriggeredCount)
         assertTrue(server.state.value.isTransportElevating)
-        assertNull(server.state.value.selectedPeerHost)
     }
 
     @Test

@@ -14,6 +14,22 @@ class SyncBridgeApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         installGlobalCrashShield()
+        ensureBackgroundTransportServiceIfConfigured()
+    }
+
+    private fun ensureBackgroundTransportServiceIfConfigured() {
+        runCatching {
+            val store = com.omni.syncbridge.data.SyncBridgeSettingsStore(this)
+            if (store.hasCompletedPermissionOnboarding.value &&
+                (store.savedPeers.value.isNotEmpty() || store.backgroundAutoReconnectDefault.value)
+            ) {
+                HybridTransportService.start(
+                    context = this,
+                    hubMode = store.resolveIsHubRole(),
+                    backpackMode = false
+                )
+            }
+        }
     }
 
     private fun installGlobalCrashShield() {

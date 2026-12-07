@@ -118,7 +118,10 @@ fun DeviceWorkspaceScreen(
     onSendDtmf: (Char) -> Unit = {},
     onRequestHostStorageAccess: () -> Unit = onRefreshDirectory,
     showDeviceLatencyTelemetry: Boolean = false,
-    networkTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState()
+    networkTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState(),
+    activeSpeakingSmsMessageId: Long? = null,
+    onSpeakSmsMessage: (messageId: Long, senderDisplayName: String, body: String) -> Unit = { _, _, _ -> },
+    onStopSpeakingSms: () -> Unit = {}
 ) {
     // 0 = Notifications, 1 = Calls, 2 = SMS, 3 = Files
     var selectedSubTab by remember { mutableIntStateOf(0) }
@@ -354,6 +357,9 @@ fun DeviceWorkspaceScreen(
                         selectedSimSlotIndex = selectedSimSlotIndex,
                         onSelectSimSlotIndex = onSelectSimSlotIndex,
                         onSendDtmf = onSendDtmf,
+                        activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
+                        onSpeakSmsMessage = onSpeakSmsMessage,
+                        onStopSpeakingSms = onStopSpeakingSms,
                         onSwitchToSmsTab = {
                             if (hasSimCard) selectedSubTab = 2
                         }
@@ -379,7 +385,10 @@ fun DeviceWorkspaceScreen(
                         simSlotLabels = simSlotLabels,
                         selectedSimSlotIndex = selectedSimSlotIndex,
                         onSelectSimSlotIndex = onSelectSimSlotIndex,
-                        onSendDtmf = onSendDtmf
+                        onSendDtmf = onSendDtmf,
+                        activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
+                        onSpeakSmsMessage = onSpeakSmsMessage,
+                        onStopSpeakingSms = onStopSpeakingSms
                     )
                     3 -> FileExplorerScreen(
                         fileState = fileState,

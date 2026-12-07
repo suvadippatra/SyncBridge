@@ -113,6 +113,13 @@ data class AudioAccessoryCapabilities(
             supportsFindEarbuds = true
         )
 
+        val SYSTEM_DSP_FALLBACK = AudioAccessoryCapabilities(
+            supportsEqPresets = true,
+            supportsCustom10BandEq = true,
+            supportsDynamicBass = true,
+            supportsVolumeEnhancer = true
+        )
+
         val GENERIC_BLUETOOTH = AudioAccessoryCapabilities()
     }
 }
@@ -312,6 +319,8 @@ data class AudioAccessoryLiveState(
     val fitTestResult: FitTestResult? = null,
     val isFindBudsActive: Boolean = false,
     val isFindPhoneRinging: Boolean = false,
+    val isVendorControlSupported: Boolean = true,
+    val vendorUnsupportedNotice: String? = null,
     val statusNotice: String = "",
     val lastError: String? = null
 )
