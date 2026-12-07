@@ -913,10 +913,10 @@ private fun QuickActionPillButton(
 }
 
 private fun shortTransportLabel(transport: TransportType): String = when (transport) {
-    TransportType.WIFI_DIRECT -> "Wi-Fi Direct P2P"
+    TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
     TransportType.HOTSPOT_AP -> "5GHz Hotspot"
-    TransportType.LAN_MDNS -> "Wi-Fi LAN"
-    TransportType.BLUETOOTH_RFCOMM -> "Bluetooth + P2P Ready"
+    TransportType.LAN_MDNS -> "Wi-Fi"
+    TransportType.BLUETOOTH_RFCOMM -> "Bluetooth"
     TransportType.BLE_GATT -> "Bluetooth LE"
     TransportType.NONE -> "Connected"
 }

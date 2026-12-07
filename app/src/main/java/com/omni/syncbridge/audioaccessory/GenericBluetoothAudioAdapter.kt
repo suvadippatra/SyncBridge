@@ -62,12 +62,7 @@ class GenericBluetoothAudioAdapter(
             adapterLabel = displayLabel,
             brand = AudioAccessoryBrand.GENERIC,
             formFactor = BluetoothAudioDetector.inferFormFactor(null, initialDisplayName),
-            capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH.copy(
-                supportsEqPresets = true,
-                supportsCustom10BandEq = true,
-                supportsDynamicBass = true,
-                supportsVolumeEnhancer = true
-            )
+            capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH
         )
     )
     override val state: StateFlow<AudioAccessoryLiveState> = _state.asStateFlow()
@@ -95,14 +90,14 @@ class GenericBluetoothAudioAdapter(
     override suspend fun connect(device: BluetoothDevice, saved: SavedAudioAccessory): Result<Unit> =
         withContext(Dispatchers.IO) {
             targetDevice = device
-            initSystemAudioEffects()
+            initSystemAudioEffectsOnce()
             _state.update {
                 it.copy(
                     displayName = saved.effectiveName,
                     brand = saved.brand,
                     formFactor = saved.formFactor,
                     connectionState = AudioAccessoryConnectionState.CONNECTING,
-                    statusNotice = "Linking Bluetooth audio..."
+                    statusNotice = "Checking Bluetooth audio..."
                 )
             }
 
@@ -113,20 +108,23 @@ class GenericBluetoothAudioAdapter(
                 }
             }
 
-            // Trigger A2DP/HFP connect via existing multipoint controller
-            headphoneControllerProvider()?.let { controller ->
-                controller.selectTargetHeadphone(device.address, saved.effectiveName)
-                controller.connectHeadphoneProfilesByMac(device.address)
-            }
+            headphoneControllerProvider()?.selectTargetHeadphone(device.address, saved.effectiveName)
 
-            delay(450L)
+            delay(250L)
             updateTelemetrySnapshot()
-            startBatteryPollLoop()
-            Result.success(Unit)
+            if (_state.value.connectionState == AudioAccessoryConnectionState.CONNECTED) {
+                startBatteryPollLoop()
+                Result.success(Unit)
+            } else {
+                Result.failure(IllegalStateException("Bluetooth audio disconnected"))
+            }
         }
 
     override suspend fun setEqPreset(preset: AccessoryEqPreset): Result<Unit> = withContext(Dispatchers.IO) {
-        initSystemAudioEffects()
+        if (systemEqualizer == null) {
+            _state.update { it.copy(lastError = "System Equalizer unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("EQ unsupported"))
+        }
         val gains = when (preset) {
             AccessoryEqPreset.CLEAR_VOCALS -> listOf(-1, 0, 2, 3, 3, 2, 1, 0, -1, -1)
             AccessoryEqPreset.ORIGINAL -> List(10) { 0 }
@@ -135,15 +133,17 @@ class GenericBluetoothAudioAdapter(
             AccessoryEqPreset.CUSTOM -> _state.value.customEqBands
         }
         setCustomEq10Band(gains)
-        _state.update { it.copy(eqPreset = preset, statusNotice = "EQ: ${preset.label}") }
+        _state.update { it.copy(eqPreset = preset, lastError = null, statusNotice = "EQ: ${preset.label}") }
         Result.success(Unit)
     }
 
     override suspend fun setCustomEq10Band(gainsDb: List<Int>): Result<Unit> = withContext(Dispatchers.IO) {
-        initSystemAudioEffects()
+        val eq = systemEqualizer ?: run {
+            _state.update { it.copy(lastError = "10-Band EQ unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("EQ unsupported"))
+        }
         val clamped = (0 until 10).map { idx -> (gainsDb.getOrNull(idx) ?: 0).coerceIn(-6, 6) }
         runCatching {
-            val eq = systemEqualizer ?: return@runCatching
             eq.enabled = true
             val numBands = eq.numberOfBands.toInt().coerceAtLeast(1)
             val range = eq.bandLevelRange
@@ -155,49 +155,55 @@ class GenericBluetoothAudioAdapter(
                 eq.setBandLevel(b.toShort(), targetMb)
             }
         }
-        _state.update { it.copy(eqPreset = AccessoryEqPreset.CUSTOM, customEqBands = clamped, statusNotice = "10-Band EQ applied") }
+        _state.update { it.copy(eqPreset = AccessoryEqPreset.CUSTOM, customEqBands = clamped, lastError = null, statusNotice = "10-Band EQ applied") }
         Result.success(Unit)
     }
 
     override suspend fun setDynamicBass(enabled: Boolean, level: Int): Result<Unit> = withContext(Dispatchers.IO) {
-        initSystemAudioEffects()
+        val bb = systemBassBoost ?: run {
+            _state.update { it.copy(lastError = "Bass Boost unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("Bass Boost unsupported"))
+        }
         val clamped = level.coerceIn(1, 5)
         runCatching {
-            val bb = systemBassBoost ?: return@runCatching
             bb.enabled = enabled
             if (enabled) bb.setStrength((clamped * 200).toShort())
         }
-        _state.update { it.copy(dynamicBassEnabled = enabled, dynamicBassLevel = clamped, statusNotice = if (enabled) "Dynamic Bass Lv.$clamped" else "Dynamic Bass Off") }
+        _state.update { it.copy(dynamicBassEnabled = enabled, dynamicBassLevel = clamped, lastError = null, statusNotice = if (enabled) "Dynamic Bass Lv.$clamped" else "Dynamic Bass Off") }
         Result.success(Unit)
     }
 
     override suspend fun setVolumeEnhancer(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
-        initSystemAudioEffects()
+        val le = systemLoudnessEnhancer ?: run {
+            _state.update { it.copy(lastError = "Volume Enhancer unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("Volume Enhancer unsupported"))
+        }
         runCatching {
-            val le = systemLoudnessEnhancer ?: return@runCatching
             le.enabled = enabled
             le.setTargetGain(if (enabled) 450 else 0)
         }
-        _state.update { it.copy(volumeEnhancerEnabled = enabled, statusNotice = "Volume Enhancer ${if (enabled) "On" else "Off"}") }
+        _state.update { it.copy(volumeEnhancerEnabled = enabled, lastError = null, statusNotice = "Volume Enhancer ${if (enabled) "On" else "Off"}") }
         Result.success(Unit)
     }
 
-    private fun initSystemAudioEffects() {
-        runCatching {
-            if (systemEqualizer == null) systemEqualizer = android.media.audiofx.Equalizer(0, 0).apply { enabled = true }
-            if (systemBassBoost == null) systemBassBoost = android.media.audiofx.BassBoost(0, 0)
-            if (systemLoudnessEnhancer == null) systemLoudnessEnhancer = android.media.audiofx.LoudnessEnhancer(0)
+    private fun initSystemAudioEffectsOnce() {
+        if (systemEqualizer == null) {
+            systemEqualizer = runCatching { android.media.audiofx.Equalizer(0, 0).apply { enabled = true } }.getOrNull()
+        }
+        if (systemBassBoost == null) {
+            systemBassBoost = runCatching { android.media.audiofx.BassBoost(0, 0) }.getOrNull()
+        }
+        if (systemLoudnessEnhancer == null) {
+            systemLoudnessEnhancer = runCatching { android.media.audiofx.LoudnessEnhancer(0) }.getOrNull()
         }
     }
 
     override suspend fun disconnect() {
         pollJob?.cancel()
         pollJob = null
-        headphoneControllerProvider()?.let { controller ->
-            if (controller.state.value.targetHeadphoneMac.equals(macAddress, ignoreCase = true)) {
-                controller.disconnectHeadphoneProfilesByMac(macAddress)
-            }
-        }
+        runCatching { systemEqualizer?.release() }; systemEqualizer = null
+        runCatching { systemBassBoost?.release() }; systemBassBoost = null
+        runCatching { systemLoudnessEnhancer?.release() }; systemLoudnessEnhancer = null
         bluetoothAdapter?.let { adapter ->
             runCatching {
                 a2dpProxy?.let { adapter.closeProfileProxy(BluetoothProfile.A2DP, it) }
@@ -209,6 +215,10 @@ class GenericBluetoothAudioAdapter(
         _state.update {
             it.copy(
                 connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                battery = BatteryTelemetry.Unknown,
+                capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                isVendorControlSupported = false,
+                vendorUnsupportedNotice = null,
                 statusNotice = "Disconnected"
             )
         }
@@ -239,11 +249,40 @@ class GenericBluetoothAudioAdapter(
         }.getOrDefault(false)
         val isConnected = a2dpConnected || hfpConnected
 
+        if (!isConnected) {
+            _state.update {
+                it.copy(
+                    connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                    battery = BatteryTelemetry.Unknown,
+                    capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                    isVendorControlSupported = false,
+                    vendorUnsupportedNotice = null,
+                    statusNotice = "Disconnected"
+                )
+            }
+            return
+        }
+
         val batteryPct = readHiddenBatteryLevel(dev)
         val telemetry = if (batteryPct in 0..100) {
             BatteryTelemetry.SingleUnit(levelPercent = batteryPct)
         } else {
-            _state.value.battery
+            BatteryTelemetry.Unknown
+        }
+
+        val hasEq = systemEqualizer != null
+        val hasBass = systemBassBoost != null
+        val hasLoudness = systemLoudnessEnhancer != null
+        val caps = AudioAccessoryCapabilities.GENERIC_BLUETOOTH.copy(
+            supportsEqPresets = hasEq,
+            supportsCustom10BandEq = hasEq,
+            supportsDynamicBass = hasBass,
+            supportsVolumeEnhancer = hasLoudness
+        )
+        val notice = if (!hasEq && !hasBass && !hasLoudness) {
+            "Hardware & System DSP controls are unsupported on this Bluetooth device."
+        } else {
+            null
         }
 
         val volumeFraction = readMediaVolumePercentage()
@@ -251,17 +290,16 @@ class GenericBluetoothAudioAdapter(
 
         _state.update {
             it.copy(
-                connectionState = if (isConnected) {
-                    AudioAccessoryConnectionState.CONNECTED
-                } else {
-                    AudioAccessoryConnectionState.DISCONNECTED
-                },
+                connectionState = AudioAccessoryConnectionState.CONNECTED,
                 battery = telemetry,
+                capabilities = caps,
+                isVendorControlSupported = false,
+                vendorUnsupportedNotice = notice,
                 statusNotice = when {
                     a2dpConnected && hfpConnected -> "A2DP + HFP Active$volumeLabel"
                     a2dpConnected -> "A2DP Media Active$volumeLabel"
                     hfpConnected -> "HFP Call Audio Active$volumeLabel"
-                    else -> "Paired · Standby"
+                    else -> "Connected"
                 }
             )
         }

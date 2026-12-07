@@ -78,6 +78,9 @@ class WifiDirectQrPairingManager(
     private val _activeGroupPayload = MutableStateFlow<ControlPacket.QrPairingPayload?>(null)
     val activeGroupPayload: StateFlow<ControlPacket.QrPairingPayload?> = _activeGroupPayload.asStateFlow()
 
+    private val _previewFrameBitmap = MutableStateFlow<Bitmap?>(null)
+    val previewFrameBitmap: StateFlow<Bitmap?> = _previewFrameBitmap.asStateFlow()
+
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var cameraDevice: CameraDevice? = null
@@ -89,11 +92,27 @@ class WifiDirectQrPairingManager(
     private var clientWifiDirectCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
-    private var localSessionAuthToken: String = generateSessionAuthToken()
+    private var lastPreviewRenderMs: Long = 0L
+
+    private val qrPrefs by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    @Volatile
+    private var localSessionAuthToken: String = ""
 
     fun getOrCreateSessionAuthToken(): String {
-        if (localSessionAuthToken.length < 16) localSessionAuthToken = generateSessionAuthToken()
-        return localSessionAuthToken
+        val cached = localSessionAuthToken
+        if (cached.length >= 16) return cached
+        val persisted = runCatching { qrPrefs.getString(KEY_SESSION_TOKEN, null) }.getOrNull()
+        if (!persisted.isNullOrBlank() && persisted.length >= 16) {
+            localSessionAuthToken = persisted
+            return persisted
+        }
+        val fresh = generateSessionAuthToken()
+        localSessionAuthToken = fresh
+        runCatching { qrPrefs.edit().putString(KEY_SESSION_TOKEN, fresh).apply() }
+        return fresh
     }
 
     @SuppressLint("MissingPermission")
@@ -346,22 +365,22 @@ class WifiDirectQrPairingManager(
         }
 
         val textureView = activePreviewTextureView
+        if (textureView != null) {
+            textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    applyCenterCropTransform(textureView, width, height)
+                    openCameraWithPreview(textureView, onPayloadScanned)
+                }
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    applyCenterCropTransform(textureView, width, height)
+                }
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+            }
+        }
         if (textureView == null || !textureView.isAvailable) {
             _isScanningCamera.value = true
             _lastScanStatus.value = "Initializing live camera preview..."
-            if (textureView != null) {
-                textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                        applyCenterCropTransform(textureView, width, height)
-                        openCameraWithPreview(textureView, onPayloadScanned)
-                    }
-                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                        applyCenterCropTransform(textureView, width, height)
-                    }
-                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
-                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
-                }
-            }
             return true
         }
         applyCenterCropTransform(textureView, textureView.width, textureView.height)
@@ -373,6 +392,7 @@ class WifiDirectQrPairingManager(
 
     fun rotateCameraPreview90Degrees() {
         manualPreviewRotationOffsetDeg = (manualPreviewRotationOffsetDeg + 90) % 360
+        lastPreviewRenderMs = 0L
         val tv = activePreviewTextureView
         if (tv != null && tv.width > 0 && tv.height > 0) {
             applyCenterCropTransform(tv, tv.width, tv.height)
@@ -477,10 +497,39 @@ class WifiDirectQrPairingManager(
         reader.setOnImageAvailableListener({ ir ->
             val image = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
-                val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
-                val buf = plane.buffer
-                val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
-                val decoded = decodeQrPayloadFromLuminance(bytes, image.width, image.height, plane.rowStride)
+                val planes = image.planes
+                val yPlane = planes.getOrNull(0) ?: return@setOnImageAvailableListener
+                val yBuf = yPlane.buffer
+                val yBytes = ByteArray(yBuf.remaining()).also { yBuf.get(it) }
+                val imgW = image.width
+                val imgH = image.height
+                val yRowStride = yPlane.rowStride
+
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastPreviewRenderMs >= 45L && planes.size >= 3) {
+                    lastPreviewRenderMs = nowMs
+                    val uPlane = planes[1]
+                    val vPlane = planes[2]
+                    val uBuf = uPlane.buffer
+                    val vBuf = vPlane.buffer
+                    val uBytes = ByteArray(uBuf.remaining()).also { uBuf.get(it) }
+                    val vBytes = ByteArray(vBuf.remaining()).also { vBuf.get(it) }
+                    val uprightBmp = buildUprightPreviewBitmap(
+                        yBytes = yBytes,
+                        uBytes = uBytes,
+                        vBytes = vBytes,
+                        width = imgW,
+                        height = imgH,
+                        yRowStride = yRowStride,
+                        uvRowStride = uPlane.rowStride,
+                        uvPixelStride = uPlane.pixelStride
+                    )
+                    if (uprightBmp != null) {
+                        _previewFrameBitmap.value = uprightBmp
+                    }
+                }
+
+                val decoded = decodeQrPayloadFromLuminance(yBytes, imgW, imgH, yRowStride)
                 if (decoded != null) {
                     _lastScanStatus.value = "Scanned QR: ${decoded.deviceName}"
                     stopCameraQrScanner()
@@ -538,6 +587,96 @@ class WifiDirectQrPairingManager(
         }
     }
 
+    private fun resolveDisplayRotationDegrees(): Int {
+        val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+        @Suppress("DEPRECATION")
+        val rot = runCatching { activePreviewTextureView?.display?.rotation }.getOrNull()
+            ?: wm?.defaultDisplay?.rotation
+            ?: Surface.ROTATION_0
+        return when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+
+    private fun buildUprightPreviewBitmap(
+        yBytes: ByteArray,
+        uBytes: ByteArray,
+        vBytes: ByteArray,
+        width: Int,
+        height: Int,
+        yRowStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int
+    ): Bitmap? {
+        if (width <= 0 || height <= 0) return null
+        val step = (maxOf(width, height) / 320).coerceIn(2, 6)
+        val sampleW = (width / step).coerceAtLeast(1)
+        val sampleH = (height / step).coerceAtLeast(1)
+
+        val displayDeg = resolveDisplayRotationDegrees()
+        val baseRotation = if (isFrontFacingCamera) {
+            (360 - ((sensorOrientationDegrees + displayDeg) % 360)) % 360
+        } else {
+            (sensorOrientationDegrees - displayDeg + 360) % 360
+        }
+        val totalRotation = (baseRotation + manualPreviewRotationOffsetDeg) % 360
+        val outW = if (totalRotation == 90 || totalRotation == 270) sampleH else sampleW
+        val outH = if (totalRotation == 90 || totalRotation == 270) sampleW else sampleH
+        val pixels = IntArray(outW * outH)
+
+        for (sy in 0 until sampleH) {
+            val srcY = sy * step
+            val yRowOffset = srcY * yRowStride
+            val uvRowOffset = (srcY ushr 1) * uvRowStride
+            for (sx in 0 until sampleW) {
+                val srcX = sx * step
+                val yIdx = yRowOffset + srcX
+                if (yIdx >= yBytes.size) continue
+                val yVal = (yBytes[yIdx].toInt() and 0xFF) - 16
+                val uvIdx = uvRowOffset + (srcX ushr 1) * uvPixelStride
+                val uVal = if (uvIdx < uBytes.size) (uBytes[uvIdx].toInt() and 0xFF) - 128 else 0
+                val vVal = if (uvIdx < vBytes.size) (vBytes[uvIdx].toInt() and 0xFF) - 128 else 0
+
+                val c = if (yVal < 0) 0 else yVal
+                val r = ((298 * c + 409 * vVal + 128) shr 8).coerceIn(0, 255)
+                val g = ((298 * c - 100 * uVal - 208 * vVal + 128) shr 8).coerceIn(0, 255)
+                val b = ((298 * c + 516 * uVal + 128) shr 8).coerceIn(0, 255)
+                val argb = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+                val dx: Int
+                val dy: Int
+                when (totalRotation) {
+                    90 -> {
+                        dx = sampleH - 1 - sy
+                        dy = sx
+                    }
+                    180 -> {
+                        dx = sampleW - 1 - sx
+                        dy = sampleH - 1 - sy
+                    }
+                    270 -> {
+                        dx = sy
+                        dy = sampleW - 1 - sx
+                    }
+                    else -> {
+                        dx = sx
+                        dy = sy
+                    }
+                }
+                val outIdx = dy * outW + dx
+                if (outIdx in pixels.indices) {
+                    pixels[outIdx] = argb
+                }
+            }
+        }
+        return runCatching {
+            Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+        }.getOrNull()
+    }
+
     fun bindPreviewTextureView(textureView: TextureView) {
         if (activePreviewTextureView === textureView && cameraDevice != null) return
         activePreviewTextureView = textureView
@@ -547,6 +686,8 @@ class WifiDirectQrPairingManager(
 
     fun stopCameraQrScanner() {
         stopCameraResourcesOnly()
+        activePreviewTextureView = null
+        _previewFrameBitmap.value = null
         _isScanningCamera.value = false
     }
 
@@ -574,6 +715,8 @@ class WifiDirectQrPairingManager(
 
     companion object {
         private const val TAG = "WifiDirectQrPairing"
+        private const val PREFS_NAME = "omni_syncbridge_qr_session"
+        private const val KEY_SESSION_TOKEN = "session_auth_token"
         const val DEFAULT_GROUP_OWNER_IP = "192.168.49.1"
         private const val COMPACT_QR_PREFIX = "SB1|"
         private const val TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"

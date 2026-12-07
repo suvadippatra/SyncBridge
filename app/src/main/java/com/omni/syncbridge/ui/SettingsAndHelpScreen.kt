@@ -188,23 +188,13 @@ fun SettingsAndHelpScreen(
             }
 
             PixelSettingsSubPage.NOTIFICATIONS -> {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    NotificationsAndOtpSettingsCard(
-                        autoCopyIncomingOtp = uiState.autoCopyIncomingOtp,
-                        twoWayNotificationDismissSync = uiState.twoWayNotificationDismissSync,
-                        onAutoCopyIncomingOtpChange = onAutoCopyIncomingOtpChange,
-                        onTwoWayNotificationDismissSyncChange = onTwoWayNotificationDismissSyncChange,
-                        onOpenAppFilterPage = { activeSubPage = PixelSettingsSubPage.NOTIFICATION_APP_FILTER }
-                    )
-                    VoiceAnnouncementSettingsCard(
-                        announceCallerIdOnReceiver = uiState.announceCallerIdOnReceiver,
-                        announceCallerIdOnHostAccessories = uiState.announceCallerIdOnHostAccessories,
-                        autoReadIncomingSmsAloud = uiState.autoReadIncomingSmsAloud,
-                        onAnnounceCallerIdOnReceiverChange = onAnnounceCallerIdOnReceiverChange,
-                        onAnnounceCallerIdOnHostAccessoriesChange = onAnnounceCallerIdOnHostAccessoriesChange,
-                        onAutoReadIncomingSmsAloudChange = onAutoReadIncomingSmsAloudChange
-                    )
-                }
+                NotificationsAndOtpSettingsCard(
+                    autoCopyIncomingOtp = uiState.autoCopyIncomingOtp,
+                    twoWayNotificationDismissSync = uiState.twoWayNotificationDismissSync,
+                    onAutoCopyIncomingOtpChange = onAutoCopyIncomingOtpChange,
+                    onTwoWayNotificationDismissSyncChange = onTwoWayNotificationDismissSyncChange,
+                    onOpenAppFilterPage = { activeSubPage = PixelSettingsSubPage.NOTIFICATION_APP_FILTER }
+                )
             }
 
             PixelSettingsSubPage.AUDIO_HEADPHONES -> {

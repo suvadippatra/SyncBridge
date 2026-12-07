@@ -70,7 +70,7 @@ class RealmeRfcommProtocolAdapter(
             adapterLabel = displayLabel,
             brand = brand,
             formFactor = BluetoothAudioDetector.inferFormFactor(null, initialDisplayName),
-            capabilities = inferInitialCapabilities(initialDisplayName)
+            capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH
         )
     )
     override val state: StateFlow<AudioAccessoryLiveState> = _state.asStateFlow()
@@ -87,12 +87,13 @@ class RealmeRfcommProtocolAdapter(
             disconnect()
             activeDevice = device
             val isLiveAudioConnected = isAudioConnectedProvider(macAddress)
-            if (!isLiveAudioConnected && !isDeviceSystemConnected(device)) {
+            if (!isLiveAudioConnected) {
                 _state.update {
                     it.copy(
                         displayName = saved.effectiveName,
                         connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                         battery = BatteryTelemetry.Unknown,
+                        capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                         isVendorControlSupported = false,
                         vendorUnsupportedNotice = null,
                         lastError = "Headset is disconnected. Turn on your neckband/earbuds to connect.",
@@ -102,13 +103,12 @@ class RealmeRfcommProtocolAdapter(
                 return@withContext Result.failure(IllegalStateException("Headset is not connected over Bluetooth audio"))
             }
 
-            initSystemAudioEffects()
             _state.update {
                 it.copy(
                     displayName = saved.effectiveName,
                     connectionState = AudioAccessoryConnectionState.CONNECTING,
                     lastError = null,
-                    statusNotice = "Opening realme RFCOMM..."
+                    statusNotice = "Checking realme protocol..."
                 )
             }
 
@@ -183,6 +183,11 @@ class RealmeRfcommProtocolAdapter(
             // If we reach here, vendor RFCOMM is unsupported/unavailable. Only stay connected if A2DP/HFP audio is actually connected!
             if (isLiveAudioConnected) {
                 isVendorRfcommVerified = false
+                initSystemAudioEffectsOnce()
+                val hasEq = systemEqualizer != null
+                val hasBass = systemBassBoost != null
+                val hasLoudness = systemLoudnessEnhancer != null
+                val hasAnyDsp = hasEq || hasBass || hasLoudness
                 val batteryPct = readHiddenBatteryLevel(device)
                 val isTws = _state.value.formFactor == AudioFormFactor.TWS_EARBUDS
                 val battery = if (batteryPct in 0..100) {
@@ -194,15 +199,30 @@ class RealmeRfcommProtocolAdapter(
                 } else {
                     BatteryTelemetry.Unknown
                 }
+                val fallbackCaps = if (hasAnyDsp) {
+                    AudioAccessoryCapabilities.GENERIC_BLUETOOTH.copy(
+                        supportsEqPresets = hasEq,
+                        supportsCustom10BandEq = hasEq,
+                        supportsDynamicBass = hasBass,
+                        supportsVolumeEnhancer = hasLoudness
+                    )
+                } else {
+                    AudioAccessoryCapabilities.GENERIC_BLUETOOTH
+                }
+                val unsupportedMsg = if (hasAnyDsp) {
+                    "Proprietary realme controls (ANC, Button Remap, Multipoint) are unsupported on this Bluetooth channel. Only supported System DSP controls are shown."
+                } else {
+                    "Proprietary realme hardware controls and System DSP effects are unsupported on this device."
+                }
                 _state.update {
                     it.copy(
                         connectionState = AudioAccessoryConnectionState.CONNECTED,
                         battery = battery,
-                        capabilities = AudioAccessoryCapabilities.SYSTEM_DSP_FALLBACK,
+                        capabilities = fallbackCaps,
                         isVendorControlSupported = false,
-                        vendorUnsupportedNotice = "Proprietary realme RFCOMM controls (ANC / Button Remap / Multipoint) are unsupported by this firmware channel. Real-time System DSP Equalizer & Bass Boost are active.",
+                        vendorUnsupportedNotice = unsupportedMsg,
                         lastError = null,
-                        statusNotice = "Connected (Bluetooth Audio + System DSP)"
+                        statusNotice = if (hasAnyDsp) "Connected (Bluetooth Audio + DSP)" else "Connected (Audio Only · Controls Unsupported)"
                     )
                 }
                 return@withContext Result.success(Unit)
@@ -212,6 +232,7 @@ class RealmeRfcommProtocolAdapter(
                 it.copy(
                     connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                     battery = BatteryTelemetry.Unknown,
+                    capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                     isVendorControlSupported = false,
                     vendorUnsupportedNotice = null,
                     lastError = "Headset is disconnected",
@@ -237,11 +258,15 @@ class RealmeRfcommProtocolAdapter(
         inputStream = null
         outputStream = null
         socket = null
+        releaseSystemAudioEffects()
 
         _state.update {
             it.copy(
                 connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                 battery = BatteryTelemetry.Unknown,
+                capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                isVendorControlSupported = false,
+                vendorUnsupportedNotice = null,
                 isFitTestRunning = false,
                 isFindBudsActive = false,
                 lastError = null,
@@ -335,21 +360,35 @@ class RealmeRfcommProtocolAdapter(
         }
 
     override suspend fun setEqPreset(preset: AccessoryEqPreset): Result<Unit> = withContext(Dispatchers.IO) {
-        sendCommand(RealmeProtocolFraming.CMD_EQ_PRESET_SET, byteArrayOf(preset.wireCode.toByte()))
-        applySystemEqPreset(preset)
+        if (!isVendorRfcommVerified && systemEqualizer == null) {
+            _state.update { it.copy(lastError = "EQ control unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("EQ unsupported"))
+        }
+        if (isVendorRfcommVerified) {
+            sendCommand(RealmeProtocolFraming.CMD_EQ_PRESET_SET, byteArrayOf(preset.wireCode.toByte()))
+        } else {
+            applySystemEqPreset(preset)
+        }
         _state.update { it.copy(eqPreset = preset, lastError = null, statusNotice = "EQ: ${preset.label}") }
         Result.success(Unit)
     }
 
     override suspend fun setCustomEq10Band(gainsDb: List<Int>): Result<Unit> = withContext(Dispatchers.IO) {
-        val clamped = (0 until 10).map { idx -> (gainsDb.getOrNull(idx) ?: 0).coerceIn(-6, 6) }
-        val payload = ByteArray(11)
-        payload[0] = 0x01
-        for (i in 0 until 10) {
-            payload[i + 1] = clamped[i].toByte()
+        if (!isVendorRfcommVerified && systemEqualizer == null) {
+            _state.update { it.copy(lastError = "10-Band EQ unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("Custom EQ unsupported"))
         }
-        sendCommand(RealmeProtocolFraming.CMD_CUSTOM_EQ_SET, payload)
-        applySystemCustomEq(clamped)
+        val clamped = (0 until 10).map { idx -> (gainsDb.getOrNull(idx) ?: 0).coerceIn(-6, 6) }
+        if (isVendorRfcommVerified) {
+            val payload = ByteArray(11)
+            payload[0] = 0x01
+            for (i in 0 until 10) {
+                payload[i + 1] = clamped[i].toByte()
+            }
+            sendCommand(RealmeProtocolFraming.CMD_CUSTOM_EQ_SET, payload)
+        } else {
+            applySystemCustomEq(clamped)
+        }
         _state.update {
             it.copy(
                 eqPreset = AccessoryEqPreset.CUSTOM,
@@ -362,6 +401,10 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun setDualConnectionEnabled(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) {
+            _state.update { it.copy(lastError = "Dual-Device control unsupported on this Bluetooth channel") }
+            return@withContext Result.failure(UnsupportedOperationException("Dual-Device unsupported"))
+        }
         sendCommand(
             RealmeProtocolFraming.CMD_FEATURE_SWITCH_SET,
             byteArrayOf(RealmeProtocolFraming.FEATURE_DUAL_CONNECTION, if (enabled) 0x01 else 0x00)
@@ -384,6 +427,7 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun refreshPairedHosts(): Result<List<PairedHostDevice>> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) return@withContext Result.success(emptyList())
         val resp = sendCommand(RealmeProtocolFraming.CMD_DUAL_DEVICE_LIST, byteArrayOf(0x01))
         val parsed = resp?.let { RealmeProtocolFraming.parseDualDevicesPayload(it.payload) }.orEmpty()
         if (parsed.isNotEmpty()) {
@@ -393,6 +437,7 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun connectSecondaryHost(macBytes: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) return@withContext Result.failure(UnsupportedOperationException("Multipoint unsupported"))
         if (macBytes.size != 6) return@withContext Result.failure(IllegalArgumentException("Invalid MAC"))
         val payload = ByteArray(7)
         payload[0] = 0x01
@@ -404,6 +449,7 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun disconnectSecondaryHost(macBytes: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) return@withContext Result.failure(UnsupportedOperationException("Multipoint unsupported"))
         if (macBytes.size != 6) return@withContext Result.failure(IllegalArgumentException("Invalid MAC"))
         val payload = ByteArray(7)
         payload[0] = 0x02
@@ -418,6 +464,7 @@ class RealmeRfcommProtocolAdapter(
         currentSecondaryMac: ByteArray,
         targetMac: ByteArray
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) return@withContext Result.failure(UnsupportedOperationException("Multipoint unsupported"))
         val thisDevice = _state.value.pairedHostDevices.firstOrNull {
             it.status == MultipointHostStatus.THIS_DEVICE
         }
@@ -433,6 +480,10 @@ class RealmeRfcommProtocolAdapter(
 
     override suspend fun setControlMapping(entries: List<ButtonConfigEntry>): Result<Unit> =
         withContext(Dispatchers.IO) {
+            if (!isVendorRfcommVerified) {
+                _state.update { it.copy(lastError = "Button remap unsupported on this Bluetooth channel") }
+                return@withContext Result.failure(UnsupportedOperationException("Button remap unsupported"))
+            }
             if (entries.isEmpty()) return@withContext Result.success(Unit)
             val payload = ByteArray(entries.size * 3)
             entries.forEachIndexed { i, entry ->
@@ -446,6 +497,10 @@ class RealmeRfcommProtocolAdapter(
         }
 
     override suspend fun setDualTouchGameMode(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) {
+            _state.update { it.copy(lastError = "Dual-touch remap unsupported on this Bluetooth channel") }
+            return@withContext Result.failure(UnsupportedOperationException("Dual-touch unsupported"))
+        }
         val action = if (enabled) ActionFunction.GAME_MODE else ActionFunction.OFF
         val entry = ButtonConfigEntry(
             target = ControlTarget.BOTH_TOUCHPADS_HOLD,
@@ -465,6 +520,10 @@ class RealmeRfcommProtocolAdapter(
         }
 
     override suspend fun setSpatialAudio(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) {
+            _state.update { it.copy(lastError = "Spatial Audio unsupported on this Bluetooth channel") }
+            return@withContext Result.failure(UnsupportedOperationException("Spatial Audio unsupported"))
+        }
         sendCommand(
             RealmeProtocolFraming.CMD_FEATURE_SWITCH_SET,
             byteArrayOf(RealmeProtocolFraming.FEATURE_SPATIAL_AUDIO, if (enabled) 0x01 else 0x00)
@@ -482,18 +541,25 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun setDynamicBass(enabled: Boolean, level: Int): Result<Unit> = withContext(Dispatchers.IO) {
-        val clamped = level.coerceIn(1, 5)
-        sendCommand(
-            RealmeProtocolFraming.CMD_FEATURE_SWITCH_SET,
-            byteArrayOf(RealmeProtocolFraming.FEATURE_DYNAMIC_AUDIO, if (enabled) 0x01 else 0x00)
-        )
-        if (enabled) {
-            sendCommand(
-                RealmeProtocolFraming.CMD_DYNAMIC_BASS_LEVEL,
-                RealmeProtocolFraming.buildDynamicBassPayload(clamped)
-            )
+        if (!isVendorRfcommVerified && systemBassBoost == null) {
+            _state.update { it.copy(lastError = "Dynamic Bass unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("Dynamic Bass unsupported"))
         }
-        applySystemBassBoost(enabled, clamped)
+        val clamped = level.coerceIn(1, 5)
+        if (isVendorRfcommVerified) {
+            sendCommand(
+                RealmeProtocolFraming.CMD_FEATURE_SWITCH_SET,
+                byteArrayOf(RealmeProtocolFraming.FEATURE_DYNAMIC_AUDIO, if (enabled) 0x01 else 0x00)
+            )
+            if (enabled) {
+                sendCommand(
+                    RealmeProtocolFraming.CMD_DYNAMIC_BASS_LEVEL,
+                    RealmeProtocolFraming.buildDynamicBassPayload(clamped)
+                )
+            }
+        } else {
+            applySystemBassBoost(enabled, clamped)
+        }
         _state.update {
             it.copy(
                 dynamicBassEnabled = enabled,
@@ -506,10 +572,17 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun setVolumeEnhancer(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
-        sendCommand(RealmeProtocolFraming.CMD_VOLUME_ENHANCER_SET, byteArrayOf(if (enabled) 0x01 else 0x00))
-        applySystemVolumeEnhancer(enabled)
+        if (!isVendorRfcommVerified && systemLoudnessEnhancer == null) {
+            _state.update { it.copy(lastError = "Volume Enhancer unsupported on this device") }
+            return@withContext Result.failure(UnsupportedOperationException("Volume Enhancer unsupported"))
+        }
+        if (isVendorRfcommVerified) {
+            sendCommand(RealmeProtocolFraming.CMD_VOLUME_ENHANCER_SET, byteArrayOf(if (enabled) 0x01 else 0x00))
+        } else {
+            applySystemVolumeEnhancer(enabled)
+        }
         _state.update {
-            it.copy(volumeEnhancerEnabled = enabled, statusNotice = "Volume Enhancer ${if (enabled) "On" else "Off"}")
+            it.copy(volumeEnhancerEnabled = enabled, lastError = null, statusNotice = "Volume Enhancer ${if (enabled) "On" else "Off"}")
         }
         Result.success(Unit)
     }
@@ -530,6 +603,10 @@ class RealmeRfcommProtocolAdapter(
         }
 
     override suspend fun startFitTest(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) {
+            _state.update { it.copy(lastError = "Earbud Fit Test unsupported on this Bluetooth channel") }
+            return@withContext Result.failure(UnsupportedOperationException("Fit Test unsupported"))
+        }
         _state.update { it.copy(isFitTestRunning = true, lastError = null, statusNotice = "Running Fit Test...") }
         val resp = sendCommand(RealmeProtocolFraming.CMD_FIT_TEST, byteArrayOf(0x01))
         if (resp != null && resp.payload.isNotEmpty() && resp.payload[0] == RealmeProtocolFraming.ERR_NOT_IN_EAR) {
@@ -546,6 +623,10 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun setFindEarbuds(ringing: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isVendorRfcommVerified) {
+            _state.update { it.copy(lastError = "Find Earbuds unsupported on this Bluetooth channel") }
+            return@withContext Result.failure(UnsupportedOperationException("Find Earbuds unsupported"))
+        }
         sendCommand(RealmeProtocolFraming.CMD_FIND_EARBUDS, byteArrayOf(if (ringing) 0x01 else 0x00))
         _state.update {
             it.copy(isFindBudsActive = ringing, statusNotice = if (ringing) "Ringing earbuds..." else "Find Earbuds stopped")
@@ -800,6 +881,9 @@ class RealmeRfcommProtocolAdapter(
     }
 
     private fun openRfcommSocket(device: BluetoothDevice, isLiveAudioConnected: Boolean): BluetoothSocket? {
+        if (!isLiveAudioConnected) {
+            return null
+        }
         runCatching {
             @Suppress("DEPRECATION")
             val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
@@ -807,45 +891,34 @@ class RealmeRfcommProtocolAdapter(
                 adapter.cancelDiscovery()
             }
         }
-        val systemConnected = isLiveAudioConnected || isDeviceSystemConnected(device)
-        if (!systemConnected) {
+        val advertisedUuids = runCatching {
+            device.uuids?.mapNotNull { it?.uuid?.toString()?.uppercase() }.orEmpty()
+        }.getOrDefault(emptyList())
+        val advertisesVendorUuid = advertisedUuids.any { it.startsWith("0000079A") }
+        val fastTimeoutMs = 300L
+
+        // Fast-fail: if SDP UUID list is known and doesn't advertise realme VENDOR_TL (0000079A),
+        // avoid blocking for multiple RFCOMM socket timeouts.
+        if (advertisedUuids.isNotEmpty() && !advertisesVendorUuid) {
             return null
         }
-        val primaryTimeoutMs = 550L
 
-        // Attempt 1: Insecure RFCOMM to official oppointeraction / VENDOR_TL UUID
+        // Single fast insecure RFCOMM probe to realme VENDOR_TL UUID
         runCatching {
             val s = device.createInsecureRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
-            if (connectSocketWithTimeout(s, primaryTimeoutMs)) return s
+            if (connectSocketWithTimeout(s, fastTimeoutMs)) return s
         }
-        // Attempt 2: Secure RFCOMM UUID lookup
-        runCatching {
-            val s = device.createRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
-            if (connectSocketWithTimeout(s, primaryTimeoutMs)) return s
-        }
-        // Attempt 3: Direct RFCOMM Channel 15 reflection fallback
-        runCatching {
-            val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
-            val s = method.invoke(device, RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT) as? BluetoothSocket
-            if (s != null && connectSocketWithTimeout(s, 450L)) {
-                return s
-            }
-        }
-        runCatching {
-            val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-            val s = method.invoke(device, RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT) as? BluetoothSocket
-            if (s != null && connectSocketWithTimeout(s, 450L)) {
-                return s
+        // Only try direct Channel 15 fallback once if SDP UUIDs were unavailable
+        if (advertisedUuids.isEmpty()) {
+            runCatching {
+                val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                val s = method.invoke(device, RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT) as? BluetoothSocket
+                if (s != null && connectSocketWithTimeout(s, fastTimeoutMs)) {
+                    return s
+                }
             }
         }
         return null
-    }
-
-    private fun isDeviceSystemConnected(device: BluetoothDevice): Boolean {
-        return runCatching {
-            val method = device.javaClass.getMethod("isConnected")
-            (method.invoke(device) as? Boolean) ?: false
-        }.getOrDefault(false)
     }
 
     private fun readHiddenBatteryLevel(device: BluetoothDevice): Int {
@@ -855,22 +928,33 @@ class RealmeRfcommProtocolAdapter(
         }.getOrDefault(-1)
     }
 
-    private fun initSystemAudioEffects() {
+    private fun initSystemAudioEffectsOnce() {
         runCatching {
             if (systemEqualizer == null) {
-                systemEqualizer = android.media.audiofx.Equalizer(0, 0).apply { enabled = true }
+                systemEqualizer = runCatching {
+                    android.media.audiofx.Equalizer(0, 0).apply { enabled = true }
+                }.getOrNull()
             }
             if (systemBassBoost == null) {
-                systemBassBoost = android.media.audiofx.BassBoost(0, 0)
+                systemBassBoost = runCatching {
+                    android.media.audiofx.BassBoost(0, 0)
+                }.getOrNull()
             }
             if (systemLoudnessEnhancer == null) {
-                systemLoudnessEnhancer = android.media.audiofx.LoudnessEnhancer(0)
+                systemLoudnessEnhancer = runCatching {
+                    android.media.audiofx.LoudnessEnhancer(0)
+                }.getOrNull()
             }
         }
     }
 
+    private fun releaseSystemAudioEffects() {
+        runCatching { systemEqualizer?.release() }; systemEqualizer = null
+        runCatching { systemBassBoost?.release() }; systemBassBoost = null
+        runCatching { systemLoudnessEnhancer?.release() }; systemLoudnessEnhancer = null
+    }
+
     private fun applySystemEqPreset(preset: AccessoryEqPreset) {
-        initSystemAudioEffects()
         val gains = when (preset) {
             AccessoryEqPreset.CLEAR_VOCALS -> listOf(-1, 0, 2, 3, 3, 2, 1, 0, -1, -1)
             AccessoryEqPreset.ORIGINAL -> List(10) { 0 }
@@ -882,7 +966,6 @@ class RealmeRfcommProtocolAdapter(
     }
 
     private fun applySystemCustomEq(gainsDb: List<Int>) {
-        initSystemAudioEffects()
         runCatching {
             val eq = systemEqualizer ?: return
             eq.enabled = true
@@ -899,7 +982,6 @@ class RealmeRfcommProtocolAdapter(
     }
 
     private fun applySystemBassBoost(enabled: Boolean, level: Int) {
-        initSystemAudioEffects()
         runCatching {
             val bb = systemBassBoost ?: return
             bb.enabled = enabled
@@ -911,7 +993,6 @@ class RealmeRfcommProtocolAdapter(
     }
 
     private fun applySystemVolumeEnhancer(enabled: Boolean) {
-        initSystemAudioEffects()
         runCatching {
             val le = systemLoudnessEnhancer ?: return
             le.enabled = enabled

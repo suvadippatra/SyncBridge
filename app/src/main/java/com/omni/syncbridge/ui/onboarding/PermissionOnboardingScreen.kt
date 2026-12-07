@@ -5,19 +5,16 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,10 +28,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -42,6 +41,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -78,21 +78,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -106,15 +103,27 @@ fun PermissionOnboardingScreen(
     val scope = rememberCoroutineScope()
     var refreshTick by remember { mutableIntStateOf(0) }
 
+    val pageSpringSpec = remember {
+        spring<Float>(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        )
+    }
+
     fun advanceOrFinish() {
         val next = pagerState.currentPage + 1
-        if (next < steps.size) scope.launch { pagerState.animateScrollToPage(next) }
-        else onCompleteOnboarding()
+        if (next < steps.size) {
+            scope.launch { pagerState.animateScrollToPage(next, animationSpec = pageSpringSpec) }
+        } else {
+            onCompleteOnboarding()
+        }
     }
 
     fun goPrevious() {
         val prev = pagerState.currentPage - 1
-        if (prev >= 0) scope.launch { pagerState.animateScrollToPage(prev) }
+        if (prev >= 0) {
+            scope.launch { pagerState.animateScrollToPage(prev, animationSpec = pageSpringSpec) }
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -131,10 +140,6 @@ fun PermissionOnboardingScreen(
         onPermissionsUpdated()
     }
 
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val tertiaryColor = MaterialTheme.colorScheme.tertiary
-    val secondaryColor = MaterialTheme.colorScheme.secondary
-
     Surface(
         modifier = Modifier
             .fillMaxSize()
@@ -148,73 +153,12 @@ fun PermissionOnboardingScreen(
         ) {
             val isWideTablet = maxWidth >= 680.dp
 
-            // Pure Material UI Circular Shapes Background (static to eliminate Android 8 HWUI layer flicker)
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-                val minDim = size.minDimension
-
-                // Top-left concentric circular rings
-                val c1 = Offset(x = w * 0.20f, y = h * 0.20f)
-                val r1 = minDim * 0.14f
-                drawCircle(
-                    color = primaryColor.copy(alpha = 0.08f),
-                    radius = r1,
-                    center = c1
-                )
-                drawCircle(
-                    color = primaryColor.copy(alpha = 0.13f),
-                    radius = r1 * 1.24f,
-                    center = c1,
-                    style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                // Top-right circular tonal ring
-                val c2 = Offset(x = w * 0.80f, y = h * 0.24f)
-                val r2 = minDim * 0.11f
-                drawCircle(
-                    color = secondaryColor.copy(alpha = 0.10f),
-                    radius = r2,
-                    center = c2,
-                    style = Stroke(width = 8.dp.toPx(), cap = StrokeCap.Round)
-                )
-                drawCircle(
-                    color = secondaryColor.copy(alpha = 0.06f),
-                    radius = r2 * 0.65f,
-                    center = c2
-                )
-
-                // Bottom-right soft circular aura & ring
-                val c3 = Offset(x = w * 0.78f, y = h * 0.78f)
-                val r3 = minDim * 0.15f
-                drawCircle(
-                    color = tertiaryColor.copy(alpha = 0.08f),
-                    radius = r3,
-                    center = c3
-                )
-                drawCircle(
-                    color = tertiaryColor.copy(alpha = 0.14f),
-                    radius = r3 * 0.78f,
-                    center = c3,
-                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-                )
-
-                // Bottom-left subtle circular accent orb
-                val c4 = Offset(x = w * 0.18f, y = h * 0.76f)
-                drawCircle(
-                    color = primaryColor.copy(alpha = 0.09f),
-                    radius = minDim * 0.09f,
-                    center = c4,
-                    style = Stroke(width = 5.dp.toPx())
-                )
-            }
-
             Surface(
                 shape = if (isWideTablet) RoundedCornerShape(32.dp) else RoundedCornerShape(0.dp),
                 color = if (isWideTablet) {
                     MaterialTheme.colorScheme.surfaceContainerLow
                 } else {
-                    MaterialTheme.colorScheme.surface.copy(alpha = 0f)
+                    MaterialTheme.colorScheme.surface
                 },
                 tonalElevation = if (isWideTablet) 4.dp else 0.dp,
                 modifier = Modifier
@@ -227,7 +171,7 @@ fun PermissionOnboardingScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -241,19 +185,64 @@ fun PermissionOnboardingScreen(
                         )
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.clipToBounds()
                         ) {
-                            Text(
-                                text = "Step ${pagerState.currentPage + 1} of ${steps.size}",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                            )
+                            AnimatedContent(
+                                targetState = pagerState.currentPage + 1,
+                                transitionSpec = {
+                                    val dir = if (targetState > initialState) 1 else -1
+                                    slideInVertically(animationSpec = tween(220)) { dir * it } togetherWith
+                                        slideOutVertically(animationSpec = tween(220)) { -dir * it }
+                                },
+                                label = "step_counter_slide"
+                            ) { stepNum ->
+                                Text(
+                                    text = "Step $stepNum of ${steps.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     }
 
+                    // Smooth spring progress bar (pure layout-width animation, zero offscreen FBO flicker on Android 8)
+                    val progressFraction by animateFloatAsState(
+                        targetValue = (pagerState.currentPage + 1f) / steps.size.toFloat(),
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        ),
+                        label = "onboarding_progress_bar"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(progressFraction.coerceIn(0.05f, 1f))
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
+                    }
+
+                    val pagerFlingBehavior = PagerDefaults.flingBehavior(
+                        state = pagerState,
+                        snapAnimationSpec = spring(
+                            dampingRatio = Spring.DampingRatioLowBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
+
                     HorizontalPager(
                         state = pagerState,
+                        flingBehavior = pagerFlingBehavior,
                         contentPadding = PaddingValues(horizontal = 4.dp),
                         pageSpacing = 14.dp,
                         modifier = Modifier
@@ -265,32 +254,31 @@ fun PermissionOnboardingScreen(
                         val alreadyGranted = remember(pageIndex, refreshTick) {
                             PermissionRequirementChecker.isOnboardingStepSatisfied(context, step)
                         }
-                        // Smooth 2D Cubic Scale Transition (no 3D perspective rotationY to avoid Android 8 HWUI flicker)
-                        val pageOffset = (pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction
-                        val absOffset = abs(pageOffset).coerceIn(0f, 1f)
-                        val cubicProgress = 1f - (absOffset * absOffset * (3f - 2f * absOffset))
-                        val scaleFactor = 0.92f + (0.08f * cubicProgress)
-                        val alphaFactor = if (absOffset < 0.02f) 1f else (0.55f + (0.45f * cubicProgress))
+                        // Pure 2D layout-offset parallax & gentle arc lift (no offscreen alpha/scale FBO -> 60fps on Android 8+)
+                        val pageOffset = ((pagerState.currentPage - pageIndex) + pagerState.currentPageOffsetFraction)
+                            .coerceIn(-1f, 1f)
 
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .graphicsLayer {
-                                    scaleX = scaleFactor
-                                    scaleY = scaleFactor
-                                    alpha = alphaFactor
+                                .offset {
+                                    IntOffset(
+                                        x = 0,
+                                        y = (abs(pageOffset) * 18.dp.toPx()).roundToInt()
+                                    )
                                 },
                             contentAlignment = Alignment.Center
                         ) {
                             OnboardingStepCard(
                                 step = step,
                                 alreadyGranted = alreadyGranted,
-                                isActivePage = pagerState.currentPage == pageIndex
+                                isActivePage = pagerState.currentPage == pageIndex,
+                                pageOffset = pageOffset
                             )
                         }
                     }
 
-                    // Bottom Navigation Controls: Previous / Dots / Next + Grant Now
+                    // Bottom Navigation Controls: Previous / Elastic Pill Dots / Next + Grant Now
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -322,7 +310,14 @@ fun PermissionOnboardingScreen(
                             ) {
                                 repeat(steps.size) { idx ->
                                     val selected = pagerState.currentPage == idx
-                                    val width by animateDpAsState(if (selected) 26.dp else 8.dp, label = "dot")
+                                    val width by animateDpAsState(
+                                        targetValue = if (selected) 28.dp else 8.dp,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessLow
+                                        ),
+                                        label = "dot"
+                                    )
                                     Box(
                                         modifier = Modifier
                                             .height(8.dp)
@@ -333,7 +328,9 @@ fun PermissionOnboardingScreen(
                                                 else MaterialTheme.colorScheme.outlineVariant
                                             )
                                             .clickable {
-                                                scope.launch { pagerState.animateScrollToPage(idx) }
+                                                scope.launch {
+                                                    pagerState.animateScrollToPage(idx, animationSpec = pageSpringSpec)
+                                                }
                                             }
                                     )
                                 }
@@ -371,6 +368,7 @@ fun PermissionOnboardingScreen(
                                 .widthIn(max = 380.dp)
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
+                                .clipToBounds()
                                 .testTag("onboarding_grant_now_button"),
                             shape = RoundedCornerShape(999.dp)
                         ) {
@@ -382,8 +380,11 @@ fun PermissionOnboardingScreen(
                             }
                             AnimatedContent(
                                 targetState = buttonLabel,
-                                transitionSpec = { fadeIn() togetherWith fadeOut() },
-                                label = "grant_label"
+                                transitionSpec = {
+                                    slideInVertically(animationSpec = tween(220)) { it } togetherWith
+                                        slideOutVertically(animationSpec = tween(220)) { -it }
+                                },
+                                label = "grant_label_slide"
                             ) { label ->
                                 Text(label, fontWeight = FontWeight.SemiBold)
                             }
@@ -416,7 +417,8 @@ fun PermissionOnboardingScreen(
 private fun OnboardingStepCard(
     step: OnboardingStepSpec,
     alreadyGranted: Boolean,
-    isActivePage: Boolean
+    isActivePage: Boolean,
+    pageOffset: Float = 0f
 ) {
     ElevatedCard(
         shape = RoundedCornerShape(30.dp),
@@ -427,93 +429,148 @@ private fun OnboardingStepCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 6.dp)
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
             .testTag("onboarding_step_${step.id}")
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 22.dp, vertical = 22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Circular Material 3 Icon Badge
-            Surface(
-                shape = CircleShape,
-                color = if (alreadyGranted) MaterialTheme.colorScheme.tertiaryContainer
-                else MaterialTheme.colorScheme.primaryContainer,
-                border = BorderStroke(
-                    width = 1.5.dp,
-                    color = if (alreadyGranted) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)
-                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-                ),
-                modifier = Modifier.size(64.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (alreadyGranted) Icons.Default.CheckCircle else iconForStep(step.id),
-                        contentDescription = step.title,
-                        tint = if (alreadyGranted) MaterialTheme.colorScheme.onTertiaryContainer
-                        else MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(30.dp)
-                    )
-                }
-            }
-
-            // Single Crisp Title (No redundant sub-heading text above the scene)
-            Text(
-                text = step.title,
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
+            // Full-Card Ambient Motion Layer: spans the entire card edge-to-edge with counter-parallax
+            OnboardingCardAmbientBackdrop(
+                isActive = isActivePage,
+                modifier = Modifier
+                    .matchParentSize()
+                    .offset {
+                        IntOffset(
+                            x = (pageOffset * 28.dp.toPx()).roundToInt(),
+                            y = 0
+                        )
+                    }
             )
 
-            // Tile-Textured Step Animation Scene (Zero black box)
-            OnboardingScene(
-                stepId = step.id,
-                isActive = isActivePage
-            )
-
-            // Always-Visible Inline Permission Pills (Dropdown removed as requested)
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("onboarding_inline_badges_${step.id}")
+                    .padding(vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                step.badgeLabels.forEach { badge ->
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                        )
-                    ) {
-                        Text(
-                            text = badge,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                // Circular Material 3 Icon Badge with leading parallax depth
+                Surface(
+                    shape = CircleShape,
+                    color = if (alreadyGranted) MaterialTheme.colorScheme.tertiaryContainer
+                    else MaterialTheme.colorScheme.primaryContainer,
+                    border = BorderStroke(
+                        width = 1.5.dp,
+                        color = if (alreadyGranted) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)
+                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                    ),
+                    modifier = Modifier
+                        .size(64.dp)
+                        .offset {
+                            IntOffset(
+                                x = (-pageOffset * 48.dp.toPx()).roundToInt(),
+                                y = (abs(pageOffset) * 10.dp.toPx()).roundToInt()
+                            )
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (alreadyGranted) Icons.Default.CheckCircle else iconForStep(step.id),
+                            contentDescription = step.title,
+                            tint = if (alreadyGranted) MaterialTheme.colorScheme.onTertiaryContainer
+                            else MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                 }
-            }
 
-            if (alreadyGranted) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer
+                // Single Crisp Title with mid-depth parallax
+                Text(
+                    text = step.title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .padding(horizontal = 22.dp)
+                        .offset {
+                            IntOffset(
+                                x = (-pageOffset * 26.dp.toPx()).roundToInt(),
+                                y = 0
+                            )
+                        }
+                )
+
+                // Full-width story animation directly on the card surface (no inner black card or border)
+                OnboardingScene(
+                    stepId = step.id,
+                    isActive = isActivePage,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .offset {
+                            IntOffset(
+                                x = (pageOffset * 36.dp.toPx()).roundToInt(),
+                                y = 0
+                            )
+                        }
+                )
+
+                // Always-Visible Inline Permission Pills with subtle trailing parallax
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp)
+                        .offset {
+                            IntOffset(
+                                x = (-pageOffset * 18.dp.toPx()).roundToInt(),
+                                y = (abs(pageOffset) * 6.dp.toPx()).roundToInt()
+                            )
+                        }
+                        .testTag("onboarding_inline_badges_${step.id}")
                 ) {
-                    Text(
-                        text = "Ready on this device",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
-                    )
+                    step.badgeLabels.forEach { badge ->
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                            )
+                        ) {
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (alreadyGranted) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 22.dp)
+                    ) {
+                        Text(
+                            text = "Ready on this device",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                        )
+                    }
                 }
             }
         }

@@ -75,6 +75,7 @@ data class SyncBridgeUiState(
     val materialPalette: MaterialThemePalette = MaterialThemePalette.COBALT_BRIDGE,
     val isCallOverlayDismissed: Boolean = false, val isQrCameraScanning: Boolean = false,
     val qrScanStatus: String = "Ready to scan SyncBridge QR code",
+    val qrPreviewFrameBitmap: android.graphics.Bitmap? = null,
     val transportHealth: TransportHealthState = TransportHealthState(),
     val backpackFirewall: BackpackFirewallState = BackpackFirewallState(),
     val audioEngine: AudioEngineState = AudioEngineState(), val callBridge: CallBridgeState = CallBridgeState(),
@@ -448,6 +449,21 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     _uiState.update { it.copy(activityLogEntries = entries) }
                 }
             }
+            launch {
+                fallbackQrPairingManager.previewFrameBitmap.collect { bmp ->
+                    _uiState.update { it.copy(qrPreviewFrameBitmap = bmp) }
+                }
+            }
+            launch {
+                fallbackQrPairingManager.lastScanStatus.collect { status ->
+                    _uiState.update { it.copy(qrScanStatus = status) }
+                }
+            }
+            launch {
+                fallbackQrPairingManager.isScanningCamera.collect { scanning ->
+                    _uiState.update { it.copy(isQrCameraScanning = scanning) }
+                }
+            }
         }
     }
 
@@ -526,6 +542,21 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     if (qrPayload != null) {
                         _uiState.update { it.copy(localQrPairingPayload = qrPayload) }
                     }
+                }
+            }
+            launch {
+                router.qrPairingManager.previewFrameBitmap.collect { bmp ->
+                    _uiState.update { it.copy(qrPreviewFrameBitmap = bmp) }
+                }
+            }
+            launch {
+                router.qrPairingManager.lastScanStatus.collect { status ->
+                    _uiState.update { it.copy(qrScanStatus = status) }
+                }
+            }
+            launch {
+                router.qrPairingManager.isScanningCamera.collect { scanning ->
+                    _uiState.update { it.copy(isQrCameraScanning = scanning) }
                 }
             }
             launch {

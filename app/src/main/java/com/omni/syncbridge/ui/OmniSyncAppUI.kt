@@ -1269,6 +1269,13 @@ fun OmniSyncAppUI(
         }
 
         if (showQrPairingModal) {
+            val initialConnectedCount = remember { connectedPeers.size }
+            LaunchedEffect(connectedPeers.size) {
+                if (connectedPeers.size > initialConnectedCount) {
+                    viewModel.stopCameraQrScanner()
+                    showQrPairingModal = false
+                }
+            }
             val activeQrPayload = uiState.localQrPairingPayload
                 ?.takeIf { it.qrTransportMode == qrModalTransportMode }
                 ?: viewModel.buildLocalQrPairingPayload(qrModalTransportMode)
@@ -1294,6 +1301,7 @@ fun OmniSyncAppUI(
                 onPrepareBluetoothQrHost = { viewModel.prepareBluetoothQrHost() },
                 onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) },
                 onRotateCameraPreview = { viewModel.rotateQrCameraPreview() },
+                previewFrameBitmap = uiState.qrPreviewFrameBitmap,
                 initialTransportMode = qrModalTransportMode,
                 selectedRole = uiState.topologyMode
             )

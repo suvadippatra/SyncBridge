@@ -1342,7 +1342,7 @@ private fun BluetoothAudioAccessoryCard(
                     .height(44.dp)
                     .testTag("open_audio_accessory_${saved.macAddress}")
             ) {
-                Text("Control", maxLines = 1, softWrap = false)
+                Text(if (isConnected) "Control" else "Offline", maxLines = 1, softWrap = false)
             }
         }
     }

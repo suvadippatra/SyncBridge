@@ -7,26 +7,19 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -38,11 +31,104 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * 5 Distinct Story Animations for the 5 Permission Onboarding Tiles:
- * - Uses the tile's own tonal surface texture (subtle radial/linear M3 tint over `surfaceContainerHigh`)
- *   with zero black window background.
- * - Mathematically bounded coordinates so sender wavelets, halos, and device frames never clip.
- * - Cohesive Material 3 Notification Mirror & Battery Shield scene matching the device-to-device vibe.
+ * Ambient full-card sweeping wave backdrop that spans edge-to-edge behind the card content.
+ * Uses pure 2D vector paths (zero radialGradient/offscreen shaders, zero background circles)
+ * so transitions stay smooth at 60fps even on Android 8 devices.
+ */
+@Composable
+fun OnboardingCardAmbientBackdrop(
+    isActive: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val tertiary = MaterialTheme.colorScheme.tertiary
+    val secondary = MaterialTheme.colorScheme.secondary
+
+    val drift = if (isActive) {
+        val transition = rememberInfiniteTransition(label = "card_ambient_drift")
+        val animated by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 5600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "card_ambient_phase"
+        )
+        animated
+    } else {
+        0.25f
+    }
+
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        val angle = drift * 2.0 * Math.PI
+        val swayX = sin(angle).toFloat() * 14.dp.toPx()
+        val swayY = cos(angle).toFloat() * 10.dp.toPx()
+
+        // Subtle sweeping accent ribbon across the upper card
+        val topWave = Path().apply {
+            moveTo(-16.dp.toPx(), h * 0.22f + swayY * 0.5f)
+            cubicTo(
+                w * 0.30f + swayX,
+                h * 0.12f - swayY * 0.6f,
+                w * 0.70f - swayX,
+                h * 0.32f + swayY * 0.6f,
+                w + 16.dp.toPx(),
+                h * 0.20f - swayY * 0.4f
+            )
+        }
+        drawPath(
+            path = topWave,
+            color = primary.copy(alpha = 0.08f),
+            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+        )
+
+        // Subtle sweeping accent ribbon across the lower card
+        val bottomWave = Path().apply {
+            moveTo(-16.dp.toPx(), h * 0.80f - swayY * 0.4f)
+            cubicTo(
+                w * 0.35f - swayX,
+                h * 0.88f + swayY * 0.5f,
+                w * 0.65f + swayX,
+                h * 0.70f - swayY * 0.5f,
+                w + 16.dp.toPx(),
+                h * 0.78f + swayY * 0.4f
+            )
+        }
+        drawPath(
+            path = bottomWave,
+            color = tertiary.copy(alpha = 0.08f),
+            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+        )
+
+        // Subtle 4-point diamond glints near card corners (pure vector paths, Android 8 safe)
+        val glints = listOf(
+            Offset(w * 0.12f + swayX * 0.35f, h * 0.15f + swayY * 0.35f) to primary.copy(alpha = 0.22f),
+            Offset(w * 0.88f - swayX * 0.40f, h * 0.17f - swayY * 0.30f) to tertiary.copy(alpha = 0.22f),
+            Offset(w * 0.15f - swayX * 0.30f, h * 0.85f - swayY * 0.35f) to secondary.copy(alpha = 0.20f),
+            Offset(w * 0.86f + swayX * 0.35f, h * 0.83f + swayY * 0.30f) to primary.copy(alpha = 0.20f)
+        )
+        glints.forEachIndexed { idx, (center, color) ->
+            val r = (4.dp.toPx() + 1.5.dp.toPx() * sin(angle + idx * 1.5).toFloat())
+            val diamond = Path().apply {
+                moveTo(center.x, center.y - r)
+                lineTo(center.x + r * 0.65f, center.y)
+                lineTo(center.x, center.y + r)
+                lineTo(center.x - r * 0.65f, center.y)
+                close()
+            }
+            drawPath(path = diamond, color = color)
+        }
+    }
+}
+
+/**
+ * 5 Distinct Full-Width Story Animations for the 5 Permission Onboarding Cards:
+ * - Renders directly over the whole card surface with zero inner dark box or border.
+ * - Uses pure 2D vector Canvas primitives (zero radialGradient/offscreen shaders) so animations
+ *   run smoothly at 60fps even on Android 8 devices.
  */
 @Composable
 fun OnboardingScene(
@@ -54,43 +140,19 @@ fun OnboardingScene(
     val tertiary = MaterialTheme.colorScheme.tertiary
     val secondary = MaterialTheme.colorScheme.secondary
     val outline = MaterialTheme.colorScheme.outline
-    val tileSurfaceColor = MaterialTheme.colorScheme.surfaceContainer
-    val shouldAnimate = isActive && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
 
-    Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = tileSurfaceColor,
-        border = BorderStroke(
-            width = 1.dp,
-            color = primary.copy(alpha = 0.16f)
-        ),
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(148.dp)
-            .clip(RoundedCornerShape(24.dp))
+            .height(188.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            primary.copy(alpha = 0.11f),
-                            tertiary.copy(alpha = 0.05f),
-                            Color.Transparent
-                        )
-                    )
-                )
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            when (stepId) {
-                "bluetooth_wifi" -> DiscoverySonarScene(primary, tertiary, outline, shouldAnimate)
-                "calls_contacts" -> RingingCallHandoffScene(primary, tertiary, secondary, shouldAnimate)
-                "sms_otp" -> SmsOtpAutoCopyScene(primary, tertiary, outline, shouldAnimate)
-                "storage_files" -> CurvedFileStreamScene(primary, tertiary, secondary, shouldAnimate)
-                else -> BellAndBatteryShieldScene(primary, tertiary, secondary, outline, shouldAnimate)
-            }
+        when (stepId) {
+            "bluetooth_wifi" -> DiscoverySonarScene(primary, tertiary, outline, isActive)
+            "calls_contacts" -> RingingCallHandoffScene(primary, tertiary, secondary, isActive)
+            "sms_otp" -> SmsOtpAutoCopyScene(primary, tertiary, outline, isActive)
+            "storage_files" -> CurvedFileStreamScene(primary, tertiary, secondary, isActive)
+            else -> BellAndBatteryShieldScene(primary, tertiary, secondary, outline, isActive)
         }
     }
 }

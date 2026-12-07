@@ -302,7 +302,9 @@ fun AudioAccessoryWorkspaceScreen(
                             }
                         }
 
-                        BatteryStrip(if (isConnected) liveState.battery else BatteryTelemetry.Unknown)
+                        if (isConnected && liveState.battery != BatteryTelemetry.Unknown) {
+                            BatteryStrip(liveState.battery)
+                        }
 
                         if (liveState.lastError != null) {
                             Surface(

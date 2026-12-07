@@ -41,6 +41,8 @@ class BluetoothAudioDetector(
     private val bluetoothManager: BluetoothManager? =
         context.getSystemService(BluetoothManager::class.java)
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
+    private val audioManager: android.media.AudioManager? =
+        context.getSystemService(android.media.AudioManager::class.java)
 
     private var a2dpProxy: BluetoothA2dp? = null
     private var headsetProxy: BluetoothHeadset? = null
@@ -247,14 +249,29 @@ class BluetoothAudioDetector(
     }
 
     fun isDeviceAudioConnected(mac: String): Boolean {
-        val target = mac.uppercase()
+        val target = mac.trim().uppercase()
+        if (target.isBlank()) return false
         val a2dpHit = runCatching {
             a2dpProxy?.connectedDevices?.any { it.address.equals(target, ignoreCase = true) } == true
         }.getOrDefault(false)
         if (a2dpHit) return true
-        return runCatching {
+        val hfpHit = runCatching {
             headsetProxy?.connectedDevices?.any { it.address.equals(target, ignoreCase = true) } == true
         }.getOrDefault(false)
+        if (hfpHit) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val audioRouteHit = runCatching {
+                audioManager?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)?.any { info ->
+                    val isBtAudioType = info.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        info.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            info.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+                    isBtAudioType && info.address.equals(target, ignoreCase = true)
+                } == true
+            }.getOrDefault(false)
+            if (audioRouteHit) return true
+        }
+        return false
     }
 
     private fun publishSortedCandidates() {

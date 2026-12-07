@@ -65,6 +65,9 @@ class AudioAccessoryCoordinator(
                                 liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
                                     connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                                     battery = BatteryTelemetry.Unknown,
+                                    capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                                    isVendorControlSupported = false,
+                                    vendorUnsupportedNotice = null,
                                     isFitTestRunning = false,
                                     isFindBudsActive = false,
                                     statusNotice = "Disconnected"
@@ -204,6 +207,25 @@ class AudioAccessoryCoordinator(
         val normalized = macAddress?.uppercase()
         _uiState.update { it.copy(selectedAccessoryMac = normalized) }
         if (normalized != null) {
+            val isLiveConnected = detector.isDeviceAudioConnected(normalized)
+            if (!isLiveConnected) {
+                reconnectJobs.remove(normalized)?.cancel()
+                _uiState.update { state ->
+                    val prev = state.liveStatesByMac[normalized] ?: return@update state
+                    state.copy(
+                        liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
+                            connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                            battery = BatteryTelemetry.Unknown,
+                            capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                            isVendorControlSupported = false,
+                            vendorUnsupportedNotice = null,
+                            lastError = null,
+                            statusNotice = "Disconnected"
+                        ))
+                    )
+                }
+                return
+            }
             val currentState = _uiState.value.liveStatesByMac[normalized]?.connectionState
             if (currentState == null || currentState == AudioAccessoryConnectionState.DISCONNECTED) {
                 scope.launch(Dispatchers.IO) {
@@ -232,6 +254,24 @@ class AudioAccessoryCoordinator(
         val btDevice = detector.resolveRemoteDevice(normalized)
             ?: return Result.failure(IllegalStateException("Bluetooth device unavailable"))
 
+        if (!detector.isDeviceAudioConnected(normalized)) {
+            _uiState.update { state ->
+                val prev = state.liveStatesByMac[normalized] ?: return@update state
+                state.copy(
+                    liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
+                        connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                        battery = BatteryTelemetry.Unknown,
+                        capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                        isVendorControlSupported = false,
+                        vendorUnsupportedNotice = null,
+                        lastError = "Headset is disconnected. Connect it via Bluetooth first.",
+                        statusNotice = "Disconnected"
+                    ))
+                )
+            }
+            return Result.failure(IllegalStateException("Headset is not connected over Bluetooth audio"))
+        }
+
         val adapter = activeAdapters.getOrPut(normalized) {
             registry.createAdapter(
                 adapterId = saved.adapterId,
@@ -241,11 +281,7 @@ class AudioAccessoryCoordinator(
         }
         observeAdapter(normalized, adapter)
 
-        // Ensure standard A2DP/HFP link is woken up before opening vendor RFCOMM channel
-        headphoneControllerProvider()?.let { controller ->
-            controller.selectTargetHeadphone(btDevice.address, saved.effectiveName)
-            controller.connectHeadphoneProfilesByMac(btDevice.address)
-        }
+        headphoneControllerProvider()?.selectTargetHeadphone(btDevice.address, saved.effectiveName)
 
         val result = adapter.connect(btDevice, saved)
         if (result.isFailure && saved.adapterId != AdapterIds.GENERIC_BT && saved.adapterId != AdapterIds.REALME_RFCOMM) {
@@ -273,6 +309,9 @@ class AudioAccessoryCoordinator(
                 liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
                     connectionState = AudioAccessoryConnectionState.DISCONNECTED,
                     battery = BatteryTelemetry.Unknown,
+                    capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                    isVendorControlSupported = false,
+                    vendorUnsupportedNotice = null,
                     statusNotice = "Disconnected"
                 ))
             )
@@ -284,11 +323,9 @@ class AudioAccessoryCoordinator(
         action: suspend (AudioAccessoryProtocolAdapter) -> Result<Unit>
     ) {
         val normalized = macAddress.uppercase()
+        if (!detector.isDeviceAudioConnected(normalized)) return
         scope.launch(Dispatchers.IO) {
-            val adapter = activeAdapters[normalized] ?: run {
-                connectAccessory(normalized)
-                activeAdapters[normalized]
-            } ?: return@launch
+            val adapter = activeAdapters[normalized] ?: return@launch
             action(adapter)
         }
     }
@@ -377,6 +414,9 @@ class AudioAccessoryCoordinator(
     }
 
     private fun scheduleReconnectBackoff(mac: String) {
+        // Only retry when the headset is still connected over live Bluetooth audio (A2DP/HFP).
+        // When powered off / out of range, stay cleanly DISCONNECTED until Android broadcasts reconnect.
+        if (!detector.isDeviceAudioConnected(mac)) return
         if (reconnectJobs[mac]?.isActive == true) return
         val saved = settingsStore.savedAudioAccessories.value.firstOrNull {
             it.macAddress.equals(mac, ignoreCase = true)
@@ -384,30 +424,12 @@ class AudioAccessoryCoordinator(
         if (!saved.autoReconnect || userDisconnectedMacs.contains(mac)) return
 
         reconnectJobs[mac] = scope.launch(Dispatchers.IO) {
-            val backoffDelaysMs = listOf(3_000L, 6_000L, 15_000L, 30_000L)
-            for ((attemptIdx, delayMs) in backoffDelaysMs.withIndex()) {
-                if (!isActive || userDisconnectedMacs.contains(mac)) break
-                val stillSaved = settingsStore.savedAudioAccessories.value.any {
-                    it.macAddress.equals(mac, ignoreCase = true) && it.autoReconnect
-                }
-                if (!stillSaved) break
-
-                _uiState.update { state ->
-                    val prev = state.liveStatesByMac[mac] ?: return@update state
-                    state.copy(
-                        liveStatesByMac = state.liveStatesByMac + (mac to prev.copy(
-                            statusNotice = "Reconnecting (${attemptIdx + 1}/${backoffDelaysMs.size})..."
-                        ))
-                    )
-                }
-                delay(delayMs)
-                if (!isActive || userDisconnectedMacs.contains(mac)) break
-
+            delay(2_500L)
+            if (isActive && !userDisconnectedMacs.contains(mac) && detector.isDeviceAudioConnected(mac)) {
                 val currentConn = _uiState.value.liveStatesByMac[mac]?.connectionState
-                if (currentConn == AudioAccessoryConnectionState.CONNECTED) break
-
-                val res = connectAccessoryInternal(mac, cancelExistingReconnect = false)
-                if (res.isSuccess) break
+                if (currentConn != AudioAccessoryConnectionState.CONNECTED) {
+                    connectAccessoryInternal(mac, cancelExistingReconnect = false)
+                }
             }
             reconnectJobs.remove(mac)
         }

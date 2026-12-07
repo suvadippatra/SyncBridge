@@ -137,11 +137,7 @@ class TransportPacketCoordinator(
                 val mergedExisting = mergeAndRemoveStaleEntries(canonicalId, peerKey, btAddress)
                 val initialSnap = rawPacket.initialTelemetry
                 val savedRecord = router.settingsStore.findSavedPeerByIdOrMac(canonicalId, btAddress)
-                val pendingQrRecord = router.pendingQrPeerRecords.remove(canonicalId)
-                if (pendingQrRecord != null && savedRecord == null) {
-                    router.settingsStore.upsertSavedPeer(pendingQrRecord)
-                }
-                val isAlreadySaved = savedRecord != null || pendingQrRecord != null
+                val isAlreadySaved = savedRecord != null
 
                 router.signalMonitor.bindPeerAlias(canonicalId, btAddress ?: peerKey)
                 val lifecycle = if (isAlreadySaved) ConnectionLifecycleState.CONNECTED else ConnectionLifecycleState.VERIFYING
@@ -187,9 +183,7 @@ class TransportPacketCoordinator(
                 }
                 router.dispatchPairRequestOnLiveSocket(canonicalId, btAddress, transport)
                 if (isAlreadySaved) {
-                    val effectiveToken = pendingQrRecord?.sessionAuthToken?.takeIf { it.isNotBlank() }
-                        ?: rawPacket.capabilities.sessionAuthToken
-                    autoPersistConnectedPeer(updated, btAddress, effectiveToken)
+                    autoPersistConnectedPeer(updated, btAddress, rawPacket.capabilities.sessionAuthToken)
                     router.clearConnectingPeerIfMatches(canonicalId, btAddress, updated.ipAddress)
                 }
                 router.publishPeersInternal()

@@ -769,10 +769,11 @@ class TransportRouter(
 
     fun setRole(hubMode: Boolean) {
         val effectiveRole = if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
-        if (!lanTransport.isRunning) {
-            lanTransport.start(hubMode, effectiveRole)
-        } else {
+        val isBluetoothOnlyPriority = settingsStore.connectionPriority.value == ConnectionPriority.BLUETOOTH_LOW_POWER
+        if (lanTransport.isRunning) {
             lanTransport.updateRoleFilter(hubMode, effectiveRole)
+        } else if (!isBluetoothOnlyPriority) {
+            lanTransport.start(hubMode, effectiveRole)
         }
         bleRoleBeaconManager.startAdvertisingRole(
             localDeviceId = localDeviceId,
@@ -780,7 +781,9 @@ class TransportRouter(
             role = effectiveRole,
             isTablet = settingsStore.deviceFormFactor.value == DeviceFormFactor.TABLET
         )
-        wifiDirectTransport.registerDnsSdRoleService(localDeviceId, localDeviceName, effectiveRole)
+        if (!isBluetoothOnlyPriority) {
+            wifiDirectTransport.registerDnsSdRoleService(localDeviceId, localDeviceName, effectiveRole)
+        }
         cachedCapabilities = null
         _health.value = _health.value.copy(isHubRole = hubMode)
         refreshHealthInternal(if (hubMode) "Switched to Host role" else "Switched to Receiver role")
@@ -1528,6 +1531,11 @@ class TransportRouter(
                         tcpPort = targetPort,
                         transport = TransportType.LAN_MDNS
                     )
+                    dispatchPairRequestOnLiveSocket(
+                        canonicalId = payload.deviceId,
+                        btAddress = null,
+                        transport = TransportType.LAN_MDNS
+                    )
                     clearConnectingPeerIfMatches(payload.deviceId, fastLanIp)
                     sendPacket(
                         ControlPacket.HeartbeatPacket(
@@ -1555,6 +1563,11 @@ class TransportRouter(
                                     peerId = payload.deviceId,
                                     host = groupOwnerIp,
                                     tcpPort = port,
+                                    transport = TransportType.WIFI_DIRECT
+                                )
+                                dispatchPairRequestOnLiveSocket(
+                                    canonicalId = payload.deviceId,
+                                    btAddress = null,
                                     transport = TransportType.WIFI_DIRECT
                                 )
                                 clearConnectingPeerIfMatches(payload.deviceId, groupOwnerIp)
@@ -1627,6 +1640,14 @@ class TransportRouter(
     ) {
         if (peerId.isBlank()) return
         val pendingQr = pendingQrPeerRecords.remove(peerId)
+            ?: pendingQrPeerRecords.entries.firstOrNull { (key, rec) ->
+                peerId.startsWith(key, ignoreCase = true) ||
+                    key.startsWith(peerId, ignoreCase = true) ||
+                    (!btMac.isNullOrBlank() && rec.btMac.equals(btMac, ignoreCase = true))
+            }?.let { (matchedKey, rec) ->
+                pendingQrPeerRecords.remove(matchedKey)
+                rec
+            }
         val existingSaved = settingsStore.getSavedPeer(peerId) ?: pendingQr
         val resolvedMac = btMac?.takeIf { it.isNotBlank() }
             ?: bluetoothTransport.getPeerMacAddress(peerId)
@@ -2139,8 +2160,24 @@ class TransportRouter(
             isTablet = settingsStore.deviceFormFactor.value == DeviceFormFactor.TABLET
         )
         bleRoleBeaconManager.startRoleFilteredScan()
-        val started = bluetoothTransport.startDiscoveryScan()
-        refreshHealthInternal(if (started) "Searching Bluetooth for opposite-role SyncBridge peers..." else "BLE & Bluetooth discovery scan active")
+        // Hosts keep RFCOMM/L2CAP accept sockets + BLE Role Beacon responsive without starving
+        // the BT radio with continuous Classic BT inquiry; Receivers actively run Classic + BLE scan.
+        val started = if (effectiveRole == TopologyMode.HOST) {
+            bluetoothTransport.stopDiscoveryScan()
+            bluetoothTransport.refreshPairedDevicesInList()
+            true
+        } else {
+            bluetoothTransport.startDiscoveryScan()
+        }
+        refreshHealthInternal(
+            if (effectiveRole == TopologyMode.HOST) {
+                "Host advertising on Bluetooth & waiting for Receiver..."
+            } else if (started) {
+                "Searching nearby Bluetooth Hosts..."
+            } else {
+                "BLE discovery scan active"
+            }
+        )
         return true
     }
 

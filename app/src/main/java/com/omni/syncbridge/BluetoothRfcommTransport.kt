@@ -1219,7 +1219,7 @@ class BluetoothRfcommTransport(
      * or are currently live/advertising SyncBridge UUIDs — never dumps arbitrary historical Android OS
      * bonded Bluetooth devices into the discovery list.
      */
-    private fun refreshPairedDevicesInList() {
+    fun refreshPairedDevicesInList() {
         val appSavedMacs = savedAppPeerMacsProvider()
             .mapNotNull { it.trim().uppercase().takeIf { m -> m.isNotEmpty() } }
             .toSet()

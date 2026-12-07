@@ -334,7 +334,7 @@ class TransportRouterTest {
         // Unverified QR scan must not prematurely save the peer on only one side before socket handshake
         assertEquals(null, router.settingsStore.getSavedPeer("node-qrhost"))
 
-        // Once live socket handshake completes, both sides promote and save the verified peer
+        // HandshakeHelloPacket alone does not save the peer before the Host verifies the QR token
         router.processIncomingPacketForTest(
             peerKey = "lan-192.168.49.1",
             btAddress = null,
@@ -343,6 +343,26 @@ class TransportRouterTest {
                 deviceId = "node-qrhost",
                 deviceName = "Pixel 9 Host",
                 topologyMode = TopologyMode.HOST
+            ),
+            transport = TransportType.HOTSPOT_AP
+        )
+        assertEquals(null, router.settingsStore.getSavedPeer("node-qrhost"))
+
+        // Once the Host auto-accepts the QR session token and confirms mutual pairing, both sides save
+        router.processIncomingPacketForTest(
+            peerKey = "lan-192.168.49.1",
+            btAddress = null,
+            fallbackName = "Pixel 9 Host",
+            rawPacket = ControlPacket.PairChallengeResponsePacket(
+                sessionId = "qr-test-session",
+                responderDeviceId = "node-qrhost",
+                responderDeviceName = "Pixel 9 Host",
+                responderRole = TopologyMode.HOST,
+                initiatorNonce = "nonceA",
+                responderNonce = "nonceB",
+                verificationCode = "123456",
+                autoAcceptedSavedPeer = true,
+                sessionAuthToken = "AbCdEfGh12345678"
             ),
             transport = TransportType.HOTSPOT_AP
         )

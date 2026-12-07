@@ -2,7 +2,9 @@ package com.omni.syncbridge.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.view.TextureView
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -88,6 +90,7 @@ fun QrPairingModal(
     onPrepareBluetoothQrHost: () -> Unit = {},
     onBindPreviewTextureView: (TextureView) -> Unit = {},
     onRotateCameraPreview: () -> Unit = {},
+    previewFrameBitmap: Bitmap? = null,
     initialTransportMode: QrTransportMode = localPayload.qrTransportMode,
     selectedRole: TopologyMode = localPayload.topologyMode
 ) {
@@ -304,7 +307,8 @@ fun QrPairingModal(
                             onDismiss()
                         },
                         onBindPreviewTextureView = onBindPreviewTextureView,
-                        onRotateCameraPreview = onRotateCameraPreview
+                        onRotateCameraPreview = onRotateCameraPreview,
+                        previewFrameBitmap = previewFrameBitmap
                     )
                 }
 
@@ -400,7 +404,8 @@ private fun ScanMinimalQrTabContent(
     onRetryCameraPermission: () -> Unit,
     onStopCameraScan: () -> Unit,
     onBindPreviewTextureView: (TextureView) -> Unit,
-    onRotateCameraPreview: () -> Unit = {}
+    onRotateCameraPreview: () -> Unit = {},
+    previewFrameBitmap: Bitmap? = null
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -431,6 +436,17 @@ private fun ScanMinimalQrTabContent(
                         .fillMaxSize()
                         .testTag("qr_live_texture_view")
                 )
+                if (previewFrameBitmap != null) {
+                    val frameImage = remember(previewFrameBitmap) { previewFrameBitmap.asImageBitmap() }
+                    Image(
+                        bitmap = frameImage,
+                        contentDescription = "Live QR camera viewfinder",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("qr_live_preview_image")
+                    )
+                }
             }
             QrReticleOverlay(isActive = isScanningCamera)
             if (isScanningCamera) {
