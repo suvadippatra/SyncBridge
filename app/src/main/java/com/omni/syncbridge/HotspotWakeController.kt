@@ -185,9 +185,13 @@ class HotspotWakeController(
         }
 
         val systemApCreds = readSystemSoftApCredentialsReflection(wm)
-        if (startedTetheringReflection || triggeredQuickSettingsTile) {
-            val sysSsid = systemApCreds?.first ?: _state.value.ssid ?: "SyncBridge-Hotspot"
-            val sysPass = systemApCreds?.second ?: _state.value.passphrase.orEmpty()
+        if ((startedTetheringReflection || triggeredQuickSettingsTile) &&
+            systemApCreds != null &&
+            systemApCreds.first.isNotBlank() &&
+            systemApCreds.second.length >= 8
+        ) {
+            val sysSsid = systemApCreds.first
+            val sysPass = systemApCreds.second
             _state.value = _state.value.copy(
                 isActive = true,
                 isSystemTetheredHotspot = true,
@@ -417,17 +421,11 @@ class HotspotWakeController(
                 }
 
                 // 2. Also request immediate peer-to-peer network bind via WifiNetworkSpecifier
+                // Do not lock setBand(WIFI_BAND_5_GHZ) when matching an exact SSID so 2.4GHz LocalOnlyHotspot fallbacks connect cleanly
                 val specifierBuilder = WifiNetworkSpecifier.Builder()
                     .setSsid(cleanSsid)
                 if (cleanPass.length >= 8) {
                     specifierBuilder.setWpa2Passphrase(cleanPass)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    when (preferredBand) {
-                        HotspotBand.BAND_5GHZ -> specifierBuilder.setBand(ScanResult.WIFI_BAND_5_GHZ)
-                        HotspotBand.BAND_2_4GHZ -> specifierBuilder.setBand(ScanResult.WIFI_BAND_24_GHZ)
-                        HotspotBand.BAND_AUTO -> { /* Allow any band */ }
-                    }
                 }
                 val specifier = specifierBuilder.build()
 
@@ -438,13 +436,29 @@ class HotspotWakeController(
                     .build()
 
                 val callback = object : ConnectivityManager.NetworkCallback() {
+                    private var hasNotifiedBound = false
+
+                    private fun resolveGatewayIp(linkProps: android.net.LinkProperties?): String? {
+                        val dhcpServer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            runCatching { linkProps?.dhcpServerAddress?.hostAddress }.getOrNull()
+                        } else {
+                            null
+                        }
+                        if (!dhcpServer.isNullOrBlank() && dhcpServer != "0.0.0.0" && !dhcpServer.contains(':')) {
+                            return dhcpServer
+                        }
+                        return linkProps?.routes
+                            ?.mapNotNull { it.gateway?.hostAddress }
+                            ?.firstOrNull { it.isNotBlank() && it != "0.0.0.0" && !it.contains(':') }
+                    }
+
                     override fun onAvailable(network: Network) {
                         val bound = runCatching { cm.bindProcessToNetwork(network) }.getOrDefault(false)
                         val linkProps = runCatching { cm.getLinkProperties(network) }.getOrNull()
-                        val gatewayIp = linkProps?.routes
-                            ?.mapNotNull { it.gateway?.hostAddress }
-                            ?.firstOrNull { it.isNotBlank() && it != "0.0.0.0" && !it.contains(':') }
-                        val resolvedTarget = targetIp?.takeIf { it.isNotBlank() } ?: gatewayIp ?: "192.168.43.1"
+                        val gatewayIp = resolveGatewayIp(linkProps)
+                        val resolvedTarget = gatewayIp
+                            ?: targetIp?.takeIf { it.isNotBlank() }
+                            ?: "192.168.43.1"
 
                         _state.value = _state.value.copy(
                             isClientBoundToRemoteHotspot = bound,
@@ -455,7 +469,21 @@ class HotspotWakeController(
                             hotspotPasswordDenialReason = null,
                             statusNote = "Connected & bound to ${preferredBand.label} hotspot $cleanSsid ($resolvedTarget)"
                         )
-                        onBound(resolvedTarget)
+                        if (gatewayIp != null || !hasNotifiedBound) {
+                            hasNotifiedBound = true
+                            onBound(resolvedTarget)
+                        }
+                    }
+
+                    override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                        val gatewayIp = resolveGatewayIp(linkProperties) ?: return
+                        if (gatewayIp != _state.value.boundRemoteTargetIp) {
+                            _state.value = _state.value.copy(
+                                boundRemoteTargetIp = gatewayIp,
+                                statusNote = "Connected & bound to ${preferredBand.label} hotspot $cleanSsid ($gatewayIp)"
+                            )
+                            onBound(gatewayIp)
+                        }
                     }
 
                     override fun onUnavailable() {

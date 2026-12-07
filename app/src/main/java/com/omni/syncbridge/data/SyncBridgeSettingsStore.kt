@@ -12,6 +12,7 @@ import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.audioaccessory.SavedAudioAccessory
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
+import com.omni.syncbridge.ui.theme.MaterialThemePalette
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -165,6 +166,11 @@ class SyncBridgeSettingsStore(context: Context) {
 
     private val _dynamicColor = MutableStateFlow(prefs.getBoolean(KEY_DYNAMIC_COLOR, true))
     val dynamicColor: StateFlow<Boolean> = _dynamicColor.asStateFlow()
+
+    private val _materialPalette = MutableStateFlow(
+        readEnum(KEY_MATERIAL_PALETTE, MaterialThemePalette.COBALT_BRIDGE)
+    )
+    val materialPalette: StateFlow<MaterialThemePalette> = _materialPalette.asStateFlow()
 
     private val _hotspotAutoWakeEnabled = MutableStateFlow(
         prefs.getBoolean(KEY_HOTSPOT_AUTO_WAKE_ENABLED, true)
@@ -661,6 +667,11 @@ class SyncBridgeSettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
     }
 
+    fun setMaterialPalette(palette: MaterialThemePalette) {
+        _materialPalette.value = palette
+        prefs.edit().putString(KEY_MATERIAL_PALETTE, palette.name).apply()
+    }
+
     fun setHotspotAutoWakeEnabled(enabled: Boolean) {
         _hotspotAutoWakeEnabled.value = enabled
         prefs.edit().putBoolean(KEY_HOTSPOT_AUTO_WAKE_ENABLED, enabled).apply()
@@ -723,6 +734,7 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_FONT_PRESET = "font_preset"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
+        private const val KEY_MATERIAL_PALETTE = "material_palette"
         private const val KEY_HOTSPOT_AUTO_WAKE_ENABLED = "hotspot_auto_wake_enabled"
         private const val KEY_BACKPACK_SPEAKER_FIREWALL_ENABLED = "backpack_speaker_firewall_enabled"
         private const val KEY_SAVED_PEERS = "saved_peers_json"

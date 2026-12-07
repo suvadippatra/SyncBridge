@@ -199,10 +199,12 @@ class OfflineMeshCoordinator(
     }
 
     /**
-     * Called when BLE Role Beacon discovery detects a nearby SyncBridge peer advertising an active L2CAP PSM.
+     * Called when a dedicated offline-mesh BLE L2CAP PSM is discovered (distinct from BluetoothRfcommTransport's control PSM).
      */
     fun onBleL2capPeerDiscovered(macAddress: String, psm: Int) {
         if (!_state.value.isActive || psm <= 0 || macAddress.isBlank()) return
+        val localMeshPsm = currentListeningL2capPsm()
+        if (localMeshPsm <= 0) return
         l2capTransport.connectToPeerPsm(macAddress, psm)
     }
 

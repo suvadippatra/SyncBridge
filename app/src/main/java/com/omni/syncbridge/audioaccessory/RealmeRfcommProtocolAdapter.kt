@@ -96,7 +96,8 @@ class RealmeRfcommProtocolAdapter(
             val opened = openRfcommSocket(device)
             if (opened == null) {
                 val batteryPct = readHiddenBatteryLevel(device)
-                val isBondedOrAudioActive = batteryPct in 0..100 || runCatching {
+                val isSystemBtConnected = isDeviceSystemConnected(device) || batteryPct in 0..100
+                val isBondedOrAudioActive = isSystemBtConnected || runCatching {
                     device.bondState == BluetoothDevice.BOND_BONDED
                 }.getOrDefault(false)
                 if (isBondedOrAudioActive) {
@@ -112,13 +113,13 @@ class RealmeRfcommProtocolAdapter(
                     }
                     _state.update {
                         it.copy(
-                            connectionState = if (batteryPct in 0..100) AudioAccessoryConnectionState.CONNECTED else AudioAccessoryConnectionState.DISCONNECTED,
+                            connectionState = if (isSystemBtConnected) AudioAccessoryConnectionState.CONNECTED else AudioAccessoryConnectionState.DISCONNECTED,
                             battery = battery,
-                            lastError = if (batteryPct in 0..100) null else "Turn on headset and ensure it is connected in Bluetooth settings",
-                            statusNotice = if (batteryPct in 0..100) "Connected (A2DP + DSP ready · RFCOMM retry on command)" else "Headset offline"
+                            lastError = if (isSystemBtConnected) null else "Turn on headset and ensure it is connected in Bluetooth settings",
+                            statusNotice = if (isSystemBtConnected) "Connected (A2DP + DSP ready · RFCOMM retry on command)" else "Headset offline"
                         )
                     }
-                    if (batteryPct in 0..100) {
+                    if (isSystemBtConnected) {
                         return@withContext Result.success(Unit)
                     }
                 }
@@ -739,6 +740,24 @@ class RealmeRfcommProtocolAdapter(
             }.getOrDefault(false)
         }
 
+    private fun connectSocketWithTimeout(candidate: BluetoothSocket, timeoutMs: Long): Boolean {
+        val watchdog = scope.launch {
+            delay(timeoutMs)
+            if (!candidate.isConnected) {
+                runCatching { candidate.close() }
+            }
+        }
+        return try {
+            candidate.connect()
+            watchdog.cancel()
+            true
+        } catch (_: Exception) {
+            watchdog.cancel()
+            runCatching { candidate.close() }
+            false
+        }
+    }
+
     private fun openRfcommSocket(device: BluetoothDevice): BluetoothSocket? {
         runCatching {
             @Suppress("DEPRECATION")
@@ -747,39 +766,49 @@ class RealmeRfcommProtocolAdapter(
                 adapter.cancelDiscovery()
             }
         }
+        val systemConnected = isDeviceSystemConnected(device) || readHiddenBatteryLevel(device) in 0..100
+        val primaryTimeoutMs = if (systemConnected) 2200L else 1500L
+
         // Attempt 1 (QuickBuds standard): Insecure RFCOMM to official oppointeraction / VENDOR_TL UUID
         runCatching {
             val s = device.createInsecureRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
-            s.connect()
-            return s
+            if (connectSocketWithTimeout(s, primaryTimeoutMs)) return s
         }
         // Attempt 2: Secure RFCOMM UUID lookup
         runCatching {
             val s = device.createRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
-            s.connect()
-            return s
+            if (connectSocketWithTimeout(s, primaryTimeoutMs)) return s
         }
-        // Attempt 3: Direct RFCOMM channel reflection fallback across common Realme/Oppo channels (15, 1, 2, 3, 14, 16)
-        val channels = listOf(RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT, 1, 2, 3, 14, 16)
+        if (!systemConnected) {
+            // Device is not ACL-connected to the phone; avoid slow multi-channel probing
+            return null
+        }
+        // Attempt 3: Direct RFCOMM channel reflection fallback across primary Realme/Oppo channels (15, 1, 2)
+        val channels = listOf(RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT, 1, 2)
         for (ch in channels) {
             runCatching {
                 val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
                 val s = method.invoke(device, ch) as? BluetoothSocket
-                if (s != null) {
-                    s.connect()
+                if (s != null && connectSocketWithTimeout(s, 1400L)) {
                     return s
                 }
             }
             runCatching {
                 val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
                 val s = method.invoke(device, ch) as? BluetoothSocket
-                if (s != null) {
-                    s.connect()
+                if (s != null && connectSocketWithTimeout(s, 1400L)) {
                     return s
                 }
             }
         }
         return null
+    }
+
+    private fun isDeviceSystemConnected(device: BluetoothDevice): Boolean {
+        return runCatching {
+            val method = device.javaClass.getMethod("isConnected")
+            (method.invoke(device) as? Boolean) ?: false
+        }.getOrDefault(false)
     }
 
     private fun readHiddenBatteryLevel(device: BluetoothDevice): Int {

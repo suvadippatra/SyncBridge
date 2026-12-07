@@ -10,6 +10,7 @@ import com.omni.syncbridge.data.DeviceFormFactor
 import com.omni.syncbridge.data.SyncBridgeSettingsStore
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
+import com.omni.syncbridge.ui.theme.MaterialThemePalette
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -172,9 +173,11 @@ class SyncBridgeSettingsStoreTest {
         store.setPerDeviceOffsetMs("peer-tablet", -25L)
         store.setDismissedPreFlightBanner(true)
         store.setDeveloperDiagnosticsEnabled(true)
+        assertEquals(MaterialThemePalette.COBALT_BRIDGE, store.materialPalette.value)
         store.setThemeMode(AppThemeMode.DAY)
         store.setFontPreset(AppFontPreset.BOLD)
         store.setDynamicColor(false)
+        store.setMaterialPalette(MaterialThemePalette.EMERALD)
 
         val reloaded = SyncBridgeSettingsStore(context)
         assertEquals(TopologyMode.HOST, reloaded.topologyMode.value)
@@ -193,6 +196,7 @@ class SyncBridgeSettingsStoreTest {
         assertEquals(AppThemeMode.DAY, reloaded.themeMode.value)
         assertEquals(AppFontPreset.BOLD, reloaded.fontPreset.value)
         assertFalse(reloaded.dynamicColor.value)
+        assertEquals(MaterialThemePalette.EMERALD, reloaded.materialPalette.value)
     }
 
     @Test

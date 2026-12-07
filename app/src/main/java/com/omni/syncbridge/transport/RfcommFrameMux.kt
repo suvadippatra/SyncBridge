@@ -69,11 +69,17 @@ object RfcommFrameMux {
         val ephemeralPubKey: ByteArray?
     )
 
+    private val negotiationWatchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "RfcommMuxNegotiationWatchdog").apply { isDaemon = true }
+    }
+
     fun negotiate(
         rawInput: InputStream,
         rawOutput: OutputStream,
         linkKey: ByteArray?,
-        isInitiator: Boolean
+        isInitiator: Boolean,
+        negotiationTimeoutMs: Long = 4_000L,
+        onTimeoutClose: (() -> Unit)? = null
     ): RfcommSessionChannel {
         val pushback = PushbackInputStream(rawInput, HANDSHAKE_V2_BYTES)
         val localSalt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
@@ -81,22 +87,38 @@ object RfcommFrameMux {
         val localEphPub = X25519.publicFromPrivate(localEphPriv)
         val localHello = buildHelloHeaderV2(localSalt, localEphPub)
 
-        val remoteHello = if (isInitiator) {
-            rawOutput.write(localHello)
-            rawOutput.flush()
-            tryReadRemoteHello(pushback)
-                ?: return RfcommSessionChannel.LegacyPlaintext(pushback, rawOutput)
+        val watchdogFuture = if (negotiationTimeoutMs > 0L && onTimeoutClose != null) {
+            runCatching {
+                negotiationWatchdog.schedule(
+                    { runCatching { onTimeoutClose.invoke() } },
+                    negotiationTimeoutMs,
+                    java.util.concurrent.TimeUnit.MILLISECONDS
+                )
+            }.getOrNull()
         } else {
-            val remote = tryReadRemoteHello(pushback)
-                ?: return RfcommSessionChannel.LegacyPlaintext(pushback, rawOutput)
-            val reply = if (remote.version == PROTOCOL_VERSION_V2) {
-                localHello
+            null
+        }
+
+        val remoteHello = try {
+            if (isInitiator) {
+                rawOutput.write(localHello)
+                rawOutput.flush()
+                tryReadRemoteHello(pushback)
+                    ?: return RfcommSessionChannel.LegacyPlaintext(pushback, rawOutput)
             } else {
-                buildHelloHeaderV1(localSalt)
+                val remote = tryReadRemoteHello(pushback)
+                    ?: return RfcommSessionChannel.LegacyPlaintext(pushback, rawOutput)
+                val reply = if (remote.version == PROTOCOL_VERSION_V2) {
+                    localHello
+                } else {
+                    buildHelloHeaderV1(localSalt)
+                }
+                rawOutput.write(reply)
+                rawOutput.flush()
+                remote
             }
-            rawOutput.write(reply)
-            rawOutput.flush()
-            remote
+        } finally {
+            runCatching { watchdogFuture?.cancel(false) }
         }
 
         val combinedSalt = if (isInitiator) {

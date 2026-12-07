@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.captionBar
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -348,7 +350,7 @@ fun OmniSyncAppUI(
             uiState.isCastReceiverFullScreenOpen
 
         Scaffold(
-            contentWindowInsets = WindowInsets.safeDrawing,
+            contentWindowInsets = WindowInsets.safeDrawing.union(WindowInsets.captionBar),
             topBar = {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     if (!hideTopBar) {
@@ -777,6 +779,11 @@ fun OmniSyncAppUI(
                                                 viewModel.initiatePairingWithLanPeer(lanPeer)
                                             }
                                         },
+                                        onConnectWifiDirectPeer = { p2pPeer ->
+                                            viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_WIFI) {
+                                                viewModel.connectWifiDirectPeer(p2pPeer)
+                                            }
+                                        },
                                         onAcceptPairing = { viewModel.acceptIncomingPairing() },
                                         onDeclinePairing = { viewModel.declineIncomingPairing() },
                                         onOpenQrWithMode = { mode ->
@@ -1080,6 +1087,7 @@ fun OmniSyncAppUI(
                                 onThemeModeChange = { viewModel.setThemeMode(it) },
                                 onFontPresetChange = { viewModel.setFontPreset(it) },
                                 onDynamicColorChange = { viewModel.setDynamicColor(it) },
+                                onMaterialPaletteChange = { viewModel.setMaterialPalette(it) },
                                 onTopologyModeChange = { viewModel.setTopologyMode(it) },
                                 onConnectionPriorityChange = { viewModel.setConnectionPriority(it) },
                                 onHotspotAutoWakeChange = { viewModel.setHotspotAutoWakeEnabled(it) },
@@ -1247,8 +1255,11 @@ fun OmniSyncAppUI(
         }
 
         if (showQrPairingModal) {
+            val activeQrPayload = uiState.localQrPairingPayload
+                ?.takeIf { it.qrTransportMode == qrModalTransportMode }
+                ?: viewModel.buildLocalQrPairingPayload(qrModalTransportMode)
             QrPairingModal(
-                localPayload = uiState.localQrPairingPayload ?: viewModel.buildLocalQrPairingPayload(qrModalTransportMode),
+                localPayload = activeQrPayload,
                 isScanningCamera = uiState.isQrCameraScanning,
                 scanStatus = uiState.qrScanStatus,
                 onStartCameraScan = {
@@ -1266,6 +1277,7 @@ fun OmniSyncAppUI(
                 },
                 onDismiss = { showQrPairingModal = false },
                 onPrepareWifiDirectQrGroup = { viewModel.prepareWifiDirectQrGroup() },
+                onPrepareBluetoothQrHost = { viewModel.prepareBluetoothQrHost() },
                 onBindPreviewTextureView = { viewModel.bindQrPreviewTextureView(it) },
                 onRotateCameraPreview = { viewModel.rotateQrCameraPreview() },
                 initialTransportMode = qrModalTransportMode,
@@ -1664,7 +1676,7 @@ private fun UltraSlimTopAppBar(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("persistent_status_bar"),
-        windowInsets = TopAppBarDefaults.windowInsets,
+        windowInsets = TopAppBarDefaults.windowInsets.union(WindowInsets.captionBar),
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = MaterialTheme.colorScheme.surface
         ),

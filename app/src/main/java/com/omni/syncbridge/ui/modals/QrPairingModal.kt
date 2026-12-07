@@ -85,6 +85,7 @@ fun QrPairingModal(
     onConnectFromQrPayload: (ControlPacket.QrPairingPayload) -> Unit,
     onDismiss: () -> Unit,
     onPrepareWifiDirectQrGroup: () -> Unit = {},
+    onPrepareBluetoothQrHost: () -> Unit = {},
     onBindPreviewTextureView: (TextureView) -> Unit = {},
     onRotateCameraPreview: () -> Unit = {},
     initialTransportMode: QrTransportMode = localPayload.qrTransportMode,
@@ -137,6 +138,8 @@ fun QrPairingModal(
             onStopCameraScan()
             if (initialTransportMode == QrTransportMode.WIFI) {
                 onPrepareWifiDirectQrGroup()
+            } else {
+                onPrepareBluetoothQrHost()
             }
         } else {
             val hasCameraPerm = ContextCompat.checkSelfPermission(

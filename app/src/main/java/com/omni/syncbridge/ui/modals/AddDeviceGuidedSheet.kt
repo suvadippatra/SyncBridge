@@ -70,6 +70,7 @@ import com.omni.syncbridge.PacketCodec
 import com.omni.syncbridge.PendingPairingSession
 import com.omni.syncbridge.QrTransportMode
 import com.omni.syncbridge.TopologyMode
+import com.omni.syncbridge.WifiDirectPeerInfo
 
 /**
  * Compact active verification banner shown ONLY when a 6-digit pairing verification handshake
@@ -153,6 +154,7 @@ fun AddDeviceGuidedSheet(
     pendingPairing: PendingPairingSession?,
     discoveredBtDevices: List<DiscoveredBtDevice>,
     discoveredLanPeers: List<DiscoveredLanPeer>,
+    discoveredWifiDirectPeers: List<WifiDirectPeerInfo> = emptyList(),
     onSelectTopologyMode: (TopologyMode) -> Unit,
     onStartScan: () -> Unit = {},
     onStartBluetoothScan: () -> Unit = onStartScan,
@@ -160,6 +162,7 @@ fun AddDeviceGuidedSheet(
     connectingPeerId: String? = null,
     onConnectBtPeer: (DiscoveredBtDevice) -> Unit,
     onConnectLanPeer: (DiscoveredLanPeer) -> Unit,
+    onConnectWifiDirectPeer: (WifiDirectPeerInfo) -> Unit = {},
     onOpenQrModal: (QrTransportMode) -> Unit,
     onDismiss: () -> Unit,
     detectedAudioCandidates: List<com.omni.syncbridge.audioaccessory.BluetoothAudioCandidate> = emptyList(),
@@ -196,6 +199,22 @@ fun AddDeviceGuidedSheet(
                 TopologyMode.HOST -> peer.topologyMode != TopologyMode.HOST
                 TopologyMode.SIMULTANEOUS -> true
             }
+        }
+    }
+
+    val roleFilteredP2pPeers = remember(discoveredWifiDirectPeers, roleFilteredWifiPeers, effectiveRole) {
+        val lanIds = roleFilteredWifiPeers.map { it.deviceId.lowercase() }.toSet()
+        val lanNames = roleFilteredWifiPeers.map { it.deviceName.trim().lowercase() }.toSet()
+        discoveredWifiDirectPeers.filter { p2p ->
+            val p2pRole = p2p.role
+            val roleMatches = when (effectiveRole) {
+                TopologyMode.RECEIVER -> p2pRole != TopologyMode.RECEIVER
+                TopologyMode.HOST -> p2pRole != TopologyMode.HOST
+                TopologyMode.SIMULTANEOUS -> true
+            }
+            val notAlreadyOnLan = (p2p.peerDeviceId.isBlank() || !lanIds.contains(p2p.peerDeviceId.lowercase())) &&
+                !lanNames.contains(p2p.deviceName.trim().lowercase())
+            roleMatches && notAlreadyOnLan
         }
     }
 
@@ -575,7 +594,7 @@ fun AddDeviceGuidedSheet(
                             val nearbyCount = if (activeTransport == QrTransportMode.BLUETOOTH) {
                                 roleFilteredBtPeers.size
                             } else {
-                                roleFilteredWifiPeers.size
+                                roleFilteredWifiPeers.size + roleFilteredP2pPeers.size
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -730,14 +749,14 @@ fun AddDeviceGuidedSheet(
                                 }
                             }
                         } else {
-                            if (roleFilteredWifiPeers.isEmpty()) {
+                            if (roleFilteredWifiPeers.isEmpty() && roleFilteredP2pPeers.isEmpty()) {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(16.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                                 ) {
                                     Text(
-                                        text = "Scanning Wi-Fi for ${targetOppositeRole.label} devices...",
+                                        text = "Scanning Wi-Fi & Wi-Fi Direct for ${targetOppositeRole.label} devices...",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(16.dp)
@@ -806,6 +825,80 @@ fun AddDeviceGuidedSheet(
                                                     modifier = Modifier
                                                         .height(40.dp)
                                                         .testTag("guided_connect_wifi_${wifiPeer.deviceId}"),
+                                                    shape = RoundedCornerShape(999.dp)
+                                                ) {
+                                                    if (isConnecting) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(14.dp),
+                                                            strokeWidth = 2.dp
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text("Connecting...", maxLines = 1, softWrap = false)
+                                                    } else {
+                                                        Text("Connect", maxLines = 1, softWrap = false)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    roleFilteredP2pPeers.forEach { p2pPeer ->
+                                        val isConnecting = connectingPeerId != null && (
+                                            connectingPeerId.equals(p2pPeer.deviceAddress, ignoreCase = true) ||
+                                                (p2pPeer.peerDeviceId.isNotBlank() && connectingPeerId == p2pPeer.peerDeviceId)
+                                            )
+                                        val friendlyName = p2pPeer.deviceName.trim()
+                                            .takeIf { it.isNotEmpty() && !it.equals(p2pPeer.deviceAddress, ignoreCase = true) }
+                                            ?: "Wi-Fi Direct Device"
+                                        ElevatedCard(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("guided_p2p_peer_${p2pPeer.deviceAddress}"),
+                                            shape = RoundedCornerShape(16.dp),
+                                            colors = CardDefaults.elevatedCardColors(
+                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                            )
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Wifi,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = friendlyName,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "Wi-Fi Direct",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                }
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Button(
+                                                    onClick = { onConnectWifiDirectPeer(p2pPeer) },
+                                                    enabled = !isConnecting,
+                                                    modifier = Modifier
+                                                        .height(40.dp)
+                                                        .testTag("guided_connect_p2p_${p2pPeer.deviceAddress}"),
                                                     shape = RoundedCornerShape(999.dp)
                                                 ) {
                                                     if (isConnecting) {

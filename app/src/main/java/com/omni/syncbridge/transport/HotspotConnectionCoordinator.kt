@@ -71,7 +71,9 @@ class HotspotConnectionCoordinator(
         val host = boundTargetIp?.takeIf { it.isNotBlank() }
             ?: fallbackTargetIp?.takeIf { it.isNotBlank() }
             ?: "192.168.43.1"
-        if (!lanTransport.isRunning) lanTransport.start(healthStateReader().isHubRole)
+        val isHub = healthStateReader().isHubRole
+        val role = if (isHub) com.omni.syncbridge.TopologyMode.HOST else com.omni.syncbridge.TopologyMode.RECEIVER
+        if (!lanTransport.isRunning) lanTransport.start(isHub, role)
         lanTransport.connectToHost(
             host = host,
             port = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,

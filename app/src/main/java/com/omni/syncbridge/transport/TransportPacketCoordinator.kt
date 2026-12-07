@@ -191,9 +191,6 @@ class TransportPacketCoordinator(
                     router.flushPendingWakeCommands(canonicalId)
                     router.replayActiveNotificationsToPeer(canonicalId)
                     router.triggerAutoPersonalDataSyncOnConnect(canonicalId)
-                    if (transport == TransportType.BLUETOOTH_RFCOMM) {
-                        router.autoBootstrapWifiDirectOverBt(canonicalId)
-                    }
                     router.activityLogStore.log(
                         ActivityLogCategory.HEALS,
                         "Connected via ${transport.name.replace('_', ' ')}",

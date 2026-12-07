@@ -59,7 +59,10 @@ typealias QrPairingManager = WifiDirectQrPairingManager
  * - Fixes the Blind Camera Bug by attaching both `previewSurface` (from a live [TextureView]) and
  *   `imageReader.surface` into `CameraDevice.createCaptureSession(listOf(previewSurface, imageReader.surface), ...)`.
  */
-class WifiDirectQrPairingManager(context: Context) {
+class WifiDirectQrPairingManager(
+    context: Context,
+    private val wifiDirectTransport: WifiDirectTransport? = null
+) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val wifiP2pManager = appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
@@ -108,15 +111,33 @@ class WifiDirectQrPairingManager(context: Context) {
         _activeGroupPayload.value = initial
         onPayloadUpdated(initial)
 
+        val sharedTransport = wifiDirectTransport
+        if (sharedTransport != null) {
+            sharedTransport.start()
+            sharedTransport.createGroupWithCredentials { ssid, pass, ip ->
+                val updated = initial.copy(
+                    btMac = "",
+                    wifiDirectSsid = ssid,
+                    wifiDirectPassphrase = pass,
+                    groupOwnerIp = ip.ifBlank { DEFAULT_GROUP_OWNER_IP },
+                    controlPort = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+                    sessionAuthToken = token
+                )
+                _activeGroupPayload.value = updated
+                onPayloadUpdated(updated)
+            }
+            return
+        }
+
         val manager = wifiP2pManager ?: return
         val channel = p2pChannel ?: runCatching {
             manager.initialize(appContext, Looper.getMainLooper(), null)
         }.getOrNull()?.also { p2pChannel = it } ?: return
 
-        val queryGroupInfo: () -> Unit = {
+        fun pollGroupInfo(attempt: Int) {
             runCatching {
                 manager.requestGroupInfo(channel) { group: WifiP2pGroup? ->
-                    if (group != null && !group.networkName.isNullOrBlank()) {
+                    if (group != null && !group.networkName.isNullOrBlank() && !group.passphrase.isNullOrBlank()) {
                         val updated = initial.copy(
                             btMac = "",
                             wifiDirectSsid = group.networkName.orEmpty(),
@@ -127,6 +148,8 @@ class WifiDirectQrPairingManager(context: Context) {
                         )
                         _activeGroupPayload.value = updated
                         onPayloadUpdated(updated)
+                    } else if (attempt < 6) {
+                        mainHandler.postDelayed({ pollGroupInfo(attempt + 1) }, 400L)
                     }
                 }
             }
@@ -134,10 +157,10 @@ class WifiDirectQrPairingManager(context: Context) {
 
         runCatching {
             manager.requestGroupInfo(channel) { existingGroup ->
-                if (existingGroup != null && !existingGroup.networkName.isNullOrBlank()) {
-                    queryGroupInfo()
+                if (existingGroup != null && !existingGroup.networkName.isNullOrBlank() && !existingGroup.passphrase.isNullOrBlank()) {
+                    pollGroupInfo(0)
                 } else {
-                    createGroupWith5GhzFallback(manager, channel, queryGroupInfo)
+                    createGroupWith5GhzFallback(manager, channel) { pollGroupInfo(0) }
                 }
             }
         }
@@ -200,37 +223,27 @@ class WifiDirectQrPairingManager(context: Context) {
         targetPort: Int,
         onGroupJoined: (String, Int) -> Unit
     ) {
+        val sharedTransport = wifiDirectTransport
+        if (sharedTransport != null) {
+            sharedTransport.joinGroupViaP2pConfig(ssid, passphrase) {
+                mainHandler.post { onGroupJoined(targetIp, targetPort) }
+            }
+            return
+        }
         val manager = wifiP2pManager
         val channel = p2pChannel ?: manager?.initialize(appContext, Looper.getMainLooper(), null)?.also { p2pChannel = it }
         if (manager != null && channel != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val config5G = runCatching {
+            val configAuto = runCatching {
                 WifiP2pConfig.Builder()
                     .setNetworkName(ssid)
                     .setPassphrase(passphrase)
-                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
                     .build()
             }.getOrNull()
-            if (config5G != null) {
-                manager.connect(channel, config5G, object : WifiP2pManager.ActionListener {
+            if (configAuto != null) {
+                manager.connect(channel, configAuto, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 600L) }
-                    override fun onFailure(reason: Int) {
-                        Log.d("WifiDirectQrPairing", "connect 5GHz failed ($reason) — retrying with GROUP_OWNER_BAND_AUTO")
-                        val configAuto = runCatching {
-                            WifiP2pConfig.Builder()
-                                .setNetworkName(ssid)
-                                .setPassphrase(passphrase)
-                                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
-                                .build()
-                        }.getOrNull()
-                        if (configAuto != null) {
-                            manager.connect(channel, configAuto, object : WifiP2pManager.ActionListener {
-                                override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 600L) }
-                                override fun onFailure(rAuto: Int) { mainHandler.post { onGroupJoined(targetIp, targetPort) } }
-                            })
-                        } else {
-                            mainHandler.post { onGroupJoined(targetIp, targetPort) }
-                        }
-                    }
+                    override fun onFailure(rAuto: Int) { mainHandler.post { onGroupJoined(targetIp, targetPort) } }
                 })
                 return
             }
@@ -317,6 +330,7 @@ class WifiDirectQrPairingManager(context: Context) {
     private var negotiatedCaptureWidth: Int = 1280
     private var negotiatedCaptureHeight: Int = 720
     private var sensorOrientationDegrees: Int = 90
+    private var isFrontFacingCamera: Boolean = false
 
     @SuppressLint("MissingPermission")
     fun startCameraQrScanner(
@@ -377,45 +391,39 @@ class WifiDirectQrPairingManager(context: Context) {
                 val displayRotation = runCatching { textureView.display?.rotation }.getOrNull()
                     ?: wm?.defaultDisplay?.rotation
                     ?: Surface.ROTATION_0
-                val displayCompensationDeg = when (displayRotation) {
-                    Surface.ROTATION_90 -> 270
+                val displayRotationDeg = when (displayRotation) {
+                    Surface.ROTATION_90 -> 90
                     Surface.ROTATION_180 -> 180
-                    Surface.ROTATION_270 -> 90
+                    Surface.ROTATION_270 -> 270
                     else -> 0
                 }
-                val postRotateDeg = (displayCompensationDeg + manualPreviewRotationOffsetDeg) % 360
-
-                val uprightBufferW = if (sensorOrientationDegrees == 90 || sensorOrientationDegrees == 270) {
-                    negotiatedCaptureHeight.toFloat().coerceAtLeast(1f)
+                val baseRotationDeg = if (isFrontFacingCamera) {
+                    (360 - ((sensorOrientationDegrees + displayRotationDeg) % 360)) % 360
                 } else {
-                    negotiatedCaptureWidth.toFloat().coerceAtLeast(1f)
+                    (sensorOrientationDegrees - displayRotationDeg + 360) % 360
                 }
-                val uprightBufferH = if (sensorOrientationDegrees == 90 || sensorOrientationDegrees == 270) {
-                    negotiatedCaptureWidth.toFloat().coerceAtLeast(1f)
-                } else {
-                    negotiatedCaptureHeight.toFloat().coerceAtLeast(1f)
+                val rotationDeg = (baseRotationDeg + manualPreviewRotationOffsetDeg) % 360
+
+                val rawW = negotiatedCaptureWidth.toFloat().coerceAtLeast(1f)
+                val rawH = negotiatedCaptureHeight.toFloat().coerceAtLeast(1f)
+
+                // Step 1: Undo TextureView's default stretch of (rawW, rawH) -> (viewWidth, viewHeight)
+                // so the sensor image has 1:1 square pixels centered at (centerX, centerY).
+                matrix.postScale(rawW / viewWidth.toFloat(), rawH / viewHeight.toFloat(), centerX, centerY)
+
+                // Step 2: Rotate the square-pixel sensor image by rotationDeg around (centerX, centerY).
+                if (rotationDeg != 0) {
+                    matrix.postRotate(rotationDeg.toFloat(), centerX, centerY)
                 }
 
-                val viewRect = android.graphics.RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
-                val bufferRect = android.graphics.RectF(0f, 0f, uprightBufferW, uprightBufferH)
-                bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-                matrix.setRectToRect(viewRect, bufferRect, android.graphics.Matrix.ScaleToFit.FILL)
-
-                val scale = if (postRotateDeg == 90 || postRotateDeg == 270) {
-                    maxOf(
-                        viewHeight.toFloat() / uprightBufferW,
-                        viewWidth.toFloat() / uprightBufferH
-                    )
-                } else {
-                    maxOf(
-                        viewWidth.toFloat() / uprightBufferW,
-                        viewHeight.toFloat() / uprightBufferH
-                    )
-                }
-                matrix.postScale(scale, scale, centerX, centerY)
-                if (postRotateDeg != 0) {
-                    matrix.postRotate(postRotateDeg.toFloat(), centerX, centerY)
-                }
+                // Step 3: Uniformly scale the rotated image to cover (viewWidth, viewHeight) (center-crop).
+                val rotatedW = if (rotationDeg % 180 != 0) rawH else rawW
+                val rotatedH = if (rotationDeg % 180 != 0) rawW else rawH
+                val coverScale = maxOf(
+                    viewWidth.toFloat() / rotatedW,
+                    viewHeight.toFloat() / rotatedH
+                )
+                matrix.postScale(coverScale, coverScale, centerX, centerY)
                 textureView.setTransform(matrix)
             }
         }
@@ -436,6 +444,7 @@ class WifiDirectQrPairingManager(context: Context) {
 
         val characteristics = runCatching { cameraManager.getCameraCharacteristics(cameraId) }.getOrNull()
         sensorOrientationDegrees = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        isFrontFacingCamera = characteristics?.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
         val streamMap = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val supportedYuvSizes = streamMap?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
         val bestSize = supportedYuvSizes

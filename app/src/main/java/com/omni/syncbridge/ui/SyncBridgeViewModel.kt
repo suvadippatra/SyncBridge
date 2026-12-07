@@ -25,6 +25,7 @@ import com.omni.syncbridge.ui.onboarding.PermissionRequirementChecker
 import com.omni.syncbridge.ui.onboarding.PreConnectScope
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
+import com.omni.syncbridge.ui.theme.MaterialThemePalette
 import com.omni.syncbridge.ui.viewmodel.CommsSourceTarget
 import com.omni.syncbridge.ui.viewmodel.ConnectionController
 import com.omni.syncbridge.ui.viewmodel.DualPersonaDialerController
@@ -71,6 +72,7 @@ data class SyncBridgeUiState(
     val developerDiagnosticsEnabled: Boolean = false, val selectedWorkspacePeerId: String? = null,
     val backpackScopeMode: BackpackScopeMode = BackpackScopeMode.OFF, val themeMode: AppThemeMode = AppThemeMode.NIGHT,
     val fontPreset: AppFontPreset = AppFontPreset.PREMIUM, val dynamicColor: Boolean = true,
+    val materialPalette: MaterialThemePalette = MaterialThemePalette.COBALT_BRIDGE,
     val isCallOverlayDismissed: Boolean = false, val isQrCameraScanning: Boolean = false,
     val qrScanStatus: String = "Ready to scan SyncBridge QR code",
     val transportHealth: TransportHealthState = TransportHealthState(),
@@ -81,6 +83,7 @@ data class SyncBridgeUiState(
     val fileExplorer: FileExplorerUiState = FileExplorerUiState(),
     val discoveredBtDevices: List<DiscoveredBtDevice> = emptyList(),
     val discoveredLanPeers: List<DiscoveredLanPeer> = emptyList(),
+    val discoveredWifiDirectPeers: List<com.omni.syncbridge.WifiDirectPeerInfo> = emptyList(),
     val selectedPacketKind: PacketSampleKind = PacketSampleKind.CLOCK_PING_PONG,
     val serializedPacketJson: String = "", val roundTripVerified: Boolean = true,
     val recentTraffic: List<PacketTrafficEntry> = emptyList(), val capabilities: List<CapabilityStatus> = emptyList(),
@@ -301,6 +304,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             developerDiagnosticsEnabled = settingsStore.developerDiagnosticsEnabled.value,
             themeMode = settingsStore.themeMode.value, fontPreset = settingsStore.fontPreset.value,
             dynamicColor = settingsStore.dynamicColor.value,
+            materialPalette = settingsStore.materialPalette.value,
             capabilities = PermissionRequirementChecker.buildCapabilityStatusList(application),
             hasCompletedPermissionOnboarding = settingsStore.hasCompletedPermissionOnboarding.value,
             pauseForBankingAppsEnabled = settingsStore.pauseForBankingAppsEnabled.value,
@@ -505,6 +509,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             launch { router.backpackManager.state.collect { pwr -> _uiState.update { it.copy(backpackFirewall = pwr) } } }
             launch { router.discoveredBtDevices.collect { btList -> _uiState.update { it.copy(discoveredBtDevices = btList) } } }
             launch { router.discoveredLanPeers.collect { lanList -> _uiState.update { it.copy(discoveredLanPeers = lanList) } } }
+            launch { router.discoveredWifiDirectPeers.collect { p2pList -> _uiState.update { it.copy(discoveredWifiDirectPeers = p2pList) } } }
             launch {
                 router.qrPairingManager.activeGroupPayload.collect { qrPayload ->
                     if (qrPayload != null) {
@@ -1486,6 +1491,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             ipAddress = peer.host
         )
     }
+    fun connectWifiDirectPeer(peer: com.omni.syncbridge.WifiDirectPeerInfo) {
+        val targetId = peer.peerDeviceId.ifBlank { peer.deviceAddress }
+        _uiState.update { it.copy(isConnectingPeerId = targetId) }
+        (boundRouter ?: HybridTransportService.activeRouter)?.initiateWifiDirectPairing(peer)
+    }
     fun acceptIncomingPairing() {
         (boundRouter ?: HybridTransportService.activeRouter)?.acceptIncomingPairing()
         _uiState.update { it.copy(isConnectingPeerId = null) }
@@ -1527,6 +1537,12 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
     }
+    fun prepareBluetoothQrHost() {
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        router?.startBtDiscoveryScan()
+        val updated = buildLocalQrPairingPayload(QrTransportMode.BLUETOOTH)
+        _uiState.update { it.copy(localQrPairingPayload = updated) }
+    }
     fun bindQrPreviewTextureView(textureView: TextureView) {
         val router = boundRouter ?: HybridTransportService.activeRouter
         if (router != null) {
@@ -1552,7 +1568,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         return ControlPacket.QrPairingPayload(
             deviceId = _uiState.value.localNode.deviceId,
             deviceName = _uiState.value.localNode.deviceName,
-            btMac = if (mode == QrTransportMode.BLUETOOTH) _uiState.value.savedPeers.firstOrNull()?.btMac.orEmpty() else "",
+            btMac = "",
             topologyMode = _uiState.value.topologyMode,
             lastKnownIp = lanIp,
             lanIpv4 = lanIp.orEmpty(),
@@ -1605,11 +1621,14 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             sessionAuthToken = payload.sessionAuthToken.ifBlank { existingSaved?.sessionAuthToken.orEmpty() }
         )
         settingsStore.upsertSavedPeer(s)
+        val targetKey = payload.deviceId.ifBlank {
+            payload.btMac.ifBlank { payload.lanIpv4.ifBlank { payload.groupOwnerIp } }
+        }
         _uiState.update {
             it.copy(
                 savedPeers = settingsStore.savedPeers.value,
                 defaultPeerId = payload.deviceId,
-                isConnectingPeerId = payload.deviceId
+                isConnectingPeerId = targetKey
             )
         }
         val router = boundRouter ?: HybridTransportService.activeRouter
@@ -1673,6 +1692,13 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun setThemeMode(m: AppThemeMode) { settingsStore.setThemeMode(m); _uiState.update { it.copy(themeMode = m) } }
     fun setFontPreset(p: AppFontPreset) { settingsStore.setFontPreset(p); _uiState.update { it.copy(fontPreset = p) } }
     fun setDynamicColor(e: Boolean) { settingsStore.setDynamicColor(e); _uiState.update { it.copy(dynamicColor = e) } }
+    fun setMaterialPalette(palette: MaterialThemePalette) {
+        settingsStore.setMaterialPalette(palette)
+        if (settingsStore.dynamicColor.value) {
+            settingsStore.setDynamicColor(false)
+        }
+        _uiState.update { it.copy(materialPalette = palette, dynamicColor = false) }
+    }
     fun setNotificationFilterMode(m: NotificationFilterMode) { settingsStore.setNotificationFilterMode(m); _uiState.update { it.copy(notificationFilterMode = m) } }
     fun setAppNotificationAllowed(pkg: String, allowed: Boolean) { fallbackNotificationFilterManager.setAppAllowed(pkg, allowed); _uiState.update { it.copy(allowedNotificationPackages = settingsStore.allowedNotificationPackages.value) } }
     fun setAppNotificationExcluded(pkg: String, excluded: Boolean) { fallbackNotificationFilterManager.setAppExcluded(pkg, excluded); _uiState.update { it.copy(hiddenNotificationPackages = settingsStore.hiddenNotificationPackages.value) } }

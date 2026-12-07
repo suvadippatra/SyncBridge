@@ -555,4 +555,80 @@ class TransportRouterTest {
         router.settingsStore.removeSavedPeer("node-livepeer")
         router.destroy()
     }
+
+    @Test
+    fun `Asn1DerCertBuilder sets ECDSA digitalSignature-only KeyUsage and backdates notBefore by 365 days`() {
+        val kpg = java.security.KeyPairGenerator.getInstance("EC")
+        kpg.initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+        val kp = kpg.generateKeyPair()
+        val now = java.util.Date()
+
+        val cert = com.omni.syncbridge.security.Asn1DerCertBuilder.buildSelfSignedEcCert(
+            subjectCn = "SyncBridge-Node-Test",
+            keyPair = kp
+        )
+
+        val keyUsage = cert.keyUsage
+        assertNotNull("Certificate must include KeyUsage extension", keyUsage)
+        assertTrue("digitalSignature (bit 0) must be set for ECDSA mTLS", keyUsage!![0])
+        assertFalse("keyEncipherment (bit 2) must NOT be set on EC P-256 certificates (RFC 5480)", keyUsage[2])
+        cert.verify(kp.public)
+        assertTrue("notBefore should be backdated ~365 days for offline clock skew tolerance", cert.notBefore.before(java.util.Date(now.time - 300L * 86_400_000L)))
+    }
+
+    @Test
+    fun `BleRoleBeacon encodeServiceDataV2 preserves 10-byte inline friendly name when scan-response is unavailable`() {
+        val fallbackV2 = BleRoleBeaconAndHandoverManager.encodeServiceDataV2(
+            deviceId = "node-abcdef1234",
+            deviceName = "Realme GT 6 Pro",
+            role = TopologyMode.RECEIVER,
+            isTablet = false,
+            l2capPsm = 129,
+            blindTag = null,
+            maxInlineNameBytes = 10
+        )
+        assertTrue(
+            "Fallback V2 service data without blindTag must stay <= 22 bytes",
+            fallbackV2.size <= BleRoleBeaconAndHandoverManager.MAX_SERVICE_DATA_V2_BYTES
+        )
+        val decoded = BleRoleBeaconAndHandoverManager.decodeServiceData(
+            raw = fallbackV2,
+            macAddress = "55:44:33:22:11:00",
+            fallbackName = "",
+            rssi = -55
+        )
+        assertNotNull(decoded)
+        assertEquals("Realme GT", decoded?.deviceName)
+        assertEquals(129, decoded?.l2capPsm)
+        assertEquals(TopologyMode.RECEIVER, decoded?.role)
+    }
+
+    @Test
+    fun `RfcommFrameMux negotiate triggers timeout callback and unblocks stalled input stream`() {
+        val pipedIn = java.io.PipedInputStream()
+        val pipedOut = java.io.PipedOutputStream(pipedIn)
+        val sinkOut = java.io.ByteArrayOutputStream()
+        var timeoutClosed = false
+
+        val startMs = System.currentTimeMillis()
+        val mux = com.omni.syncbridge.transport.RfcommFrameMux.negotiate(
+            rawInput = pipedIn,
+            rawOutput = sinkOut,
+            linkKey = null,
+            isInitiator = true,
+            negotiationTimeoutMs = 250L,
+            onTimeoutClose = {
+                timeoutClosed = true
+                runCatching { pipedIn.close() }
+                runCatching { pipedOut.close() }
+            }
+        )
+        val elapsedMs = System.currentTimeMillis() - startMs
+
+        assertTrue("Timeout watchdog must invoke onTimeoutClose when remote peer does not send magic header", timeoutClosed)
+        assertTrue("Stalled stream must fall back to legacy non-multiplexed mode", mux is com.omni.syncbridge.transport.RfcommSessionChannel.LegacyPlaintext)
+        assertTrue("Negotiation should unblock promptly after 250ms timeout", elapsedMs < 3_000L)
+    }
 }
+
+

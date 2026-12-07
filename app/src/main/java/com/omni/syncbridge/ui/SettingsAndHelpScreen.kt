@@ -2,6 +2,7 @@ package com.omni.syncbridge.ui
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,14 +10,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.captionBar
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,17 +52,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.BuildConfig
 import com.omni.syncbridge.HeadphoneRoutingMode
+import com.omni.syncbridge.R
 import com.omni.syncbridge.TopologyMode
 import com.omni.syncbridge.data.ConnectionPriority
 import com.omni.syncbridge.data.NotificationFilterMode
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
+import com.omni.syncbridge.ui.theme.MaterialThemePalette
 
 private enum class PixelSettingsSubPage(val title: String) {
     MAIN("Settings"),
@@ -81,6 +90,7 @@ fun SettingsAndHelpScreen(
     onThemeModeChange: (AppThemeMode) -> Unit,
     onFontPresetChange: (AppFontPreset) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
+    onMaterialPaletteChange: (MaterialThemePalette) -> Unit = {},
     onTopologyModeChange: (TopologyMode) -> Unit,
     onConnectionPriorityChange: (ConnectionPriority) -> Unit,
     onHotspotAutoWakeChange: (Boolean) -> Unit = {},
@@ -271,7 +281,7 @@ fun SettingsAndHelpScreen(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
+                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar))
                 .testTag("settings_tablet_split_pane")
         ) {
             LazyColumn(
@@ -303,11 +313,13 @@ fun SettingsAndHelpScreen(
                         themeMode = uiState.themeMode,
                         fontPreset = uiState.fontPreset,
                         dynamicColor = uiState.dynamicColor,
+                        materialPalette = uiState.materialPalette,
                         audioState = uiState.audioEngine,
                         dismissedPreFlightBanner = uiState.dismissedPreFlightBanner,
                         onThemeModeChange = onThemeModeChange,
                         onFontPresetChange = onFontPresetChange,
                         onDynamicColorChange = onDynamicColorChange,
+                        onMaterialPaletteChange = onMaterialPaletteChange,
                         onMasterDelayChange = onMasterDelayChange,
                         onActionDelayChange = onActionDelayChange,
                         onDismissPreFlightChange = onDismissPreFlightChange
@@ -359,7 +371,7 @@ fun SettingsAndHelpScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding(),
+                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar)),
             contentAlignment = Alignment.TopCenter
         ) {
             Column(
@@ -407,7 +419,7 @@ fun SettingsAndHelpScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding(),
+            .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar)),
         contentAlignment = Alignment.TopCenter
     ) {
         LazyColumn(
@@ -443,11 +455,13 @@ fun SettingsAndHelpScreen(
                     themeMode = uiState.themeMode,
                     fontPreset = uiState.fontPreset,
                     dynamicColor = uiState.dynamicColor,
+                    materialPalette = uiState.materialPalette,
                     audioState = uiState.audioEngine,
                     dismissedPreFlightBanner = uiState.dismissedPreFlightBanner,
                     onThemeModeChange = onThemeModeChange,
                     onFontPresetChange = onFontPresetChange,
                     onDynamicColorChange = onDynamicColorChange,
+                    onMaterialPaletteChange = onMaterialPaletteChange,
                     onMasterDelayChange = onMasterDelayChange,
                     onActionDelayChange = onActionDelayChange,
                     onDismissPreFlightChange = onDismissPreFlightChange
@@ -602,18 +616,20 @@ private fun AboutVersionRowCard() {
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Info,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
+                Image(
+                    painter = painterResource(id = R.drawable.syncbridge_logo_foreground_1796643081860),
+                    contentDescription = "SyncBridge logo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
                 )
                 Text(
-                    text = "SyncBridge Version",
+                    text = "SyncBridge",
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.Bold
                 )
             }
             Text(

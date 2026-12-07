@@ -455,7 +455,7 @@ private fun PersistentDeviceTopHeader(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
+                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar))
         ) {
             Row(
                 modifier = Modifier

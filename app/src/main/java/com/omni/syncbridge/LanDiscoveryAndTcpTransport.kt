@@ -1,6 +1,11 @@
 package com.omni.syncbridge
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -35,6 +40,8 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
@@ -95,10 +102,18 @@ class LanDiscoveryAndTcpTransport(
         context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager: WifiManager? =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val connectivityManager: ConnectivityManager? =
+        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private val nsdResolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
+    private val isResolvingNsd = AtomicBoolean(false)
+
+    @Volatile
+    private var lastObservedPrimaryIpv4: String? = null
 
     private var tcpServerSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
@@ -117,7 +132,7 @@ class LanDiscoveryAndTcpTransport(
     var isHubRole: Boolean = true
 
     @Volatile
-    var localTopologyMode: TopologyMode = TopologyMode.SIMULTANEOUS
+    var localTopologyMode: TopologyMode = TopologyMode.HOST
 
     @Volatile
     var isRunning: Boolean = false
@@ -157,33 +172,51 @@ class LanDiscoveryAndTcpTransport(
         }
     }
 
-    fun start(hubMode: Boolean = true, topologyMode: TopologyMode = localTopologyMode) {
-        val roleChanged = isHubRole != hubMode || localTopologyMode != topologyMode
+    fun start(
+        hubMode: Boolean = true,
+        topologyMode: TopologyMode = if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
+    ) {
+        val resolvedMode = if (topologyMode == TopologyMode.SIMULTANEOUS) {
+            if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
+        } else {
+            topologyMode
+        }
+        val roleChanged = isHubRole != hubMode || localTopologyMode != resolvedMode
         isHubRole = hubMode
-        localTopologyMode = topologyMode
+        localTopologyMode = resolvedMode
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
-            if (roleChanged) {
+            if (tcpAcceptJob?.isActive != true) startTcpServer()
+            if (udpListenJob?.isActive != true) startUdpListener()
+            if (roleChanged || registrationListener == null) {
                 unregisterNsdService()
                 registerNsdService()
+            }
+            if (discoveryListener == null) {
+                startNsdDiscovery()
             }
             startUdpBeaconSender()
             publishDiscoveredLanPeers()
             return
         }
         isRunning = true
+        lastObservedPrimaryIpv4 = getPrimaryLocalIpv4()
         acquireMulticastLock()
         startTcpServer()
         startUdpListener()
         startUdpBeaconSender()
         registerNsdService()
         startNsdDiscovery()
+        registerWifiNetworkCallback()
     }
 
     fun stop() {
         isRunning = false
+        unregisterWifiNetworkCallback()
         unregisterNsdService()
         stopNsdDiscovery()
+        nsdResolveQueue.clear()
+        isResolvingNsd.set(false)
         releaseMulticastLock()
 
         tcpAcceptJob?.cancel()
@@ -206,14 +239,24 @@ class LanDiscoveryAndTcpTransport(
     }
 
     fun updateRoleFilter(hubMode: Boolean, topologyMode: TopologyMode) {
-        val roleChanged = isHubRole != hubMode || localTopologyMode != topologyMode
+        val resolvedMode = if (topologyMode == TopologyMode.SIMULTANEOUS) {
+            if (hubMode) TopologyMode.HOST else TopologyMode.RECEIVER
+        } else {
+            topologyMode
+        }
+        val roleChanged = isHubRole != hubMode || localTopologyMode != resolvedMode
         isHubRole = hubMode
-        localTopologyMode = topologyMode
+        localTopologyMode = resolvedMode
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
-            if (roleChanged) {
+            if (tcpAcceptJob?.isActive != true) startTcpServer()
+            if (udpListenJob?.isActive != true) startUdpListener()
+            if (roleChanged || registrationListener == null) {
                 unregisterNsdService()
                 registerNsdService()
+            }
+            if (discoveryListener == null) {
+                startNsdDiscovery()
             }
             startUdpBeaconSender()
         }
@@ -357,6 +400,10 @@ class LanDiscoveryAndTcpTransport(
     }
 
     private fun sealLineForWire(rawJson: String, conn: PeerTcpConnection, packet: ControlPacket): String {
+        // Skip redundant static-key XChaCha20 double encryption when the TCP socket is already mTLS encrypted
+        if (conn.socket is SSLSocket) {
+            return rawJson
+        }
         if (!conn.isAuthenticated || isPairingControlPacket(packet) || packet is ControlPacket.HandshakeHelloPacket) {
             return rawJson
         }
@@ -862,55 +909,7 @@ class LanDiscoveryAndTcpTransport(
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (!service.serviceType.contains("_omnisync")) return
                 if (service.serviceName.contains(localDeviceId)) return
-                @Suppress("DEPRECATION")
-                runCatching {
-                    manager.resolveService(service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-                        override fun onServiceResolved(resolved: NsdServiceInfo) {
-                            @Suppress("DEPRECATION")
-                            val host = resolved.host?.hostAddress ?: return
-                            if (isLocalAddress(host)) return
-                            val attrs = runCatching { resolved.attributes }.getOrNull().orEmpty()
-                            val txtId = attrs["id"]?.let { String(it, StandardCharsets.UTF_8).trim() }?.takeIf { it.isNotBlank() }
-                            val txtName = attrs["dn"]?.let { String(it, StandardCharsets.UTF_8).trim() }?.takeIf { it.isNotBlank() }
-                            val txtRole = attrs["role"]?.let { String(it, StandardCharsets.UTF_8).trim() }
-                                ?.let { roleStr -> runCatching { TopologyMode.valueOf(roleStr) }.getOrNull() }
-
-                            val rawName = resolved.serviceName.removePrefix("OmniSync-")
-                            val parts = rawName.split("-")
-                            val roleTag = parts.lastOrNull()
-                            val parsedMode = txtRole ?: when (roleTag) {
-                                "H" -> TopologyMode.HOST
-                                "R" -> TopologyMode.RECEIVER
-                                "S" -> TopologyMode.SIMULTANEOUS
-                                else -> TopologyMode.SIMULTANEOUS
-                            }
-                            val peerId = txtId ?: if (roleTag in listOf("H", "R", "S") && parts.size >= 2) {
-                                parts.dropLast(1).joinToString("-")
-                            } else {
-                                rawName
-                            }
-                            if (peerId == localDeviceId) return
-                            val existing = discoveredLanMap[peerId]
-                            val resolvedFriendlyName = txtName
-                                ?: existing?.deviceName?.takeIf { it.isNotBlank() && it != peerId && it != host }
-                                ?: "SyncBridge ${parsedMode.label}"
-                            val txtBlindTag = attrs["bt"]?.let { String(it, StandardCharsets.UTF_8).trim() }.orEmpty()
-                            discoveredLanMap[peerId] = DiscoveredLanPeer(
-                                deviceId = peerId,
-                                deviceName = resolvedFriendlyName,
-                                host = host,
-                                tcpPort = resolved.port,
-                                topologyMode = parsedMode,
-                                isHubRole = parsedMode != TopologyMode.RECEIVER,
-                                lastSeenEpochMs = System.currentTimeMillis(),
-                                blindTagHex = txtBlindTag,
-                                isBlindTagVerified = verifyBlindTagHex(txtBlindTag)
-                            )
-                            publishDiscoveredLanPeers()
-                        }
-                    })
-                }
+                enqueueNsdResolve(service)
             }
             override fun onServiceLost(service: NsdServiceInfo) = Unit
             override fun onDiscoveryStopped(serviceType: String) = Unit
@@ -921,10 +920,140 @@ class LanDiscoveryAndTcpTransport(
         runCatching { manager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener) }
     }
 
+    private fun enqueueNsdResolve(service: NsdServiceInfo) {
+        if (nsdResolveQueue.none { it.serviceName == service.serviceName }) {
+            nsdResolveQueue.offer(service)
+        }
+        drainNextNsdResolve()
+    }
+
+    private fun drainNextNsdResolve() {
+        val manager = nsdManager ?: return
+        if (!isRunning) {
+            nsdResolveQueue.clear()
+            isResolvingNsd.set(false)
+            return
+        }
+        if (!isResolvingNsd.compareAndSet(false, true)) return
+        val next = nsdResolveQueue.poll()
+        if (next == null) {
+            isResolvingNsd.set(false)
+            return
+        }
+        @Suppress("DEPRECATION")
+        runCatching {
+            manager.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    isResolvingNsd.set(false)
+                    drainNextNsdResolve()
+                }
+
+                override fun onServiceResolved(resolved: NsdServiceInfo) {
+                    try {
+                        handleResolvedNsdService(resolved)
+                    } finally {
+                        isResolvingNsd.set(false)
+                        drainNextNsdResolve()
+                    }
+                }
+            })
+        }.onFailure {
+            isResolvingNsd.set(false)
+            drainNextNsdResolve()
+        }
+    }
+
+    private fun handleResolvedNsdService(resolved: NsdServiceInfo) {
+        @Suppress("DEPRECATION")
+        val host = resolved.host?.hostAddress ?: return
+        if (isLocalAddress(host)) return
+        val attrs = runCatching { resolved.attributes }.getOrNull().orEmpty()
+        val txtId = attrs["id"]?.let { String(it, StandardCharsets.UTF_8).trim() }?.takeIf { it.isNotBlank() }
+        val txtName = attrs["dn"]?.let { String(it, StandardCharsets.UTF_8).trim() }?.takeIf { it.isNotBlank() }
+        val txtRole = attrs["role"]?.let { String(it, StandardCharsets.UTF_8).trim() }
+            ?.let { roleStr -> runCatching { TopologyMode.valueOf(roleStr) }.getOrNull() }
+
+        val rawName = resolved.serviceName.removePrefix("OmniSync-")
+        val parts = rawName.split("-")
+        val roleTag = parts.lastOrNull()
+        val parsedMode = txtRole ?: when (roleTag) {
+            "H" -> TopologyMode.HOST
+            "R" -> TopologyMode.RECEIVER
+            "S" -> TopologyMode.SIMULTANEOUS
+            else -> TopologyMode.SIMULTANEOUS
+        }
+        val peerId = txtId ?: if (roleTag in listOf("H", "R", "S") && parts.size >= 2) {
+            parts.dropLast(1).joinToString("-")
+        } else {
+            rawName
+        }
+        if (peerId == localDeviceId) return
+        val existing = discoveredLanMap[peerId]
+        val resolvedFriendlyName = txtName
+            ?: existing?.deviceName?.takeIf { it.isNotBlank() && it != peerId && it != host }
+            ?: "SyncBridge ${parsedMode.label}"
+        val txtBlindTag = attrs["bt"]?.let { String(it, StandardCharsets.UTF_8).trim() }.orEmpty()
+        discoveredLanMap[peerId] = DiscoveredLanPeer(
+            deviceId = peerId,
+            deviceName = resolvedFriendlyName,
+            host = host,
+            tcpPort = resolved.port,
+            topologyMode = parsedMode,
+            isHubRole = parsedMode != TopologyMode.RECEIVER,
+            lastSeenEpochMs = System.currentTimeMillis(),
+            blindTagHex = txtBlindTag,
+            isBlindTagVerified = verifyBlindTagHex(txtBlindTag)
+        )
+        publishDiscoveredLanPeers()
+    }
+
     private fun stopNsdDiscovery() {
         val listener = discoveryListener ?: return
         discoveryListener = null
         runCatching { nsdManager?.stopServiceDiscovery(listener) }
+    }
+
+    private fun registerWifiNetworkCallback() {
+        val cm = connectivityManager ?: return
+        unregisterWifiNetworkCallback()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                onWifiSubnetPossiblyChanged()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                onWifiSubnetPossiblyChanged()
+            }
+        }
+        wifiNetworkCallback = callback
+        runCatching { cm.registerNetworkCallback(request, callback) }
+    }
+
+    private fun unregisterWifiNetworkCallback() {
+        val cb = wifiNetworkCallback ?: return
+        wifiNetworkCallback = null
+        runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+    }
+
+    private fun onWifiSubnetPossiblyChanged() {
+        if (!isRunning) return
+        val currentIp = getPrimaryLocalIpv4()
+        if (currentIp != null && currentIp != lastObservedPrimaryIpv4) {
+            lastObservedPrimaryIpv4 = currentIp
+            fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
+            scope.launch {
+                unregisterNsdService()
+                stopNsdDiscovery()
+                nsdResolveQueue.clear()
+                isResolvingNsd.set(false)
+                registerNsdService()
+                startNsdDiscovery()
+                sendUdpDiscoveryBeaconInternal()
+            }
+        }
     }
 
     private fun acquireMulticastLock() {
@@ -1000,8 +1129,8 @@ class LanDiscoveryAndTcpTransport(
         const val TCP_CONTROL_PORT = 45455
         const val UDP_DISCOVERY_PORT = 45454
         const val NSD_SERVICE_TYPE = "_omnisync._tcp."
-        const val HANDSHAKE_AUTH_TIMEOUT_MS = 4_000L
-        private const val TLS_HANDSHAKE_TIMEOUT_MS = 3_000
+        const val HANDSHAKE_AUTH_TIMEOUT_MS = 7_000L
+        private const val TLS_HANDSHAKE_TIMEOUT_MS = 6_000
         private const val FAST_HOTSPOT_BEACON_MS = 650L
         private const val FAST_BEACON_WINDOW_MS = 20_000L
         private const val STEADY_BEACON_MS = 10_000L

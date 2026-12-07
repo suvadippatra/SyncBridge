@@ -6,6 +6,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,8 +62,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,6 +81,7 @@ import com.omni.syncbridge.data.ConnectionPriority
 import com.omni.syncbridge.data.DeviceFormFactor
 import com.omni.syncbridge.ui.theme.AppFontPreset
 import com.omni.syncbridge.ui.theme.AppThemeMode
+import com.omni.syncbridge.ui.theme.MaterialThemePalette
 
 /**
  * Reusable Popup Menu Selector Row for 3-4 option settings (Role, Transport, Headphones, Theme, Font).
@@ -609,6 +615,8 @@ fun AppearanceAndAudioCategoryCard(
     onThemeModeChange: (AppThemeMode) -> Unit,
     onFontPresetChange: (AppFontPreset) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
+    materialPalette: MaterialThemePalette = MaterialThemePalette.COBALT_BRIDGE,
+    onMaterialPaletteChange: (MaterialThemePalette) -> Unit = {},
     onMasterDelayChange: (Long) -> Unit = {},
     onActionDelayChange: (Long) -> Unit = {},
     onDismissPreFlightChange: (Boolean) -> Unit
@@ -625,7 +633,7 @@ fun AppearanceAndAudioCategoryCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "APPEARANCE & TYPOGRAPHY",
+                text = "APPEARANCE & MATERIAL THEME",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
@@ -665,7 +673,7 @@ fun AppearanceAndAudioCategoryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "Dynamic Wallpaper Colors",
+                    text = "Material You (Wallpaper)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f)
@@ -676,6 +684,77 @@ fun AppearanceAndAudioCategoryCard(
                     onCheckedChange = onDynamicColorChange,
                     modifier = Modifier.testTag("dynamic_color_switch")
                 )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .testTag("material_palette_picker_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MaterialThemePalette.entries.forEach { palette ->
+                    val isSelected = !dynamicColor && materialPalette == palette
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onMaterialPaletteChange(palette) }
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                            .testTag("material_palette_${palette.name.lowercase()}")
+                            .semantics { contentDescription = "${palette.label} Material palette" }
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .border(
+                                    width = if (isSelected) 2.5.dp else 1.dp,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                    },
+                                    shape = CircleShape
+                                )
+                                .padding(4.dp)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.seedColor)
+                            ) {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = palette.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }

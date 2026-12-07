@@ -108,16 +108,19 @@ class TransportWatchdogHealer(
                 val shouldHealLinks = isBackpackMode || backgroundAutoHealDefault || hasQueuedCommands
                 val wifiAllowed = settingsStore.connectionPriority.value != ConnectionPriority.BLUETOOTH_LOW_POWER &&
                     !wifiThrottledProvider()
-                val hasSavedBtTarget = settingsStore.savedPeers.value.any { it.btMac.isNotBlank() }
-                val hasSavedIpTarget = settingsStore.savedPeers.value.any { !it.lastIp.isNullOrBlank() }
-                val noActiveLink = bluetoothTransport.connectedControlPeers().isEmpty() &&
-                    lanTransport.connectedPeerIds().isEmpty()
-                val wifiNeedsHeal = shouldHealLinks && wifiAllowed && (!lanTransport.isRunning || (noActiveLink && hasSavedIpTarget))
+                val savedList = settingsStore.savedPeers.value
+                val connectedBtIds = bluetoothTransport.connectedControlPeers()
+                val connectedTcpIds = lanTransport.connectedPeerIds()
+                val disconnectedSavedPeers = savedList.filter { record ->
+                    !connectedBtIds.contains(record.deviceId) && !connectedTcpIds.contains(record.deviceId)
+                }
+                val hasDisconnectedBtTarget = disconnectedSavedPeers.any { it.btMac.isNotBlank() }
+                val hasDisconnectedIpTarget = disconnectedSavedPeers.any { !it.lastIp.isNullOrBlank() }
+                val wifiNeedsHeal = shouldHealLinks && wifiAllowed && (!lanTransport.isRunning || hasDisconnectedIpTarget)
                 val btNeedsHeal = shouldHealLinks &&
-                    hasSavedBtTarget &&
+                    hasDisconnectedBtTarget &&
                     !healthStateReader().isBluetoothPausedOnHotspot &&
-                    bluetoothTransport.isBluetoothEnabled() &&
-                    noActiveLink
+                    bluetoothTransport.isBluetoothEnabled()
 
                 if (btNeedsHeal || wifiNeedsHeal) {
                     val delayMs = BACKOFF_STEPS_MS[backoffIdx.coerceAtMost(BACKOFF_STEPS_MS.lastIndex)]
@@ -147,15 +150,19 @@ class TransportWatchdogHealer(
                         if (!lanTransport.isRunning) {
                             lanTransport.start(healthStateReader().isHubRole, settingsStore.topologyMode.value)
                         }
-                        val defaultPeer = settingsStore.resolveDefaultSavedPeer()
-                        val savedIp = defaultPeer?.lastIp
-                        if (!savedIp.isNullOrBlank() && lanTransport.connectedPeerIds().isEmpty()) {
-                            lanTransport.connectToHost(
-                                host = savedIp,
-                                port = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
-                                expectedPeerId = defaultPeer.deviceId
-                            )
-                        }
+                        val currentConnectedTcp = lanTransport.connectedPeerIds()
+                        settingsStore.savedPeers.value
+                            .sortedByDescending { it.isDefault }
+                            .forEach { peer ->
+                                val savedIp = peer.lastIp
+                                if (!savedIp.isNullOrBlank() && !currentConnectedTcp.contains(peer.deviceId)) {
+                                    lanTransport.connectToHost(
+                                        host = savedIp,
+                                        port = LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT,
+                                        expectedPeerId = peer.deviceId
+                                    )
+                                }
+                            }
                     }
                     if (backoffIdx < BACKOFF_STEPS_MS.lastIndex) backoffIdx++
                 } else {

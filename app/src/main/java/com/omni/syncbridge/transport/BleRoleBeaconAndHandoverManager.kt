@@ -3,6 +3,7 @@ package com.omni.syncbridge.transport
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
@@ -38,7 +39,8 @@ data class BleBeaconPeerInfo(
     val rssi: Int,
     val l2capPsm: Int = 0,
     val blindTagHex: String = "",
-    val isBlindTagVerified: Boolean = false
+    val isBlindTagVerified: Boolean = false,
+    val bluetoothDevice: BluetoothDevice? = null
 )
 
 /**
@@ -152,9 +154,13 @@ class BleRoleBeaconAndHandoverManager(
         if (!adapter.isEnabled || !hasAdvertisePermission()) return
         val advertiser = runCatching { adapter.bluetoothLeAdvertiser }.getOrNull() ?: return
         val dynamicPsm = (l2capPsmProvider?.invoke() ?: 0).coerceIn(0, 65535)
-        val blindTag = blindTagSecretProvider?.invoke()
-            ?.takeIf { it.size >= 8 }
-            ?.let { BlindTagGenerator.computeBlindTag(it) }
+        val blindTag = if (includeScanResponseDeviceName) {
+            blindTagSecretProvider?.invoke()
+                ?.takeIf { it.size >= 8 }
+                ?.let { BlindTagGenerator.computeBlindTag(it) }
+        } else {
+            null
+        }
         val payloadBytes = if (dynamicPsm > 0 || blindTag != null) {
             encodeServiceDataV2(
                 deviceId = request.localDeviceId,
@@ -162,7 +168,8 @@ class BleRoleBeaconAndHandoverManager(
                 role = request.role,
                 isTablet = request.isTablet,
                 l2capPsm = dynamicPsm,
-                blindTag = blindTag
+                blindTag = blindTag,
+                maxInlineNameBytes = if (includeScanResponseDeviceName) 3 else MAX_SERVICE_DATA_NAME_BYTES
             )
         } else {
             encodeServiceData(
@@ -282,7 +289,12 @@ class BleRoleBeaconAndHandoverManager(
             rssi = result.rssi
         ) ?: return
         val verified = verifyBlindTagHex(decoded.blindTagHex)
-        onBeaconPeerDiscovered(decoded.copy(isBlindTagVerified = verified))
+        onBeaconPeerDiscovered(
+            decoded.copy(
+                isBlindTagVerified = verified,
+                bluetoothDevice = result.device
+            )
+        )
     }
 
     private fun verifyBlindTagHex(tagHex: String): Boolean {
@@ -344,6 +356,7 @@ class BleRoleBeaconAndHandoverManager(
         const val MAX_SERVICE_DATA_V2_BYTES = 22
         private const val HEADER_FLAG_TABLET = 0x80
         private const val HEADER_FLAG_V2_L2CAP_BLIND = 0x40
+        private const val HEADER_FLAG_HAS_BLIND_TAG = 0x20
 
         private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
@@ -418,7 +431,8 @@ class BleRoleBeaconAndHandoverManager(
             role: TopologyMode,
             isTablet: Boolean,
             l2capPsm: Int,
-            blindTag: ByteArray?
+            blindTag: ByteArray?,
+            maxInlineNameBytes: Int = 3
         ): ByteArray {
             val roleBits = when (role) {
                 TopologyMode.HOST -> 0
@@ -426,25 +440,36 @@ class BleRoleBeaconAndHandoverManager(
                 TopologyMode.SIMULTANEOUS -> 2
             }
             val tabletBit = if (isTablet) HEADER_FLAG_TABLET else 0x00
-            val headerByte = (roleBits or tabletBit or HEADER_FLAG_V2_L2CAP_BLIND).toByte()
+            val hasBlindTag = blindTag != null && blindTag.isNotEmpty()
+            val blindFlag = if (hasBlindTag) HEADER_FLAG_HAS_BLIND_TAG else 0x00
+            val headerByte = (roleBits or tabletBit or HEADER_FLAG_V2_L2CAP_BLIND or blindFlag).toByte()
 
             val cleanId = deviceId.removePrefix("node-").padEnd(6, '0').take(6)
             val idBytes = cleanId.toByteArray(StandardCharsets.US_ASCII)
-            val tagBytes = ByteArray(BlindTagGenerator.TAG_BYTE_LENGTH)
-            if (blindTag != null && blindTag.isNotEmpty()) {
-                System.arraycopy(blindTag, 0, tagBytes, 0, blindTag.size.coerceAtMost(tagBytes.size))
-            }
-            val shortName = truncateUtf8Bytes(deviceName, 3)
+            val shortName = truncateUtf8Bytes(deviceName, maxInlineNameBytes.coerceIn(3, MAX_SERVICE_DATA_NAME_BYTES))
 
-            val buffer = ByteBuffer.allocate(19 + shortName.size).order(ByteOrder.BIG_ENDIAN)
-            buffer.put(MAGIC_BYTE_0)
-            buffer.put(MAGIC_BYTE_1)
-            buffer.put(headerByte)
-            buffer.put(idBytes, 0, 6)
-            buffer.putShort((l2capPsm.coerceIn(0, 65535)).toShort())
-            buffer.put(tagBytes)
-            buffer.put(shortName)
-            return buffer.array()
+            if (hasBlindTag && blindTag != null) {
+                val tagBytes = ByteArray(BlindTagGenerator.TAG_BYTE_LENGTH)
+                System.arraycopy(blindTag, 0, tagBytes, 0, blindTag.size.coerceAtMost(tagBytes.size))
+                val buffer = ByteBuffer.allocate(19 + shortName.size).order(ByteOrder.BIG_ENDIAN)
+                buffer.put(MAGIC_BYTE_0)
+                buffer.put(MAGIC_BYTE_1)
+                buffer.put(headerByte)
+                buffer.put(idBytes, 0, 6)
+                buffer.putShort((l2capPsm.coerceIn(0, 65535)).toShort())
+                buffer.put(tagBytes)
+                buffer.put(shortName)
+                return buffer.array()
+            } else {
+                val buffer = ByteBuffer.allocate(11 + shortName.size).order(ByteOrder.BIG_ENDIAN)
+                buffer.put(MAGIC_BYTE_0)
+                buffer.put(MAGIC_BYTE_1)
+                buffer.put(headerByte)
+                buffer.put(idBytes, 0, 6)
+                buffer.putShort((l2capPsm.coerceIn(0, 65535)).toShort())
+                buffer.put(shortName)
+                return buffer.array()
+            }
         }
 
         fun decodeServiceData(
@@ -459,6 +484,7 @@ class BleRoleBeaconAndHandoverManager(
             val header = raw[2].toInt() and 0xFF
             val isTablet = (header and HEADER_FLAG_TABLET) != 0
             val isV2 = (header and HEADER_FLAG_V2_L2CAP_BLIND) != 0
+            val hasBlindTag = (header and HEADER_FLAG_HAS_BLIND_TAG) != 0
             val role = when (header and 0x03) {
                 0 -> TopologyMode.HOST
                 1 -> TopologyMode.RECEIVER
@@ -469,16 +495,24 @@ class BleRoleBeaconAndHandoverManager(
             var l2capPsm = 0
             var blindTagHex = ""
             val namePart: String
-            if (isV2 && raw.size >= 19) {
+            if (isV2 && raw.size >= 11) {
                 l2capPsm = ((raw[9].toInt() and 0xFF) shl 8) or (raw[10].toInt() and 0xFF)
-                val tagSlice = raw.copyOfRange(11, 19)
-                if (tagSlice.any { it.toInt() != 0 }) {
-                    blindTagHex = tagSlice.joinToString("") { "%02x".format(it) }
-                }
-                namePart = if (raw.size > 19) {
-                    String(raw, 19, raw.size - 19, StandardCharsets.UTF_8).trim()
+                if (hasBlindTag && raw.size >= 19) {
+                    val tagSlice = raw.copyOfRange(11, 19)
+                    if (tagSlice.any { it.toInt() != 0 }) {
+                        blindTagHex = tagSlice.joinToString("") { "%02x".format(it) }
+                    }
+                    namePart = if (raw.size > 19) {
+                        String(raw, 19, raw.size - 19, StandardCharsets.UTF_8).trim()
+                    } else {
+                        ""
+                    }
                 } else {
-                    ""
+                    namePart = if (raw.size > 11) {
+                        String(raw, 11, raw.size - 11, StandardCharsets.UTF_8).trim()
+                    } else {
+                        ""
+                    }
                 }
             } else {
                 namePart = if (raw.size > 9) {

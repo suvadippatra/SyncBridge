@@ -121,6 +121,7 @@ fun OverviewScreen(
     onReconnectSavedPeer: (String) -> Unit = {},
     onInitiateBtPairing: (DiscoveredBtDevice) -> Unit = { onConnectBluetoothDevice(it.macAddress) },
     onInitiateLanPairing: (com.omni.syncbridge.DiscoveredLanPeer) -> Unit = { onConnectLanPeer(it) },
+    onConnectWifiDirectPeer: (com.omni.syncbridge.WifiDirectPeerInfo) -> Unit = {},
     onAcceptPairing: () -> Unit = {},
     onDeclinePairing: () -> Unit = {},
     onOpenQrWithMode: (com.omni.syncbridge.QrTransportMode) -> Unit = { onOpenQrPairing() },
@@ -257,12 +258,14 @@ fun OverviewScreen(
                             pendingPairing = uiState.transportHealth.pendingPairingSession,
                             discoveredBtDevices = uiState.discoveredBtDevices,
                             discoveredLanPeers = uiState.discoveredLanPeers,
+                            discoveredWifiDirectPeers = uiState.discoveredWifiDirectPeers,
                             onSelectTopologyMode = { mode -> onSetTopologyMode(mode) },
                             onStartBluetoothScan = { onTriggerPeerScan() },
                             onStartWifiScan = { onTriggerWifiScan() },
                             connectingPeerId = uiState.isConnectingPeerId,
                             onConnectBtPeer = { btDev -> onInitiateBtPairing(btDev) },
                             onConnectLanPeer = { lanPeer -> onInitiateLanPairing(lanPeer) },
+                            onConnectWifiDirectPeer = { p2pPeer -> onConnectWifiDirectPeer(p2pPeer) },
                             onOpenQrModal = { qrMode ->
                                 showAddDeviceSheet = false
                                 onOpenQrWithMode(qrMode)
