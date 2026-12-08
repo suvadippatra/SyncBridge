@@ -44,7 +44,10 @@ class TransportRouter(
     val settingsStore: SyncBridgeSettingsStore = SyncBridgeSettingsStore(context.applicationContext)
     val activityLogStore: ActivityLogStore = ActivityLogStore(context.applicationContext)
     val localDeviceId: String = resolveLocalDeviceId()
-    val localDeviceName: String = resolveLocalDeviceName()
+    @Volatile
+    private var cachedPreferredLocalDeviceName: String? = null
+    val localDeviceName: String
+        get() = cachedPreferredLocalDeviceName ?: resolveLocalDeviceName()
 
     val signalMonitor: HeartbeatAndSignalMonitor = HeartbeatAndSignalMonitor(context.applicationContext)
     val internetProxyServer: com.omni.syncbridge.network.InternetShareProxyServer =
@@ -202,6 +205,9 @@ class TransportRouter(
     @Volatile
     private var activePendingPairing: PendingPairingSession? = null
 
+    private val _localL2capPsm = MutableStateFlow(0)
+    val localL2capPsm: StateFlow<Int> = _localL2capPsm.asStateFlow()
+
     @Volatile
     private var pendingQrBtTargetDeviceId: String? = null
 
@@ -210,6 +216,11 @@ class TransportRouter(
 
     @Volatile
     private var pendingQrBtTargetPsm: Int = 0
+
+    @Volatile
+    private var pendingQrBtRequiresClassic: Boolean = false
+
+    private var pendingQrBtTimeoutJob: Job? = null
 
     val bleRoleBeaconManager: BleRoleBeaconAndHandoverManager = BleRoleBeaconAndHandoverManager(
         context = context.applicationContext,
@@ -226,19 +237,47 @@ class TransportRouter(
             )
             val qrTargetId = pendingQrBtTargetDeviceId
             val qrTargetName = pendingQrBtTargetName
-            val matchesQrTarget = (!qrTargetId.isNullOrBlank() && beacon.peerDeviceId.isNotBlank() &&
-                (qrTargetId.equals(beacon.peerDeviceId, ignoreCase = true) ||
-                    qrTargetId.startsWith(beacon.peerDeviceId, ignoreCase = true) ||
-                    beacon.peerDeviceId.startsWith(qrTargetId.take(11), ignoreCase = true))) ||
-                (!qrTargetName.isNullOrBlank() && beacon.deviceName.isNotBlank() &&
-                    (beacon.deviceName.equals(qrTargetName, ignoreCase = true) ||
-                        qrTargetName.startsWith(beacon.deviceName, ignoreCase = true)))
+            val matchesQrTarget = BluetoothRfcommTransport.deviceIdsMatch(qrTargetId.orEmpty(), beacon.peerDeviceId) ||
+                BluetoothRfcommTransport.namesLikelySameDevice(qrTargetName.orEmpty(), beacon.deviceName)
             if (matchesQrTarget) {
-                val psmOverride = if (beacon.l2capPsm > 0) beacon.l2capPsm else pendingQrBtTargetPsm
-                pendingQrBtTargetDeviceId = null
-                pendingQrBtTargetName = null
-                pendingQrBtTargetPsm = 0
-                connectBtDevice(beacon.macAddress, l2capPsmOverride = psmOverride)
+                val effectivePsm = if (beacon.l2capPsm > 0) beacon.l2capPsm else pendingQrBtTargetPsm
+                val canDialL2cap = effectivePsm > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                val knownClassicMac = bluetoothTransport.findMacByDeviceIdOrName(
+                    targetDeviceId = qrTargetId.orEmpty(),
+                    targetName = qrTargetName.orEmpty(),
+                    preferClassicOnly = true
+                )
+                if (!knownClassicMac.isNullOrBlank()) {
+                    pendingQrBtTimeoutJob?.cancel()
+                    pendingQrBtTimeoutJob = null
+                    pendingQrBtTargetDeviceId = null
+                    pendingQrBtTargetName = null
+                    pendingQrBtTargetPsm = 0
+                    pendingQrBtRequiresClassic = false
+                    qrTargetId?.let { tid ->
+                        pendingOutboundPairIntents[tid]?.let { intent ->
+                            pendingOutboundPairIntents[knownClassicMac.uppercase()] = intent.copy(btMac = knownClassicMac)
+                        }
+                    }
+                    connectBtDevice(knownClassicMac, l2capPsmOverride = effectivePsm)
+                } else if (canDialL2cap) {
+                    pendingQrBtTimeoutJob?.cancel()
+                    pendingQrBtTimeoutJob = null
+                    pendingQrBtTargetDeviceId = null
+                    pendingQrBtTargetName = null
+                    pendingQrBtTargetPsm = 0
+                    pendingQrBtRequiresClassic = false
+                    qrTargetId?.let { tid ->
+                        pendingOutboundPairIntents[tid]?.let { intent ->
+                            pendingOutboundPairIntents[beacon.macAddress.uppercase()] = intent.copy(btMac = beacon.macAddress)
+                        }
+                    }
+                    connectBtDevice(beacon.macAddress, l2capPsmOverride = effectivePsm)
+                } else {
+                    // Android 8/9 Host has no L2CAP CoC — keep waiting for Classic Bluetooth
+                    // ACTION_FOUND (onClassicPeerDiscovered) so we dial its real Classic BR/EDR MAC.
+                    refreshHealthInternal("Found ${beacon.deviceName} — resolving Classic Bluetooth address...")
+                }
             }
         },
         l2capPsmProvider = {
@@ -357,6 +396,7 @@ class TransportRouter(
             }.toSet()
         },
         onControlL2capPsmChanged = {
+            _localL2capPsm.value = bluetoothTransport.listeningControlL2capPsm
             bleRoleBeaconManager.refreshAdvertisingIfActive()
         },
         onMultiplexedChannelPayload = { _, channelUuid, payload ->
@@ -404,6 +444,31 @@ class TransportRouter(
             clearConnectingPeerIfMatches(macAddress)
             removePendingOutboundPairIntent(null, macAddress, null)
             refreshHealthInternal("Bluetooth connection failed ($reason)")
+        },
+        onClassicPeerDiscovered = { classicDev ->
+            val qrTargetId = pendingQrBtTargetDeviceId
+            val qrTargetName = pendingQrBtTargetName
+            if (!qrTargetId.isNullOrBlank() || !qrTargetName.isNullOrBlank()) {
+                val matched = BluetoothRfcommTransport.deviceIdsMatch(qrTargetId.orEmpty(), classicDev.peerDeviceId) ||
+                    BluetoothRfcommTransport.namesLikelySameDevice(qrTargetName.orEmpty(), classicDev.name) ||
+                    classicDev.supportsSyncBridgeUuid
+                if (matched) {
+                    val dialMac = classicDev.classicMacAddress.ifBlank { classicDev.macAddress }
+                    val psmOverride = if (classicDev.l2capPsm > 0) classicDev.l2capPsm else pendingQrBtTargetPsm
+                    pendingQrBtTimeoutJob?.cancel()
+                    pendingQrBtTimeoutJob = null
+                    pendingQrBtTargetDeviceId = null
+                    pendingQrBtTargetName = null
+                    pendingQrBtTargetPsm = 0
+                    pendingQrBtRequiresClassic = false
+                    qrTargetId?.let { tid ->
+                        pendingOutboundPairIntents[tid]?.let { intent ->
+                            pendingOutboundPairIntents[dialMac.uppercase()] = intent.copy(btMac = dialMac)
+                        }
+                    }
+                    connectBtDevice(dialMac, l2capPsmOverride = psmOverride)
+                }
+            }
         }
     )
 
@@ -1445,9 +1510,14 @@ class TransportRouter(
             payload.groupOwnerIp.ifBlank { WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP }
         }
         val targetPort = if (payload.controlPort > 0) payload.controlPort else LanDiscoveryAndTcpTransport.TCP_CONTROL_PORT
+        val preferClassicOnly = payload.qrTransportMode == QrTransportMode.BLUETOOTH &&
+            (payload.l2capPsm <= 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
         val effectiveBtMac = payload.btMac.ifBlank {
-            bluetoothTransport.findMacByDeviceIdOrName(payload.deviceId, payload.deviceName)
-                ?: existingSaved?.btMac.orEmpty()
+            bluetoothTransport.findMacByDeviceIdOrName(
+                targetDeviceId = payload.deviceId,
+                targetName = payload.deviceName,
+                preferClassicOnly = preferClassicOnly
+            ) ?: existingSaved?.btMac.orEmpty()
         }
 
         _connectingPeerId.value = payload.deviceId.ifBlank { effectiveBtMac.ifBlank { targetIp } }
@@ -1497,17 +1567,37 @@ class TransportRouter(
             }
             bluetoothTransport.start()
             if (effectiveBtMac.isNotBlank()) {
+                pendingQrBtTimeoutJob?.cancel()
+                pendingQrBtTimeoutJob = null
                 pendingQrBtTargetDeviceId = null
                 pendingQrBtTargetName = null
                 pendingQrBtTargetPsm = 0
+                pendingQrBtRequiresClassic = false
                 connectBtDevice(effectiveBtMac, l2capPsmOverride = payload.l2capPsm)
+                refreshHealthInternal("Connecting Bluetooth QR -> ${payload.deviceName}")
             } else {
+                pendingQrBtTimeoutJob?.cancel()
                 pendingQrBtTargetDeviceId = payload.deviceId
                 pendingQrBtTargetName = payload.deviceName
                 pendingQrBtTargetPsm = payload.l2capPsm
-                startBtDiscoveryScan()
+                pendingQrBtRequiresClassic = preferClassicOnly
+                startBtDiscoveryScan(forceActiveClassicInquiry = true)
+                refreshHealthInternal("Searching Bluetooth for ${payload.deviceName}...")
+                pendingQrBtTimeoutJob = scope.launch {
+                    kotlinx.coroutines.delay(18_000L)
+                    if (pendingQrBtTargetDeviceId == payload.deviceId &&
+                        !bluetoothTransport.hasPeer(payload.deviceId)
+                    ) {
+                        pendingQrBtTargetDeviceId = null
+                        pendingQrBtTargetName = null
+                        pendingQrBtTargetPsm = 0
+                        pendingQrBtRequiresClassic = false
+                        clearConnectingPeerIfMatches(payload.deviceId, payload.deviceName)
+                        removePendingOutboundPairIntent(payload.deviceId, null, null)
+                        refreshHealthInternal("Host not found over Bluetooth — tap Make Visible on Host and retry")
+                    }
+                }
             }
-            refreshHealthInternal("Connecting Bluetooth QR -> ${payload.deviceName}")
             return
         }
 
@@ -1549,16 +1639,30 @@ class TransportRouter(
                 }
             }
             if (payload.wifiDirectSsid.isNotBlank()) {
+                refreshHealthInternal("Joining Wi-Fi Direct (${payload.wifiDirectSsid})...")
+                val joinedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+                val joinGuardJob = scope.launch {
+                    kotlinx.coroutines.delay(38_000L)
+                    if (!joinedFlag.get() && !lanTransport.hasPeer(payload.deviceId)) {
+                        clearConnectingPeerIfMatches(payload.deviceId, targetIp)
+                        removePendingOutboundPairIntent(payload.deviceId, null, targetIp)
+                        refreshHealthInternal("Wi-Fi Direct join timed out — keep Host QR open and confirm Android Wi-Fi prompt")
+                    }
+                }
                 qrPairingManager.joinScannedWifiDirectGroup(payload) { groupOwnerIp, port ->
+                    joinedFlag.set(true)
+                    joinGuardJob.cancel()
                     scope.launch {
-                        for (attempt in 1..8) {
+                        var connected = false
+                        for (attempt in 1..10) {
                             val ok = lanTransport.tryFastConnectToHost(
                                 host = groupOwnerIp,
                                 port = port,
                                 expectedPeerId = payload.deviceId,
-                                timeoutMs = 1500
+                                timeoutMs = 1800
                             )
                             if (ok) {
+                                connected = true
                                 packetCoordinator.upsertDiscoveredPeer(
                                     peerId = payload.deviceId,
                                     host = groupOwnerIp,
@@ -1573,9 +1677,9 @@ class TransportRouter(
                                 clearConnectingPeerIfMatches(payload.deviceId, groupOwnerIp)
                                 break
                             }
-                            kotlinx.coroutines.delay(600L)
+                            kotlinx.coroutines.delay(650L)
                         }
-                        if (!lanTransport.hasPeer(payload.deviceId)) {
+                        if (!connected && !lanTransport.hasPeer(payload.deviceId)) {
                             lanTransport.connectToHost(host = groupOwnerIp, port = port, expectedPeerId = payload.deviceId)
                         }
                     }
@@ -1589,6 +1693,9 @@ class TransportRouter(
                 if (effectiveBtMac.isNotBlank()) {
                     if (!bluetoothTransport.isRunning) bluetoothTransport.start()
                     connectBtDevice(effectiveBtMac)
+                } else {
+                    clearConnectingPeerIfMatches(payload.deviceId, targetIp)
+                    refreshHealthInternal("Host Wi-Fi QR had no address yet — reopen Host Wi-Fi QR and rescan")
                 }
             }
         }
@@ -2145,7 +2252,7 @@ class TransportRouter(
         refreshHealthInternal("Bluetooth RFCOMM scan/connect triggered")
     }
 
-    fun startBtDiscoveryScan(): Boolean {
+    fun startBtDiscoveryScan(forceActiveClassicInquiry: Boolean = false): Boolean {
         isScanningActive = true
         settingsStore.setConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
         if (lanTransport.connectedPeerIds().isEmpty()) {
@@ -2161,8 +2268,8 @@ class TransportRouter(
         )
         bleRoleBeaconManager.startRoleFilteredScan()
         // Hosts keep RFCOMM/L2CAP accept sockets + BLE Role Beacon responsive without starving
-        // the BT radio with continuous Classic BT inquiry; Receivers actively run Classic + BLE scan.
-        val started = if (effectiveRole == TopologyMode.HOST) {
+        // the BT radio with continuous Classic BT inquiry; Receivers (and explicit QR scans) actively run Classic + BLE scan.
+        val started = if (effectiveRole == TopologyMode.HOST && !forceActiveClassicInquiry) {
             bluetoothTransport.stopDiscoveryScan()
             bluetoothTransport.refreshPairedDevicesInList()
             true
@@ -2170,7 +2277,7 @@ class TransportRouter(
             bluetoothTransport.startDiscoveryScan()
         }
         refreshHealthInternal(
-            if (effectiveRole == TopologyMode.HOST) {
+            if (effectiveRole == TopologyMode.HOST && !forceActiveClassicInquiry) {
                 "Host advertising on Bluetooth & waiting for Receiver..."
             } else if (started) {
                 "Searching nearby Bluetooth Hosts..."
@@ -2571,8 +2678,38 @@ class TransportRouter(
         return "node-${androidId ?: "local01"}"
     }
 
+    @SuppressLint("MissingPermission")
     private fun resolveLocalDeviceName(): String {
-        return listOfNotNull(Build.MANUFACTURER, Build.MODEL).joinToString(" ").replaceFirstChar { it.uppercase() }.ifBlank { "Android Node" }
+        val canReadBtName = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.BLUETOOTH_CONNECT
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val btAdapterName = if (canReadBtName) {
+            runCatching {
+                val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
+                mgr?.adapter?.name?.trim()
+            }.getOrNull()
+        } else null
+        val globalDeviceName = runCatching {
+            Settings.Global.getString(context.contentResolver, "device_name")?.trim()
+        }.getOrNull()
+        val btSecureName = runCatching {
+            Settings.Secure.getString(context.contentResolver, "bluetooth_name")?.trim()
+        }.getOrNull()
+        val macRegex = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+        val preferred = listOfNotNull(btAdapterName, globalDeviceName, btSecureName)
+            .firstOrNull { it.isNotBlank() && !macRegex.matches(it) }
+        if (!preferred.isNullOrBlank()) {
+            if (!btAdapterName.isNullOrBlank() && !macRegex.matches(btAdapterName)) {
+                cachedPreferredLocalDeviceName = btAdapterName
+            }
+            return preferred
+        }
+        return listOfNotNull(Build.MANUFACTURER, Build.MODEL)
+            .joinToString(" ")
+            .replaceFirstChar { it.uppercase() }
+            .ifBlank { "Android Node" }
     }
 
     companion object {

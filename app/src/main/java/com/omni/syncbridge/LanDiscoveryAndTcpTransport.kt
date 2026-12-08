@@ -116,11 +116,14 @@ class LanDiscoveryAndTcpTransport(
     private var lastObservedPrimaryIpv4: String? = null
 
     private var tcpServerSocket: ServerSocket? = null
+    private var tcpFallbackServerSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
 
     private var tcpAcceptJob: Job? = null
+    private var tcpFallbackAcceptJob: Job? = null
     private var udpListenJob: Job? = null
     private var udpBeaconJob: Job? = null
+    private var staleLanPruneJob: Job? = null
 
     private val activeConnections = ConcurrentHashMap<String, PeerTcpConnection>()
     private val connectingHosts = ConcurrentHashMap.newKeySet<String>()
@@ -187,7 +190,9 @@ class LanDiscoveryAndTcpTransport(
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
             if (tcpAcceptJob?.isActive != true) startTcpServer()
+            if (tcpFallbackAcceptJob?.isActive != true) startFallbackTcpServer()
             if (udpListenJob?.isActive != true) startUdpListener()
+            if (staleLanPruneJob?.isActive != true) startStaleLanPeerPruner()
             if (roleChanged || registrationListener == null) {
                 unregisterNsdService()
                 registerNsdService()
@@ -203,8 +208,10 @@ class LanDiscoveryAndTcpTransport(
         lastObservedPrimaryIpv4 = getPrimaryLocalIpv4()
         acquireMulticastLock()
         startTcpServer()
+        startFallbackTcpServer()
         startUdpListener()
         startUdpBeaconSender()
+        startStaleLanPeerPruner()
         registerNsdService()
         startNsdDiscovery()
         registerWifiNetworkCallback()
@@ -220,15 +227,21 @@ class LanDiscoveryAndTcpTransport(
         releaseMulticastLock()
 
         tcpAcceptJob?.cancel()
+        tcpFallbackAcceptJob?.cancel()
         udpListenJob?.cancel()
         udpBeaconJob?.cancel()
+        staleLanPruneJob?.cancel()
         tcpAcceptJob = null
+        tcpFallbackAcceptJob = null
         udpListenJob = null
         udpBeaconJob = null
+        staleLanPruneJob = null
 
         runCatching { tcpServerSocket?.close() }
+        runCatching { tcpFallbackServerSocket?.close() }
         runCatching { udpSocket?.close() }
         tcpServerSocket = null
+        tcpFallbackServerSocket = null
         udpSocket = null
 
         connectingHosts.clear()
@@ -236,6 +249,18 @@ class LanDiscoveryAndTcpTransport(
         _discoveredLanPeers.value = emptyList()
         activeConnections.values.forEach { it.close() }
         activeConnections.clear()
+    }
+
+    private fun startStaleLanPeerPruner() {
+        staleLanPruneJob?.cancel()
+        staleLanPruneJob = scope.launch {
+            while (isActive && isRunning) {
+                delay(LAN_STALE_PRUNE_INTERVAL_MS)
+                if (discoveredLanMap.isNotEmpty()) {
+                    publishDiscoveredLanPeers()
+                }
+            }
+        }
     }
 
     fun updateRoleFilter(hubMode: Boolean, topologyMode: TopologyMode) {
@@ -387,7 +412,17 @@ class LanDiscoveryAndTcpTransport(
             sslSock
         } catch (tlsErr: Exception) {
             runCatching { baseSocket.close() }
-            throw tlsErr
+            Log.w(TAG, "TLS handshake to $host:$port failed (${tlsErr.message}); retrying XChaCha20 TCP on :$TCP_FALLBACK_CONTROL_PORT")
+            // Fallback to application-layer XChaCha20-Poly1305 authenticated TCP channel when cross-SDK TLS fails (e.g. Android 8 <-> 15)
+            try {
+                Socket().apply {
+                    tcpNoDelay = true
+                    keepAlive = true
+                    connect(InetSocketAddress(host, TCP_FALLBACK_CONTROL_PORT), timeoutMs)
+                }
+            } catch (_: Exception) {
+                throw tlsErr
+            }
         }
     }
 
@@ -526,6 +561,35 @@ class LanDiscoveryAndTcpTransport(
                 }
             }.onFailure { e ->
                 Log.w(TAG, "TCP server stopped: ${e.message}")
+            }
+        }
+    }
+
+    private fun startFallbackTcpServer() {
+        tcpFallbackAcceptJob?.cancel()
+        tcpFallbackAcceptJob = scope.launch {
+            runCatching {
+                val server = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(TCP_FALLBACK_CONTROL_PORT))
+                }
+                tcpFallbackServerSocket = server
+                while (isActive && isRunning) {
+                    val client = server.accept()
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            client.tcpNoDelay = true
+                            client.keepAlive = true
+                            val remoteIp = client.inetAddress?.hostAddress.orEmpty()
+                            handleConnectedSocket(client, fallbackPeerId = "lan-$remoteIp", isInbound = true)
+                        }.onFailure { err ->
+                            Log.w(TAG, "Inbound fallback TCP client failed: ${err.message}")
+                            runCatching { client.close() }
+                        }
+                    }
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Fallback TCP server stopped: ${e.message}")
             }
         }
     }
@@ -1127,15 +1191,17 @@ class LanDiscoveryAndTcpTransport(
     companion object {
         private const val TAG = "LanTcpTransport"
         const val TCP_CONTROL_PORT = 45455
+        const val TCP_FALLBACK_CONTROL_PORT = 45456
         const val UDP_DISCOVERY_PORT = 45454
         const val NSD_SERVICE_TYPE = "_omnisync._tcp."
         const val HANDSHAKE_AUTH_TIMEOUT_MS = 7_000L
         private const val TLS_HANDSHAKE_TIMEOUT_MS = 6_000
         private const val FAST_HOTSPOT_BEACON_MS = 650L
         private const val FAST_BEACON_WINDOW_MS = 20_000L
-        private const val STEADY_BEACON_MS = 10_000L
-        private const val IDLE_BEACON_MS = 25_000L
-        private const val LAN_DISCOVERY_STALE_MS = 45_000L
+        private const val STEADY_BEACON_MS = 6_000L
+        private const val IDLE_BEACON_MS = 10_000L
+        private const val LAN_STALE_PRUNE_INTERVAL_MS = 3_000L
+        private const val LAN_DISCOVERY_STALE_MS = 16_000L
         private const val STALE_SOCKET_IDLE_MS = 12_000L
         private const val SIMULTANEOUS_CONNECT_WINDOW_MS = 5_000L
         private const val XCHACHA_LINE_PREFIX = "XCHACHA1:"

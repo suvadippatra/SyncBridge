@@ -210,7 +210,13 @@ class DeviceTlsKeystore(
         synchronized(this) {
             if (cachedCert != null && cachedPrivateKey != null) return
             val subjectCn = resolveStableSubjectCn()
-            val pair = loadOrGenerateAndroidKeystorePair() ?: generateFallbackSoftwareEcPair()
+            val pair = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                loadOrGenerateAndroidKeystorePair() ?: loadOrGeneratePersistedSoftwareEcPair()
+            } else {
+                // Android 8/9 Keymaster 3.0 EC keys frequently fail inside Conscrypt SSLServerSocket
+                // ECDHE-ECDSA handshakes with Android 14/15 TLS peers; use a persisted app-private software EC keypair.
+                loadOrGeneratePersistedSoftwareEcPair()
+            }
             val cert = loadSavedCertIfMatching(pair.public, subjectCn) ?: run {
                 val created = Asn1DerCertBuilder.buildSelfSignedEcCert(
                     subjectCn = subjectCn,
@@ -297,11 +303,29 @@ class DeviceTlsKeystore(
         }.getOrDefault(false)
     }
 
-    private fun generateFallbackSoftwareEcPair(): KeyPair {
+    private fun loadOrGeneratePersistedSoftwareEcPair(): KeyPair {
         hardwareBacked = false
+        val savedPrivB64 = prefs.getString(KEY_SW_PRIV_PKCS8_B64, null)
+        val savedPubB64 = prefs.getString(KEY_SW_PUB_X509_B64, null)
+        if (!savedPrivB64.isNullOrBlank() && !savedPubB64.isNullOrBlank()) {
+            val loaded = runCatching {
+                val kf = KeyFactory.getInstance("EC")
+                val priv = kf.generatePrivate(java.security.spec.PKCS8EncodedKeySpec(Base64.decode(savedPrivB64, Base64.NO_WRAP)))
+                val pub = kf.generatePublic(java.security.spec.X509EncodedKeySpec(Base64.decode(savedPubB64, Base64.NO_WRAP)))
+                KeyPair(pub, priv)
+            }.getOrNull()
+            if (loaded != null) return loaded
+        }
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
-        return kpg.generateKeyPair()
+        val fresh = kpg.generateKeyPair()
+        runCatching {
+            prefs.edit()
+                .putString(KEY_SW_PRIV_PKCS8_B64, Base64.encodeToString(fresh.private.encoded, Base64.NO_WRAP))
+                .putString(KEY_SW_PUB_X509_B64, Base64.encodeToString(fresh.public.encoded, Base64.NO_WRAP))
+                .apply()
+        }
+        return fresh
     }
 
     private fun loadSavedCertIfMatching(publicKey: PublicKey, expectedCn: String): X509Certificate? {
@@ -512,6 +536,8 @@ class DeviceTlsKeystore(
         private const val KEY_ALIAS = "syncbridge_mtls_device_key_v2"
         private const val KEY_LOCAL_CERT_CN = "local_cert_subject_cn_v1"
         private const val KEY_CACHED_CERT_B64 = "cached_x509_cert_b64_v3"
+        private const val KEY_SW_PRIV_PKCS8_B64 = "cached_sw_ec_priv_pkcs8_v1"
+        private const val KEY_SW_PUB_X509_B64 = "cached_sw_ec_pub_x509_v1"
         private const val KEY_PINNED_PEERS = "pinned_peers_v1"
         private const val LEGACY_GENERIC_CN = "SyncBridge-Node"
 

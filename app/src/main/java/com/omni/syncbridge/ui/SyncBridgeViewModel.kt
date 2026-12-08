@@ -1598,6 +1598,31 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         router?.prepareBluetoothQrHost()
         val updated = buildLocalQrPairingPayload(QrTransportMode.BLUETOOTH)
         _uiState.update { it.copy(localQrPairingPayload = updated) }
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(450L)
+            val refreshed = buildLocalQrPairingPayload(QrTransportMode.BLUETOOTH)
+            _uiState.update { it.copy(localQrPairingPayload = refreshed) }
+        }
+    }
+
+    fun isBluetoothDiscoverable(): Boolean {
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        if (router != null) {
+            return router.bluetoothTransport.isClassicDiscoverable()
+        }
+        val app = getApplication<android.app.Application>()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                app,
+                android.Manifest.permission.BLUETOOTH_CONNECT
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return runCatching {
+            val mgr = app.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
+            mgr?.adapter?.scanMode == android.bluetooth.BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
+        }.getOrDefault(false)
     }
     fun bindQrPreviewTextureView(textureView: TextureView) {
         val router = boundRouter ?: HybridTransportService.activeRouter

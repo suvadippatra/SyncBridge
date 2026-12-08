@@ -294,21 +294,21 @@ class WifiDirectTransport(
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val config5G = runCatching {
+                    val config2G = runCatching {
                         WifiP2pConfig.Builder()
-                            .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                            .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
                             .build()
                     }.getOrNull()
 
-                    if (config5G != null) {
-                        mgr.createGroup(ch, config5G, object : WifiP2pManager.ActionListener {
+                    if (config2G != null) {
+                        mgr.createGroup(ch, config2G, object : WifiP2pManager.ActionListener {
                             override fun onSuccess() {
                                 mgr.requestConnectionInfo(ch, connectionInfoListener)
                                 onResult(true)
                             }
 
                             override fun onFailure(reason: Int) {
-                                Log.d(TAG, "createGroup 5GHz failed ($reason) — falling back to AUTO band")
+                                Log.d(TAG, "createGroup 2.4GHz failed ($reason) — falling back to AUTO band")
                                 val configAuto = runCatching {
                                     WifiP2pConfig.Builder()
                                         .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
@@ -409,6 +409,44 @@ class WifiDirectTransport(
         val ch = ensureChannelInitialized() ?: return onResult(false)
         if (!hasP2pPermissions()) return onResult(false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            fun pollGroupFormed(attempt: Int) {
+                mgr.requestConnectionInfo(ch) { info ->
+                    if (info != null) {
+                        connectionInfoListener.onConnectionInfoAvailable(info)
+                    }
+                    if (info?.groupFormed == true || attempt >= 8) {
+                        onResult(info?.groupFormed == true || attempt >= 8)
+                    } else {
+                        mainHandler.postDelayed({ pollGroupFormed(attempt + 1) }, 450L)
+                    }
+                }
+            }
+
+            fun connectWithConfig(config: WifiP2pConfig, fallbackConfig: WifiP2pConfig?) {
+                mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        mainHandler.postDelayed({ pollGroupFormed(0) }, 500L)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if (fallbackConfig != null) {
+                            Log.w(TAG, "joinGroupViaP2pConfig($ssid) 2.4GHz failed (reason=$reason); retrying AUTO band")
+                            connectWithConfig(fallbackConfig, null)
+                        } else {
+                            Log.w(TAG, "joinGroupViaP2pConfig($ssid) failed: reason=$reason")
+                            onResult(false)
+                        }
+                    }
+                })
+            }
+
+            val config2g = runCatching {
+                WifiP2pConfig.Builder()
+                    .setNetworkName(ssid)
+                    .setPassphrase(passphrase)
+                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
+                    .build()
+            }.getOrNull()
             val configAuto = runCatching {
                 WifiP2pConfig.Builder()
                     .setNetworkName(ssid)
@@ -416,20 +454,9 @@ class WifiDirectTransport(
                     .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
                     .build()
             }.getOrNull()
-            if (configAuto != null) {
-                mgr.connect(ch, configAuto, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() {
-                        mainHandler.postDelayed({
-                            mgr.requestConnectionInfo(ch, connectionInfoListener)
-                            onResult(true)
-                        }, 450L)
-                    }
-
-                    override fun onFailure(reason: Int) {
-                        Log.w(TAG, "joinGroupViaP2pConfig($ssid) failed: reason=$reason")
-                        onResult(false)
-                    }
-                })
+            val primary = config2g ?: configAuto
+            if (primary != null) {
+                connectWithConfig(primary, if (config2g != null) configAuto else null)
                 return
             }
         }

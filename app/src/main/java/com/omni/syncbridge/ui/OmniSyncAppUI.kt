@@ -308,6 +308,26 @@ fun OmniSyncAppUI(
         }
     }
 
+    var btDiscoverableStateTick by remember { mutableIntStateOf(0) }
+    val isBtDiscoverable = remember(btDiscoverableStateTick, uiState.transportHealth.isBluetoothEnabled) {
+        viewModel.isBluetoothDiscoverable()
+    }
+    val btDiscoverableLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        btDiscoverableStateTick++
+    }
+    val requestBtDiscoverable: () -> Unit = {
+        viewModel.checkPermissionsOrRun(PreConnectScope.CONNECT_BLUETOOTH) {
+            runCatching {
+                val intent = Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                    putExtra(android.bluetooth.BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+                }
+                btDiscoverableLauncher.launch(intent)
+            }
+        }
+    }
+
     if (currentTab != PrimaryTab.DEVICES) {
         BackHandler {
             currentTab = PrimaryTab.DEVICES
@@ -821,7 +841,9 @@ fun OmniSyncAppUI(
                                         },
                                         onLaunchRemoteApp = { app ->
                                             viewModel.launchRemoteAppOnPeer(app)
-                                        }
+                                        },
+                                        isBluetoothDiscoverable = isBtDiscoverable,
+                                        onRequestBtDiscoverable = requestBtDiscoverable
                                     )
                                 }
                             }

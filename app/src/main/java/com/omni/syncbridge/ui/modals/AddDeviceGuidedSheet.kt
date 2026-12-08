@@ -169,12 +169,27 @@ fun AddDeviceGuidedSheet(
     isAudioScanning: Boolean = false,
     onStartAudioScan: () -> Unit = {},
     onAddAudioAccessory: (com.omni.syncbridge.audioaccessory.BluetoothAudioCandidate) -> Unit = {},
+    connectionStatusNote: String = "",
+    isBluetoothDiscoverable: Boolean = true,
+    onRequestBtDiscoverable: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Progressive step states: Role (Host / Receiver / Bluetooth Audio) -> Connection -> Live Scan & QR
     var selectedRole by remember { mutableStateOf<TopologyMode?>(null) }
     var isAudioModeSelected by remember { mutableStateOf(false) }
     var selectedTransport by remember { mutableStateOf<QrTransportMode?>(null) }
+    var promptedBtDiscoverable by remember { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(selectedRole, selectedTransport, isBluetoothDiscoverable) {
+        if (selectedRole == TopologyMode.HOST &&
+            selectedTransport == QrTransportMode.BLUETOOTH &&
+            !isBluetoothDiscoverable &&
+            !promptedBtDiscoverable
+        ) {
+            promptedBtDiscoverable = true
+            onRequestBtDiscoverable()
+        }
+    }
 
     val effectiveRole = selectedRole
         ?: if (topologyMode == TopologyMode.RECEIVER) TopologyMode.RECEIVER else TopologyMode.HOST
@@ -642,6 +657,85 @@ fun AddDeviceGuidedSheet(
                                     maxLines = 1,
                                     softWrap = false
                                 )
+                            }
+                        }
+
+                        if (effectiveRole == TopologyMode.HOST &&
+                            activeTransport == QrTransportMode.BLUETOOTH &&
+                            !isBluetoothDiscoverable
+                        ) {
+                            FilledTonalButton(
+                                onClick = onRequestBtDiscoverable,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(40.dp)
+                                    .testTag("guided_bt_make_visible_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Bluetooth,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Make Bluetooth Visible",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        val lowerNote = connectionStatusNote.lowercase()
+                        val isFailureNote = lowerNote.contains("failed") ||
+                            lowerNote.contains("not found") ||
+                            lowerNote.contains("not visible") ||
+                            lowerNote.contains("timed out") ||
+                            lowerNote.contains("no address")
+                        val isActiveProgressNote = connectingPeerId != null && (
+                            lowerNote.contains("connecting") ||
+                                lowerNote.contains("joining") ||
+                                lowerNote.contains("searching") ||
+                                lowerNote.contains("resolving")
+                            )
+                        if (isFailureNote || isActiveProgressNote) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isFailureNote) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("guided_connection_status_pill")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (!isFailureNote) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                    Text(
+                                        text = connectionStatusNote,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isFailureNote) {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
 

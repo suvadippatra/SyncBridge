@@ -665,6 +665,142 @@ class TransportRouterTest {
         assertTrue("Stalled stream must fall back to legacy non-multiplexed mode", mux is com.omni.syncbridge.transport.RfcommSessionChannel.LegacyPlaintext)
         assertTrue("Negotiation should unblock promptly after 250ms timeout", elapsedMs < 3_000L)
     }
+
+    @Test
+    fun `BluetoothRfcommTransport deduplicates rotating BLE RPAs into a single row and prunes powered-off devices`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+        val bt = router.bluetoothTransport
+
+        val t0 = System.currentTimeMillis() - 3_500L
+        // Same physical Android 8 Host rotates its BLE RPA three times with different RSSI values
+        bt.upsertBleBeaconPeer(
+            macAddress = "41:AA:11:22:33:01",
+            deviceName = "Asus ASUS_X00RD",
+            rssi = -78,
+            peerDeviceId = "node-asus01",
+            advertisedRole = TopologyMode.HOST,
+            l2capPsm = 0,
+            seenAtEpochMs = t0
+        )
+        bt.upsertBleBeaconPeer(
+            macAddress = "52:BB:11:22:33:02",
+            deviceName = "Asus ASUS_X00RD",
+            rssi = -72,
+            peerDeviceId = "node-asus01",
+            advertisedRole = TopologyMode.HOST,
+            l2capPsm = 0,
+            seenAtEpochMs = t0 + 1_500L
+        )
+        bt.upsertBleBeaconPeer(
+            macAddress = "63:CC:11:22:33:03",
+            deviceName = "ASUS_X00RD",
+            rssi = -64,
+            peerDeviceId = "node-asus01",
+            advertisedRole = TopologyMode.HOST,
+            l2capPsm = 0,
+            seenAtEpochMs = t0 + 3_000L
+        )
+
+        val entries = bt.discoveredDevices.value
+        assertEquals("Rotating BLE RPAs for same Host must collapse into 1 row, never 3", 1, entries.size)
+        val single = entries.first()
+        assertEquals("63:CC:11:22:33:03", single.bleMacAddress)
+        assertTrue(single.isBleRpaOnly)
+        assertEquals(-64, single.rssi)
+
+        // With preferClassicOnly = true (Android 8 Host with l2capPsm == 0), BLE RPA must NOT be returned
+        assertNull(
+            "Must not dial random BLE RPA when Classic MAC is required",
+            bt.findMacByDeviceIdOrName("node-asus01", "Asus ASUS_X00RD", preferClassicOnly = true)
+        )
+
+        // When Host is powered off and stops advertising for > 8s, pruneStaleDiscoveredDevices removes it
+        bt.pruneStaleDiscoveredDevices(nowMs = t0 + 15_000L)
+        assertTrue("Powered-off device must vanish from Nearby Hosts list", bt.discoveredDevices.value.isEmpty())
+
+        router.destroy()
+    }
+
+    @Test
+    fun `BluetoothRfcommTransport matches manufacturer-prefixed and short Bluetooth names and device IDs`() {
+        assertTrue(BluetoothRfcommTransport.namesLikelySameDevice("Asus ASUS_X00RD", "ASUS_X00RD"))
+        assertTrue(BluetoothRfcommTransport.namesLikelySameDevice("ASUS_X00RD", "Asus ASUS_X00RD"))
+        assertTrue(BluetoothRfcommTransport.namesLikelySameDevice("Samsung Galaxy S24", "Samsung Ga"))
+        assertFalse(BluetoothRfcommTransport.namesLikelySameDevice("Pixel 9 Pro", "ASUS_X00RD"))
+        assertFalse(BluetoothRfcommTransport.namesLikelySameDevice("AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:FF"))
+
+        assertTrue(BluetoothRfcommTransport.deviceIdsMatch("node-a1b2c3d4", "node-a1b2c3"))
+        assertTrue(BluetoothRfcommTransport.deviceIdsMatch("node-a1b2c3", "node-a1b2c3d4"))
+        assertFalse(BluetoothRfcommTransport.deviceIdsMatch("node-a1b2c3d4", "node-ffff0000"))
+        assertFalse(BluetoothRfcommTransport.deviceIdsMatch("", "node-a1b2c3d4"))
+    }
+
+    @Test
+    fun `BluetoothRfcommTransport merges delayed Classic inquiry hit with existing BLE RPA into single row`() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val router = TransportRouter(ctx)
+        val bt = router.bluetoothTransport
+
+        val now = System.currentTimeMillis()
+        // Step 1: Android 8 Host is initially seen only via rotating BLE RPA
+        bt.upsertBleBeaconPeer(
+            macAddress = "41:AA:11:22:33:99",
+            deviceName = "Asus ASUS_X00RD",
+            rssi = -70,
+            peerDeviceId = "node-asus08",
+            advertisedRole = TopologyMode.HOST,
+            l2capPsm = 0,
+            seenAtEpochMs = now
+        )
+        assertEquals(1, bt.discoveredDevices.value.size)
+        assertTrue(bt.discoveredDevices.value.first().isBleRpaOnly)
+
+        // Step 2: Delayed Classic ACTION_NAME_CHANGED / inquiry resolves real Classic BR/EDR MAC
+        bt.upsertClassicInquiryHit(
+            classicMac = "BC:EE:7B:11:22:33",
+            deviceName = "ASUS_X00RD",
+            rssi = -58,
+            supportsUuid = true,
+            nowMs = now + 400L
+        )
+
+        val entries = bt.discoveredDevices.value
+        assertEquals("Classic inquiry hit must merge with BLE RPA into 1 row", 1, entries.size)
+        val merged = entries.first()
+        assertEquals("BC:EE:7B:11:22:33", merged.classicMacAddress)
+        assertEquals("41:AA:11:22:33:99", merged.bleMacAddress)
+        assertEquals("node-asus08", merged.peerDeviceId)
+        assertFalse(merged.isBleRpaOnly)
+        assertEquals(
+            "BC:EE:7B:11:22:33",
+            bt.findMacByDeviceIdOrName("node-asus08", "Asus ASUS_X00RD", preferClassicOnly = true)
+        )
+
+        router.destroy()
+    }
+
+    @Test
+    fun `WifiDirectQrPairingManager preserves btMac and l2capPsm for Bluetooth QR mode`() {
+        val payload = ControlPacket.QrPairingPayload(
+            deviceId = "node-bt8host",
+            deviceName = "ASUS_X00RD",
+            btMac = "BC:EE:7B:11:22:33",
+            l2capPsm = 128,
+            qrTransportMode = QrTransportMode.BLUETOOTH,
+            topologyMode = TopologyMode.HOST,
+            sessionAuthToken = "BtToken123456789"
+        )
+        val bmp = WifiDirectQrPairingManager.generateQrBitmap(payload, sizePx = 320)
+        assertNotNull(bmp)
+        val decoded = WifiDirectQrPairingManager.decodeQrPayloadFromBitmap(bmp!!)
+        assertNotNull(decoded)
+        assertEquals("BC:EE:7B:11:22:33", decoded?.btMac)
+        assertEquals(128, decoded?.l2capPsm)
+        assertEquals(QrTransportMode.BLUETOOTH, decoded?.qrTransportMode)
+        assertEquals("BtToken123456789", decoded?.sessionAuthToken)
+    }
 }
+
 
 

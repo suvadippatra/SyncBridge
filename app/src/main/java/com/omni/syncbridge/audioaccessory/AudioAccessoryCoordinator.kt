@@ -57,23 +57,7 @@ class AudioAccessoryCoordinator(
                     if (isConnected) {
                         connectAccessory(normalized)
                     } else {
-                        reconnectJobs.remove(normalized)?.cancel()
-                        activeAdapters[normalized]?.disconnect()
-                        _uiState.update { state ->
-                            val prev = state.liveStatesByMac[normalized] ?: return@update state
-                            state.copy(
-                                liveStatesByMac = state.liveStatesByMac + (normalized to prev.copy(
-                                    connectionState = AudioAccessoryConnectionState.DISCONNECTED,
-                                    battery = BatteryTelemetry.Unknown,
-                                    capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
-                                    isVendorControlSupported = false,
-                                    vendorUnsupportedNotice = null,
-                                    isFitTestRunning = false,
-                                    isFindBudsActive = false,
-                                    statusNotice = "Disconnected"
-                                ))
-                            )
-                        }
+                        clearDisconnectedAccessoryState(normalized)
                     }
                 }
             }
@@ -106,6 +90,24 @@ class AudioAccessoryCoordinator(
             launch {
                 detector.candidates.collect { candidates ->
                     _uiState.update { it.copy(detectedCandidates = candidates) }
+                    val candidateByMac = candidates.associateBy { it.macAddress.uppercase() }
+                    settingsStore.savedAudioAccessories.value.forEach { saved ->
+                        val mac = saved.macAddress.uppercase()
+                        val cand = candidateByMac[mac]
+                        val liveConn = _uiState.value.liveStatesByMac[mac]?.connectionState
+                        if (cand != null && !cand.isAudioConnected &&
+                            (liveConn == AudioAccessoryConnectionState.CONNECTED || liveConn == AudioAccessoryConnectionState.CONNECTING)
+                        ) {
+                            scope.launch(Dispatchers.IO) { clearDisconnectedAccessoryState(mac) }
+                        } else if (cand != null && cand.isAudioConnected &&
+                            saved.autoReconnect &&
+                            !userDisconnectedMacs.contains(mac) &&
+                            (liveConn == null || liveConn == AudioAccessoryConnectionState.DISCONNECTED) &&
+                            !activeAdapters.containsKey(mac)
+                        ) {
+                            scope.launch(Dispatchers.IO) { connectAccessory(mac) }
+                        }
+                    }
                 }
             }
             launch {
@@ -381,7 +383,19 @@ class AudioAccessoryCoordinator(
         adapterObserverJobs.remove(mac)?.cancel()
         adapterObserverJobs[mac] = scope.launch {
             var wasConnected = false
-            adapter.state.collect { live ->
+            adapter.state.collect { rawLive ->
+                val live = if (rawLive.connectionState == AudioAccessoryConnectionState.DISCONNECTED) {
+                    rawLive.copy(
+                        battery = BatteryTelemetry.Unknown,
+                        capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                        isVendorControlSupported = false,
+                        vendorUnsupportedNotice = null,
+                        isFitTestRunning = false,
+                        isFindBudsActive = false
+                    )
+                } else {
+                    rawLive
+                }
                 val justDroppedUnexpectedly = wasConnected &&
                     live.connectionState == AudioAccessoryConnectionState.DISCONNECTED &&
                     !userDisconnectedMacs.contains(mac)
@@ -468,6 +482,27 @@ class AudioAccessoryCoordinator(
             }
         } else {
             stopFindMyPhoneAlert()
+        }
+    }
+
+    private suspend fun clearDisconnectedAccessoryState(normalizedMac: String) {
+        reconnectJobs.remove(normalizedMac)?.cancel()
+        adapterObserverJobs.remove(normalizedMac)?.cancel()
+        activeAdapters.remove(normalizedMac)?.let { runCatching { it.disconnect() } }
+        _uiState.update { state ->
+            val prev = state.liveStatesByMac[normalizedMac] ?: return@update state
+            state.copy(
+                liveStatesByMac = state.liveStatesByMac + (normalizedMac to prev.copy(
+                    connectionState = AudioAccessoryConnectionState.DISCONNECTED,
+                    battery = BatteryTelemetry.Unknown,
+                    capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
+                    isVendorControlSupported = false,
+                    vendorUnsupportedNotice = null,
+                    isFitTestRunning = false,
+                    isFindBudsActive = false,
+                    statusNotice = "Disconnected"
+                ))
+            )
         }
     }
 

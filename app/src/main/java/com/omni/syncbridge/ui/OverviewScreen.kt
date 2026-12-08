@@ -133,7 +133,9 @@ fun OverviewScreen(
     onRemoveAudioAccessory: (String) -> Unit = {},
     onEnableQuickDropWebAndFtp: () -> Unit = {},
     onRefreshRemoteApps: () -> Unit = {},
-    onLaunchRemoteApp: (com.omni.syncbridge.RemoteAppEntry) -> Unit = {}
+    onLaunchRemoteApp: (com.omni.syncbridge.RemoteAppEntry) -> Unit = {},
+    isBluetoothDiscoverable: Boolean = true,
+    onRequestBtDiscoverable: () -> Unit = {}
 ) {
     var showAddDeviceSheet by remember { mutableStateOf(false) }
     var showActivityLog by remember { mutableStateOf(false) }
@@ -282,11 +284,64 @@ fun OverviewScreen(
                             detectedAudioCandidates = uiState.audioAccessoryHub.detectedCandidates,
                             isAudioScanning = uiState.audioAccessoryHub.isScanning,
                             onStartAudioScan = onStartAudioAccessoryScan,
-                            onAddAudioAccessory = onAddAudioAccessory
+                            onAddAudioAccessory = onAddAudioAccessory,
+                            connectionStatusNote = uiState.transportHealth.lastWatchdogNote,
+                            isBluetoothDiscoverable = isBluetoothDiscoverable,
+                            onRequestBtDiscoverable = onRequestBtDiscoverable
                         )
                     }
 
                     val health = uiState.transportHealth
+                    if (!showAddDeviceSheet) {
+                        val note = health.lastWatchdogNote
+                        val lowerNote = note.lowercase()
+                        val isFailureNote = connectedPeers.isEmpty() && (
+                            lowerNote.contains("failed") ||
+                                lowerNote.contains("not found") ||
+                                lowerNote.contains("not visible") ||
+                                lowerNote.contains("timed out") ||
+                                lowerNote.contains("no address")
+                            )
+                        val isActiveProgress = uiState.isConnectingPeerId != null
+                        if (isActiveProgress || isFailureNote) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isFailureNote) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("overview_live_connection_status_pill")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (!isFailureNote) {
+                                        androidx.compose.material3.CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                    Text(
+                                        text = note.ifBlank { "Connecting to peer..." },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isFailureNote) {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
                     val showHealOrQueue = health.isAutoHealing || health.pendingWakeCommandCount > 0
                     val showActivityLogButton = uiState.hasConnectedInSession
                     if (showHealOrQueue || showActivityLogButton) {

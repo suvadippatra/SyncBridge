@@ -210,24 +210,33 @@ class WifiDirectQrPairingManager(
                 .setNetworkSpecifier(specifier)
                 .build()
 
+            val notified = java.util.concurrent.atomic.AtomicBoolean(false)
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     runCatching { cm.bindProcessToNetwork(network) }
-                    mainHandler.post { onGroupJoined(targetIp, targetPort) }
+                    if (notified.compareAndSet(false, true)) {
+                        // Allow 450ms for local route + DHCP address assignment on Android 13-15 before dialing TCP
+                        mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 450L)
+                    }
                 }
                 override fun onLost(network: Network) {
                     runCatching { cm.bindProcessToNetwork(null) }
                 }
                 override fun onUnavailable() {
                     runCatching { cm.bindProcessToNetwork(null) }
-                    joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
+                    if (notified.compareAndSet(false, true)) {
+                        joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
+                    }
                 }
             }
             clientWifiDirectCallback = callback
             runCatching {
-                cm.requestNetwork(request, callback, 12_000)
+                // 35s gives the user ample time to tap "Connect" on Android's system Wi-Fi Direct prompt + DHCP
+                cm.requestNetwork(request, callback, 35_000)
             }.onFailure {
-                joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
+                if (notified.compareAndSet(false, true)) {
+                    joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
+                }
             }
         } else {
             joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
@@ -243,15 +252,45 @@ class WifiDirectQrPairingManager(
         onGroupJoined: (String, Int) -> Unit
     ) {
         val sharedTransport = wifiDirectTransport
-        if (sharedTransport != null) {
-            sharedTransport.joinGroupViaP2pConfig(ssid, passphrase) {
-                mainHandler.post { onGroupJoined(targetIp, targetPort) }
+        if (sharedTransport != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            sharedTransport.joinGroupViaP2pConfig(ssid, passphrase) { joined ->
+                if (joined) {
+                    mainHandler.post { onGroupJoined(targetIp, targetPort) }
+                } else {
+                    // Fallback direct WifiP2pManager.connect attempt before dialing
+                    val manager = wifiP2pManager
+                    val channel = p2pChannel ?: manager?.initialize(appContext, Looper.getMainLooper(), null)?.also { p2pChannel = it }
+                    val configAuto = if (manager != null && channel != null) {
+                        runCatching {
+                            WifiP2pConfig.Builder()
+                                .setNetworkName(ssid)
+                                .setPassphrase(passphrase)
+                                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
+                                .build()
+                        }.getOrNull()
+                    } else null
+                    if (manager != null && channel != null && configAuto != null) {
+                        manager.connect(channel, configAuto, object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 900L) }
+                            override fun onFailure(rAuto: Int) { mainHandler.post { onGroupJoined(targetIp, targetPort) } }
+                        })
+                    } else {
+                        mainHandler.post { onGroupJoined(targetIp, targetPort) }
+                    }
+                }
             }
             return
         }
         val manager = wifiP2pManager
         val channel = p2pChannel ?: manager?.initialize(appContext, Looper.getMainLooper(), null)?.also { p2pChannel = it }
         if (manager != null && channel != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val config2g = runCatching {
+                WifiP2pConfig.Builder()
+                    .setNetworkName(ssid)
+                    .setPassphrase(passphrase)
+                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
+                    .build()
+            }.getOrNull()
             val configAuto = runCatching {
                 WifiP2pConfig.Builder()
                     .setNetworkName(ssid)
@@ -259,17 +298,27 @@ class WifiDirectQrPairingManager(
                     .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
                     .build()
             }.getOrNull()
-            if (configAuto != null) {
-                manager.connect(channel, configAuto, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 600L) }
-                    override fun onFailure(rAuto: Int) { mainHandler.post { onGroupJoined(targetIp, targetPort) } }
+            val primaryConfig = config2g ?: configAuto
+            if (primaryConfig != null) {
+                manager.connect(channel, primaryConfig, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 900L) }
+                    override fun onFailure(rPrimary: Int) {
+                        if (config2g != null && configAuto != null) {
+                            manager.connect(channel, configAuto, object : WifiP2pManager.ActionListener {
+                                override fun onSuccess() { mainHandler.postDelayed({ onGroupJoined(targetIp, targetPort) }, 900L) }
+                                override fun onFailure(rAuto: Int) { mainHandler.post { onGroupJoined(targetIp, targetPort) } }
+                            })
+                        } else {
+                            mainHandler.post { onGroupJoined(targetIp, targetPort) }
+                        }
+                    }
                 })
                 return
             }
         } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            runCatching {
-                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-                if (wm != null) {
+            val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+            if (wm != null) {
+                runCatching {
                     @Suppress("DEPRECATION")
                     val wifiConfig = android.net.wifi.WifiConfiguration().apply {
                         SSID = "\"$ssid\""
@@ -286,6 +335,20 @@ class WifiDirectQrPairingManager(
                         wm.reconnect()
                     }
                 }
+                // Wait for Android 8/9 Wi-Fi association + DHCP IP (up to 12s) instead of dialing 0ms later
+                fun pollLegacyAssociation(attempt: Int) {
+                    @Suppress("DEPRECATION")
+                    val info = runCatching { wm.connectionInfo }.getOrNull()
+                    val currentSsid = info?.ssid?.trim('"').orEmpty()
+                    val hasIp = (info?.ipAddress ?: 0) != 0
+                    if ((currentSsid.equals(ssid, ignoreCase = true) && hasIp) || attempt >= 24) {
+                        onGroupJoined(targetIp, targetPort)
+                    } else {
+                        mainHandler.postDelayed({ pollLegacyAssociation(attempt + 1) }, 500L)
+                    }
+                }
+                mainHandler.postDelayed({ pollLegacyAssociation(0) }, 800L)
+                return
             }
         }
         mainHandler.post { onGroupJoined(targetIp, targetPort) }
@@ -298,20 +361,20 @@ class WifiDirectQrPairingManager(
         onComplete: () -> Unit
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val config5G = runCatching {
+            val config2G = runCatching {
                 WifiP2pConfig.Builder()
-                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
                     .build()
             }.getOrNull()
 
-            if (config5G != null) {
-                manager.createGroup(channel, config5G, object : WifiP2pManager.ActionListener {
+            if (config2G != null) {
+                manager.createGroup(channel, config2G, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
                         mainHandler.postDelayed({ onComplete() }, 350L)
                     }
 
                     override fun onFailure(reason: Int) {
-                        Log.d("WifiDirectQrPairing", "createGroup 5GHz failed ($reason) — retrying with GROUP_OWNER_BAND_AUTO")
+                        Log.d("WifiDirectQrPairing", "createGroup 2.4GHz failed ($reason) — retrying with GROUP_OWNER_BAND_AUTO")
                         val configAuto = runCatching {
                             WifiP2pConfig.Builder()
                                 .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)

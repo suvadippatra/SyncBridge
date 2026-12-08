@@ -1,8 +1,13 @@
 package com.omni.syncbridge.ui
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.view.TextureView
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,11 +34,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -100,6 +107,26 @@ fun QrPairingModal(
     }
     var permissionDenied by remember { mutableStateOf(false) }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
+    var isBtDiscoverable by remember {
+        mutableStateOf(readIsBluetoothDiscoverable(context))
+    }
+    var promptedDiscoverableInModal by remember { mutableStateOf(false) }
+    var wifiQrWaitTimedOut by remember(initialTransportMode, isScannerMode) { mutableStateOf(false) }
+
+    val btDiscoverableLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        isBtDiscoverable = result.resultCode > 0 || readIsBluetoothDiscoverable(context)
+    }
+
+    val requestBtDiscoverable: () -> Unit = {
+        runCatching {
+            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+            }
+            btDiscoverableLauncher.launch(intent)
+        }
+    }
 
     val effectivePayload = remember(localPayload, initialTransportMode, selectedRole) {
         val code6 = localPayload.verificationCode6Digit.ifBlank {
@@ -118,6 +145,12 @@ fun QrPairingModal(
             verificationCode6Digit = code6
         )
     }
+
+    val isPreparingWifiQr = !isScannerMode &&
+        initialTransportMode == QrTransportMode.WIFI &&
+        effectivePayload.wifiDirectSsid.isBlank() &&
+        effectivePayload.lanIpv4.isBlank() &&
+        !wifiQrWaitTimedOut
 
     val qrBitmap = remember(effectivePayload) {
         WifiDirectQrPairingManager.generateQrImageBitmap(effectivePayload, sizePx = 512)
@@ -141,8 +174,16 @@ fun QrPairingModal(
             onStopCameraScan()
             if (initialTransportMode == QrTransportMode.WIFI) {
                 onPrepareWifiDirectQrGroup()
+                kotlinx.coroutines.delay(5_000L)
+                wifiQrWaitTimedOut = true
             } else {
                 onPrepareBluetoothQrHost()
+                val currentlyDiscoverable = readIsBluetoothDiscoverable(context)
+                isBtDiscoverable = currentlyDiscoverable
+                if (!currentlyDiscoverable && !promptedDiscoverableInModal) {
+                    promptedDiscoverableInModal = true
+                    requestBtDiscoverable()
+                }
             }
         } else {
             val hasCameraPerm = ContextCompat.checkSelfPermission(
@@ -292,7 +333,11 @@ fun QrPairingModal(
                 if (!isScannerMode) {
                     ShowMinimalQrTabContent(
                         localPayload = effectivePayload,
-                        qrBitmap = qrBitmap
+                        qrBitmap = qrBitmap,
+                        isPreparingWifiQr = isPreparingWifiQr,
+                        isBluetoothMode = initialTransportMode == QrTransportMode.BLUETOOTH,
+                        isBtDiscoverable = isBtDiscoverable,
+                        onRequestBtDiscoverable = requestBtDiscoverable
                     )
                 } else {
                     ScanMinimalQrTabContent(
@@ -327,20 +372,24 @@ fun QrPairingModal(
 @Composable
 private fun ShowMinimalQrTabContent(
     localPayload: ControlPacket.QrPairingPayload,
-    qrBitmap: androidx.compose.ui.graphics.ImageBitmap
+    qrBitmap: androidx.compose.ui.graphics.ImageBitmap,
+    isPreparingWifiQr: Boolean = false,
+    isBluetoothMode: Boolean = false,
+    isBtDiscoverable: Boolean = true,
+    onRequestBtDiscoverable: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Box(
             modifier = Modifier
                 .size(236.dp)
                 .clip(RoundedCornerShape(20.dp))
-                .background(Color.White)
+                .background(if (isPreparingWifiQr) MaterialTheme.colorScheme.surfaceContainerHigh else Color.White)
                 .border(
                     width = 2.dp,
                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.3f),
@@ -350,12 +399,29 @@ private fun ShowMinimalQrTabContent(
                 .testTag("qr_code_bitmap_box"),
             contentAlignment = Alignment.Center
         ) {
-            Image(
-                bitmap = qrBitmap,
-                contentDescription = "QR code for ${localPayload.deviceName}",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
+            if (isPreparingWifiQr) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(32.dp),
+                        strokeWidth = 3.dp
+                    )
+                    Text(
+                        text = "Preparing Wi-Fi QR...",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                Image(
+                    bitmap = qrBitmap,
+                    contentDescription = "QR code for ${localPayload.deviceName}",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
         if (localPayload.verificationCode6Digit.isNotBlank()) {
@@ -393,7 +459,73 @@ private fun ShowMinimalQrTabContent(
                 }
             }
         }
+
+        if (isBluetoothMode) {
+            if (isBtDiscoverable) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.testTag("qr_bt_visible_badge")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Bluetooth Visible",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            } else {
+                FilledTonalButton(
+                    onClick = onRequestBtDiscoverable,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .height(38.dp)
+                        .testTag("qr_bt_make_visible_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bluetooth,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Make Bluetooth Visible",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
     }
+}
+
+private fun readIsBluetoothDiscoverable(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) != PackageManager.PERMISSION_GRANTED
+    ) {
+        return false
+    }
+    return runCatching {
+        val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        mgr?.adapter?.scanMode == BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
+    }.getOrDefault(false)
 }
 
 @Composable
