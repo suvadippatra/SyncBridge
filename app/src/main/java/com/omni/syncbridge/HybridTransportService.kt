@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -102,6 +103,31 @@ class HybridTransportService : Service() {
                 return START_STICKY
             }
 
+            ACTION_TOGGLE_STUDIO_PLAYBACK -> {
+                val audio = router.audioEngine.state.value
+                if (audio.isPlayingLocalMedia || audio.isStreamingRemoteFile) {
+                    val nextAction = if (audio.isPlayingLocalMedia) MediaSyncAction.PAUSE else MediaSyncAction.PLAY
+                    router.audioEngine.dispatchMediaSyncCommand(nextAction)
+                } else {
+                    val isCurrentlyMuted = audio.mutedGroupMemberIds.contains(router.localDeviceId)
+                    router.audioEngine.setGroupMemberMuted(router.localDeviceId, !isCurrentlyMuted)
+                }
+                return START_STICKY
+            }
+
+            ACTION_SYNC_STUDIO_CLOCKS -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { router.audioEngine.syncClocksWithPeers() }
+                }
+                return START_STICKY
+            }
+
+            ACTION_DISMISS_VIDEO_ALERT -> {
+                router.audioEngine.respondToStudioGroupInvite(accept = false)
+                getSystemService(NotificationManager::class.java)?.cancel(STUDIO_VIDEO_NOTIFICATION_ID)
+                return START_STICKY
+            }
+
             ACTION_REQUEST_HIGH_BANDWIDTH -> {
                 router.requestHighBandwidthLink()
                 return START_STICKY
@@ -116,6 +142,48 @@ class HybridTransportService : Service() {
             ACTION_DECLINE_INCOMING_PAIRING -> {
                 router.declineIncomingPairing()
                 getSystemService(NotificationManager::class.java)?.cancel(PAIRING_ALERT_NOTIFICATION_ID)
+                return START_STICKY
+            }
+
+            ACTION_REMOTE_CALL_ANSWER -> {
+                router.telecomBridge.sendCallActionToHost(CallActionType.ANSWER)
+                return START_STICKY
+            }
+
+            ACTION_REMOTE_CALL_DECLINE -> {
+                router.telecomBridge.sendCallActionToHost(CallActionType.REJECT)
+                getSystemService(NotificationManager::class.java)?.cancel(8811)
+                return START_STICKY
+            }
+
+            ACTION_REMOTE_CALL_END -> {
+                router.telecomBridge.sendCallActionToHost(CallActionType.HANGUP)
+                getSystemService(NotificationManager::class.java)?.cancel(8811)
+                return START_STICKY
+            }
+
+            ACTION_REMOTE_CALL_MUTE -> {
+                val isMuted = router.telecomBridge.state.value.isMuted
+                router.telecomBridge.sendCallActionToHost(
+                    if (isMuted) CallActionType.UNMUTE else CallActionType.MUTE
+                )
+                return START_STICKY
+            }
+
+            ACTION_REMOTE_CALL_TOGGLE_HOLD -> {
+                val isOnHold = router.telecomBridge.state.value.isOnHold
+                router.telecomBridge.sendCallActionToHost(
+                    if (isOnHold) CallActionType.UNHOLD else CallActionType.HOLD
+                )
+                return START_STICKY
+            }
+
+            ACTION_REMOTE_CALL_TOGGLE_SPEAKER -> {
+                val isSpeaker = router.telecomBridge.state.value.isSpeakerphoneOn
+                router.telecomBridge.sendCallActionToHost(
+                    cmd = CallActionType.SWITCH_AUDIO_ROUTE,
+                    audioRoute = if (isSpeaker) AudioRouteTarget.EARPIECE else AudioRouteTarget.SPEAKER
+                )
                 return START_STICKY
             }
 
@@ -234,10 +302,13 @@ class HybridTransportService : Service() {
         val shouldShowNotification: Boolean,
         val title: String,
         val body: String,
+        val subText: String,
         val inboxLines: List<String>,
-        val transferPercent: Int?
+        val transferPercent: Int?,
+        val showWifiBoostAction: Boolean
     )
 
+    @OptIn(kotlinx.coroutines.FlowPreview::class)
     private fun observeRouterForNotification() {
         notificationUpdateJob?.cancel()
         notificationUpdateJob = serviceScope.launch {
@@ -256,12 +327,18 @@ class HybridTransportService : Service() {
                 val shouldShowNotification = connectedPeers.isNotEmpty() || health.isBackpackMode || hasSavedAutoReconnect
                 val isTransferring = fileState.isUploading || fileState.isDownloading
                 val transferName = if (isTransferring) fileState.transferLabel else null
-                val transferPct = fileState.transferProgress?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                // Bucket progress and battery into 5% steps so distinctUntilChanged() never spams NotificationManager
+                val transferPct = fileState.transferProgress?.let {
+                    (((it * 100f).toInt().coerceIn(0, 100)) / 5) * 5
+                }
                 val hasActiveWifiPeer = connectedPeers.any {
                     it.activeTransport == TransportType.WIFI_DIRECT ||
                         it.activeTransport == TransportType.HOTSPOT_AP ||
                         it.activeTransport == TransportType.LAN_MDNS
                 }
+                val primaryPeer = connectedPeers.firstOrNull()
+                val primaryBatteryBucket = primaryPeer?.batteryPct?.takeIf { it > 0 }?.let { (it / 5) * 5 }
+                val primaryTempInt = primaryPeer?.tempCelsius?.takeIf { it > 0f }?.toInt()
                 val (title, body) = formatCleanNotificationStatus(
                     peerNames = connectedPeers.map { (it.customAliasName ?: it.deviceName).ifBlank { "Device" } },
                     hasWifiLink = hasActiveWifiPeer,
@@ -270,8 +347,11 @@ class HybridTransportService : Service() {
                     isLowBatterySaver = powerGate.isLowBatteryGated,
                     activeTransferFileName = transferName,
                     activeTransferPercent = transferPct,
-                    isSharingAudio = audioState.hasActiveMediaOrStream
+                    isSharingAudio = audioState.hasActiveMediaOrStream,
+                    primaryBatteryPct = primaryBatteryBucket,
+                    primaryTempCelsius = primaryTempInt
                 )
+                // Omit per-heartbeat rttMs and bucket battery to 5% so distinctUntilChanged() avoids redundant updates
                 val peerLines = connectedPeers.take(4).map { peer ->
                     val name = (peer.customAliasName ?: peer.deviceName).ifBlank { "Device" }
                     val transportLabel = when (peer.activeTransport) {
@@ -281,30 +361,56 @@ class HybridTransportService : Service() {
                         TransportType.BLUETOOTH_RFCOMM -> "Bluetooth"
                         else -> "Direct"
                     }
-                    val battPart = if (peer.batteryPct > 0) " · ${peer.batteryPct}%" else ""
-                    val rttPart = if (peer.rttMs > 0L) " · ${peer.rttMs}ms" else ""
-                    "• $name — $transportLabel$battPart$rttPart"
+                    val battBucket = if (peer.batteryPct > 0) (peer.batteryPct / 5) * 5 else 0
+                    val battPart = if (battBucket > 0) " · ${battBucket}%" else ""
+                    val tempPart = if (peer.tempCelsius > 0f) " · ${peer.tempCelsius.toInt()}°C" else ""
+                    "• $name — $transportLabel$battPart$tempPart"
                 }.toMutableList()
                 if (!fileState.webDropUrl.isNullOrBlank()) {
                     peerLines.add("Quick Drop: ${fileState.webDropUrl}")
+                }
+                val subTextLabel = when {
+                    primaryPeer == null -> if (health.isBackpackMode) "Backpack Standby" else "Bluetooth Standby"
+                    primaryPeer.activeTransport == TransportType.WIFI_DIRECT -> {
+                        val sig = (primaryPeer.wifiSignalPercent / 5) * 5
+                        if (sig > 0) "Wi-Fi Direct · ${sig}%" else "Wi-Fi Direct"
+                    }
+                    primaryPeer.activeTransport == TransportType.HOTSPOT_AP -> {
+                        val sig = (primaryPeer.wifiSignalPercent / 5) * 5
+                        if (sig > 0) "5GHz Hotspot · ${sig}%" else "5GHz Hotspot"
+                    }
+                    primaryPeer.activeTransport == TransportType.LAN_MDNS -> {
+                        val sig = (primaryPeer.wifiSignalPercent / 5) * 5
+                        if (sig > 0) "Wi-Fi LAN · ${sig}%" else "Wi-Fi LAN"
+                    }
+                    primaryPeer.activeTransport == TransportType.BLUETOOTH_RFCOMM -> {
+                        val sig = (primaryPeer.btSignalPercent / 5) * 5
+                        if (sig > 0) "Bluetooth · ${sig}%" else "Bluetooth Standby"
+                    }
+                    else -> "Direct Link"
                 }
                 RichNotificationSnapshot(
                     shouldShowNotification = shouldShowNotification,
                     title = title,
                     body = body,
+                    subText = subTextLabel,
                     inboxLines = peerLines,
-                    transferPercent = if (isTransferring) transferPct else null
+                    transferPercent = if (isTransferring) transferPct else null,
+                    showWifiBoostAction = connectedPeers.isNotEmpty() && !hasActiveWifiPeer && health.bluetoothConnectedCount > 0
                 )
             }
                 .distinctUntilChanged()
+                .debounce(750L)
                 .collect { snap ->
                     val mgr = getSystemService(NotificationManager::class.java)
                     if (snap.shouldShowNotification) {
                         val notification = buildNotification(
                             title = snap.title,
                             statusText = snap.body,
+                            subText = snap.subText,
                             inboxLines = snap.inboxLines,
-                            transferPercent = snap.transferPercent
+                            transferPercent = snap.transferPercent,
+                            showWifiBoostAction = snap.showWifiBoostAction
                         )
                         if (!isInForeground) {
                             startForegroundWithType(notification)
@@ -327,8 +433,9 @@ class HybridTransportService : Service() {
      * Optimizes 6hr+ Backpack Mode battery life while keeping long sessions resilient:
      * - Holds [WifiManager.WIFI_MODE_FULL_LOW_LATENCY] ONLY while audio/video streaming, live
      *   capture, or file transfers are actively running (so idle Backpack standby uses DTIM sleep).
-     * - Holds [PowerManager.PARTIAL_WAKE_LOCK] during active streams/transfers OR Backpack Mode
-     *   and renews it every 2 hours so sessions running 6–12+ hours never expire at 4 hours.
+     * - Holds [PowerManager.PARTIAL_WAKE_LOCK] ONLY during active streams/transfers, active cellular
+     *   calls, or active self-healing (releasing CPU wake lock during idle Backpack standby so the
+     *   SoC enters deep sleep between Bluetooth RFCOMM wakes).
      */
     private fun observeActiveWorkForPowerLocks() {
         powerLockMonitorJob?.cancel()
@@ -336,11 +443,14 @@ class HybridTransportService : Service() {
             combine(
                 router.audioEngine.state,
                 router.fileAndStreamServer.state,
-                router.health
-            ) { audio, files, health ->
+                router.health,
+                router.telecomBridge.state
+            ) { audio, files, health, callState ->
                 val needsLowLatencyWifi = audio.hasActiveMediaOrStream || files.activeTransfers.isNotEmpty()
-                val hasActivePeers = health.bluetoothConnectedCount > 0 || health.tcpConnectedCount > 0
-                val needsCpuWakeLock = needsLowLatencyWifi || health.isBackpackMode || hasActivePeers || health.isAutoHealing
+                val hasActiveCall = callState.activeCall != null &&
+                    callState.activeCall.state != CallSyncState.IDLE &&
+                    callState.activeCall.state != CallSyncState.DISCONNECTED
+                val needsCpuWakeLock = needsLowLatencyWifi || hasActiveCall || health.isAutoHealing
                 needsCpuWakeLock to needsLowLatencyWifi
             }
                 .distinctUntilChanged()
@@ -364,49 +474,93 @@ class HybridTransportService : Service() {
      * in the background, and posts a high-priority `"Tap to open & watch"` alert when an Open
      * video group invite arrives while the user is not watching.
      */
+    private data class StudioNotifSnapshot(
+        val isGroupActive: Boolean,
+        val groupLabel: String,
+        val mediaTitle: String?,
+        val speakerCount: Int,
+        val driftBucketMs: Long,
+        val isPlaying: Boolean,
+        val videoInviteGroupId: String?,
+        val videoInviteGroupName: String,
+        val videoInviteHostName: String,
+        val videoInviteTitle: String
+    )
+
     private fun observeStudioGroupForBackgroundNotifications() {
         studioNotificationJob?.cancel()
         studioNotificationJob = serviceScope.launch {
-            router.audioEngine.state.collect { audio ->
-                val mgr = getSystemService(NotificationManager::class.java) ?: return@collect
-
-                // 1. Open Audio Group Auto-Receiving Notification
-                if (audio.isReceiving && !audio.activeGroupId.isNullOrBlank()) {
+            var lastPostedStudioActive = false
+            router.audioEngine.state
+                .map { audio ->
+                    val isGroupActive = (audio.isReceiving || audio.isCapturing || audio.isPlayingLocalMedia || audio.isStreamingRemoteFile) &&
+                        !audio.activeGroupId.isNullOrBlank()
                     val isMuted = audio.mutedGroupMemberIds.contains(router.localDeviceId)
-                    val groupLabel = audio.groupName.ifBlank { "Studio Audio Group" }
-                    mgr.notify(
-                        STUDIO_MEDIA_NOTIFICATION_ID,
-                        buildStudioAudioNotification(groupLabel, audio.currentMediaTitle, isMuted)
+                    val driftRaw = kotlin.math.abs(audio.lastDriftCorrectionMs)
+                    val driftBucket = (driftRaw / 5L) * 5L
+                    val invite = audio.incomingGroupInvite?.takeIf {
+                        !it.isGroupClosed && it.streamType == StudioStreamType.LOCAL_VIDEO
+                    }
+                    StudioNotifSnapshot(
+                        isGroupActive = isGroupActive,
+                        groupLabel = audio.groupName.ifBlank { "Studio Audio Group" },
+                        mediaTitle = audio.currentMediaTitle,
+                        speakerCount = maxOf(1, audio.joinedGroupMemberIds.size),
+                        driftBucketMs = driftBucket,
+                        isPlaying = audio.isPlayingLocalMedia || (audio.isReceiving && !isMuted) || audio.isCapturing,
+                        videoInviteGroupId = invite?.groupId,
+                        videoInviteGroupName = invite?.groupName?.ifBlank { "Studio Video" }.orEmpty(),
+                        videoInviteHostName = invite?.hostName.orEmpty(),
+                        videoInviteTitle = invite?.mediaTitle ?: "Synchronized Video Stream"
                     )
-                } else {
-                    mgr.cancel(STUDIO_MEDIA_NOTIFICATION_ID)
                 }
+                .distinctUntilChanged()
+                .collect { snap ->
+                    val mgr = getSystemService(NotificationManager::class.java) ?: return@collect
 
-                // 2. Incoming Video Stream Notification ("Tap to open & watch")
-                val invite = audio.incomingGroupInvite
-                if (invite != null &&
-                    !invite.isGroupClosed &&
-                    invite.streamType == StudioStreamType.LOCAL_VIDEO &&
-                    invite.groupId != lastNotifiedVideoGroupId
-                ) {
-                    lastNotifiedVideoGroupId = invite.groupId
-                    mgr.notify(
-                        STUDIO_VIDEO_NOTIFICATION_ID,
-                        buildIncomingVideoNotification(
-                            groupName = invite.groupName.ifBlank { "Studio Video" },
-                            hostName = invite.hostName,
-                            videoTitle = invite.mediaTitle ?: "Synchronized Video Stream"
+                    // 1. Open Audio Group Notification (Broadcast or Receiver)
+                    if (snap.isGroupActive) {
+                        lastPostedStudioActive = true
+                        mgr.notify(
+                            STUDIO_MEDIA_NOTIFICATION_ID,
+                            buildStudioAudioNotification(
+                                groupName = snap.groupLabel,
+                                mediaTitle = snap.mediaTitle,
+                                speakerCount = snap.speakerCount,
+                                driftMs = snap.driftBucketMs,
+                                isPlaying = snap.isPlaying
+                            )
                         )
-                    )
+                    } else if (lastPostedStudioActive) {
+                        lastPostedStudioActive = false
+                        mgr.cancel(STUDIO_MEDIA_NOTIFICATION_ID)
+                    }
+
+                    // 2. Incoming Video Stream Notification ("Tap to open & watch")
+                    if (snap.videoInviteGroupId != null && snap.videoInviteGroupId != lastNotifiedVideoGroupId) {
+                        lastNotifiedVideoGroupId = snap.videoInviteGroupId
+                        mgr.notify(
+                            STUDIO_VIDEO_NOTIFICATION_ID,
+                            buildIncomingVideoNotification(
+                                groupName = snap.videoInviteGroupName,
+                                hostName = snap.videoInviteHostName,
+                                videoTitle = snap.videoInviteTitle
+                            )
+                        )
+                    } else if (snap.videoInviteGroupId == null && lastNotifiedVideoGroupId != null) {
+                        lastNotifiedVideoGroupId = null
+                        mgr.cancel(STUDIO_VIDEO_NOTIFICATION_ID)
+                    }
                 }
-            }
         }
     }
 
     private fun buildStudioAudioNotification(
         groupName: String,
         mediaTitle: String?,
-        isMuted: Boolean
+        speakerCount: Int,
+        driftMs: Long,
+        isPlaying: Boolean
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -417,13 +571,22 @@ class HybridTransportService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val muteIntent = Intent(this, HybridTransportService::class.java).apply {
-            action = ACTION_MUTE_STUDIO_GROUP
+        val playPauseIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_TOGGLE_STUDIO_PLAYBACK
         }
-        val mutePi = PendingIntent.getService(
+        val playPausePi = PendingIntent.getService(
             this,
             11,
-            muteIntent,
+            playPauseIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val syncClocksIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_SYNC_STUDIO_CLOCKS
+        }
+        val syncClocksPi = PendingIntent.getService(
+            this,
+            13,
+            syncClocksIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val leaveIntent = Intent(this, HybridTransportService::class.java).apply {
@@ -436,14 +599,22 @@ class HybridTransportService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val speakerText = if (speakerCount == 1) "1 speaker" else "$speakerCount speakers"
+        val syncSuffix = if (driftMs > 0L) " · ±${driftMs}ms sync" else " · In sync"
+        val collapsedText = mediaTitle?.takeIf { it.isNotBlank() }?.let { "$it · $speakerText" }
+            ?: "$speakerText$syncSuffix"
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
-            .setContentTitle("Playing from $groupName")
-            .setContentText(mediaTitle?.takeIf { it.isNotBlank() } ?: "Live Synchronized Audio Stream")
+            .setColor(0xFF4F46E5.toInt())
+            .setContentTitle(groupName)
+            .setContentText(collapsedText)
+            .setSubText("Studio Audio Group")
             .setContentIntent(contentPi)
             .setOngoing(true)
-            .addAction(0, if (isMuted) "Unmute" else "Mute", mutePi)
-            .addAction(0, "Leave Group", leavePi)
+            .addAction(0, if (isPlaying) "Pause" else "Play", playPausePi)
+            .addAction(0, "Sync Clocks", syncClocksPi)
+            .addAction(0, "Stop", leavePi)
             .build()
     }
 
@@ -498,12 +669,15 @@ class HybridTransportService : Service() {
         val formattedCode = PacketCodec.formatSixDigitCode(session.verificationCode)
         return NotificationCompat.Builder(this, MEDIA_ALERT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
-            .setContentTitle("Connect with ${session.peerDeviceName}?")
-            .setContentText("6-Digit Verification Code: $formattedCode (${session.peerRole.label})")
+            .setColor(0xFF4F46E5.toInt())
+            .setContentTitle("Pair with ${session.peerDeviceName}")
+            .setContentText("PIN: $formattedCode · ${session.peerRole.label}")
+            .setSubText("Device Pairing")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
             .setAutoCancel(true)
             .setContentIntent(contentPi)
-            .addAction(0, "Accept & Connect", acceptPi)
+            .addAction(0, "Accept", acceptPi)
             .addAction(0, "Decline", declinePi)
             .build()
     }
@@ -515,6 +689,7 @@ class HybridTransportService : Service() {
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_STUDIO_VIDEO, true)
         }
         val contentPi = PendingIntent.getActivity(
             this,
@@ -522,13 +697,26 @@ class HybridTransportService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val dismissIntent = Intent(this, HybridTransportService::class.java).apply {
+            action = ACTION_DISMISS_VIDEO_ALERT
+        }
+        val dismissPi = PendingIntent.getService(
+            this,
+            21,
+            dismissIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, MEDIA_ALERT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
-            .setContentTitle("$groupName ($hostName) is streaming video")
-            .setContentText("$videoTitle — Tap to open SyncBridge & watch")
+            .setColor(0xFF4F46E5.toInt())
+            .setContentTitle("$hostName · Video Cast")
+            .setContentText(videoTitle.ifBlank { groupName })
+            .setSubText("Studio Cast")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(contentPi)
+            .addAction(0, "Watch", contentPi)
+            .addAction(0, "Dismiss", dismissPi)
             .build()
     }
 
@@ -660,8 +848,10 @@ class HybridTransportService : Service() {
     private fun buildNotification(
         title: String,
         statusText: String,
+        subText: String = "Bluetooth Standby",
         inboxLines: List<String> = emptyList(),
-        transferPercent: Int? = null
+        transferPercent: Int? = null,
+        showWifiBoostAction: Boolean = false
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -693,14 +883,31 @@ class HybridTransportService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val quickShareIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_QUICK_SHARE, true)
+        }
+        val quickSharePendingIntent = PendingIntent.getActivity(
+            this,
+            3,
+            quickShareIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(statusText)
+            .setSubText(subText)
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
+            .setColor(0xFF4F46E5.toInt())
             .setContentIntent(contentPendingIntent)
             .setOngoing(true)
-            .addAction(0, "Wi-Fi Boost", boostPendingIntent)
-            .addAction(0, "Disconnect", stopPendingIntent)
+
+        if (showWifiBoostAction) {
+            builder.addAction(0, "Switch to Wi-Fi", boostPendingIntent)
+        }
+        builder.addAction(0, "Quick Share", quickSharePendingIntent)
+        builder.addAction(0, "Disconnect", stopPendingIntent)
 
         if (transferPercent != null) {
             builder.setProgress(100, transferPercent.coerceIn(0, 100), false)
@@ -727,9 +934,19 @@ class HybridTransportService : Service() {
         const val ACTION_STOP = "com.omni.syncbridge.action.STOP_HYBRID_TRANSPORT"
         const val ACTION_LEAVE_STUDIO_GROUP = "com.omni.syncbridge.action.LEAVE_STUDIO_GROUP"
         const val ACTION_MUTE_STUDIO_GROUP = "com.omni.syncbridge.action.MUTE_STUDIO_GROUP"
+        const val ACTION_TOGGLE_STUDIO_PLAYBACK = "com.omni.syncbridge.action.TOGGLE_STUDIO_PLAYBACK"
+        const val ACTION_SYNC_STUDIO_CLOCKS = "com.omni.syncbridge.action.SYNC_STUDIO_CLOCKS"
+        const val ACTION_DISMISS_VIDEO_ALERT = "com.omni.syncbridge.action.DISMISS_VIDEO_ALERT"
         const val ACTION_REQUEST_HIGH_BANDWIDTH = "com.omni.syncbridge.action.REQUEST_HIGH_BANDWIDTH"
         const val ACTION_ACCEPT_INCOMING_PAIRING = "com.omni.syncbridge.action.ACCEPT_INCOMING_PAIRING"
         const val ACTION_DECLINE_INCOMING_PAIRING = "com.omni.syncbridge.action.DECLINE_INCOMING_PAIRING"
+        const val ACTION_REMOTE_CALL_ANSWER = "com.omni.syncbridge.action.REMOTE_CALL_ANSWER"
+        const val ACTION_REMOTE_CALL_DECLINE = "com.omni.syncbridge.action.REMOTE_CALL_DECLINE"
+        const val ACTION_REMOTE_CALL_END = "com.omni.syncbridge.action.REMOTE_CALL_END"
+        const val ACTION_REMOTE_CALL_MUTE = "com.omni.syncbridge.action.REMOTE_CALL_MUTE"
+        const val ACTION_REMOTE_CALL_TOGGLE_HOLD = "com.omni.syncbridge.action.REMOTE_CALL_TOGGLE_HOLD"
+        const val ACTION_REMOTE_CALL_TOGGLE_SPEAKER = "com.omni.syncbridge.action.REMOTE_CALL_TOGGLE_SPEAKER"
+        const val EXTRA_CALL_ID = "extra_remote_call_id"
 
         const val EXTRA_HUB_MODE = "extra_hub_mode"
         const val EXTRA_BACKPACK_MODE = "extra_backpack_mode"
@@ -749,7 +966,9 @@ class HybridTransportService : Service() {
             isLowBatterySaver: Boolean = false,
             activeTransferFileName: String? = null,
             activeTransferPercent: Int? = null,
-            isSharingAudio: Boolean = false
+            isSharingAudio: Boolean = false,
+            primaryBatteryPct: Int? = null,
+            primaryTempCelsius: Int? = null
         ): Pair<String, String> {
             if (peerNames.isEmpty()) {
                 val standbyBody = when {
@@ -780,13 +999,18 @@ class HybridTransportService : Service() {
 
             val activityLabel = when {
                 isSharingAudio -> "Sharing Audio"
-                isBackpackMode -> "Backpack Mode · Battery Saver"
-                isLowBatterySaver -> "Battery Saver · Active"
+                isBackpackMode -> "Backpack Eco"
+                isLowBatterySaver -> "Battery Saver"
                 else -> "Active"
             }
 
+            val telemetrySuffix = buildString {
+                if (primaryBatteryPct != null && primaryBatteryPct > 0) append(" · ${primaryBatteryPct}%")
+                if (primaryTempCelsius != null && primaryTempCelsius > 0) append(" · ${primaryTempCelsius}°C")
+            }
+
             val body = if (peerNames.size == 1) {
-                "$linkLabel · $activityLabel"
+                "$linkLabel$telemetrySuffix · $activityLabel"
             } else {
                 "${peerNames.take(2).joinToString(", ")} · $activityLabel"
             }

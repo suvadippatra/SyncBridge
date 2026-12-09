@@ -198,11 +198,11 @@ class OmniMediaStoreIndexEngine(
                     val dataPath = (if (dataIdx >= 0) cursor.getString(dataIdx) else null)?.trim().orEmpty()
                     if (dataPath.isBlank()) continue
                     val file = File(dataPath)
-                    if (!file.exists() || file.isDirectory) continue
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else file.length()
+                    if (file.isDirectory || (!file.exists() && size <= 0L)) continue
 
                     val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)?.takeIf { it.isNotBlank() }
                         ?: file.name
-                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else file.length()
                     val modifiedSec = if (dateIdx >= 0) cursor.getLong(dateIdx) else (file.lastModified() / 1000L)
                     val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)?.takeIf { it.isNotBlank() }
                         ?: resolveMimeType(file)
@@ -260,6 +260,181 @@ class OmniMediaStoreIndexEngine(
         }
 
         return entries
+    }
+
+    /**
+     * Queries MediaStore for files and immediate subdirectories inside a specific directory
+     * (e.g., Download, DCIM, Pictures, Documents, Movies, Music, or nested subfolders) so
+     * remote folder browsing never shows an empty folder when Scoped Storage restricts File.listFiles().
+     */
+    @Suppress("DEPRECATION")
+    fun queryDirectoryFallbackEntries(
+        directoryFile: File,
+        rootDir: File,
+        sessionSecret: String = "syncbridge-default-resource-secret",
+        compactForBluetooth: Boolean = false,
+        limit: Int = 350
+    ): List<RemoteFileEntry> {
+        val dirCanon = runCatching { directoryFile.canonicalPath }.getOrDefault(directoryFile.absolutePath).trimEnd('/')
+        val rootCanon = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath).trimEnd('/')
+        val relDir = if (dirCanon == rootCanon) "" else dirCanon.removePrefix("$rootCanon/").trim('/')
+
+        val directFiles = LinkedHashMap<String, RemoteFileEntry>()
+        val discoveredSubdirCounts = LinkedHashMap<String, Int>()
+        val discoveredSubdirModified = LinkedHashMap<String, Long>()
+
+        val filesUri = MediaStore.Files.getContentUri("external")
+        val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            arrayOf(
+                MediaStore.Files.FileColumns._ID,
+                MediaStore.Files.FileColumns.DISPLAY_NAME,
+                MediaStore.Files.FileColumns.DATA,
+                MediaStore.Files.FileColumns.RELATIVE_PATH,
+                MediaStore.Files.FileColumns.SIZE,
+                MediaStore.Files.FileColumns.DATE_MODIFIED,
+                MediaStore.Files.FileColumns.MIME_TYPE
+            )
+        } else {
+            arrayOf(
+                MediaStore.Files.FileColumns._ID,
+                MediaStore.Files.FileColumns.DISPLAY_NAME,
+                MediaStore.Files.FileColumns.DATA,
+                MediaStore.Files.FileColumns.SIZE,
+                MediaStore.Files.FileColumns.DATE_MODIFIED,
+                MediaStore.Files.FileColumns.MIME_TYPE
+            )
+        }
+
+        val selection: String
+        val selectionArgs: Array<String>
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && relDir.isNotEmpty()) {
+            selection = "(${MediaStore.Files.FileColumns.DATA} LIKE ? OR ${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ? OR ${MediaStore.Files.FileColumns.RELATIVE_PATH} = ?)"
+            selectionArgs = arrayOf("$dirCanon/%", "$relDir/%", "$relDir/")
+        } else {
+            selection = "${MediaStore.Files.FileColumns.DATA} LIKE ?"
+            selectionArgs = arrayOf("$dirCanon/%")
+        }
+
+        runCatching {
+            context.contentResolver.query(
+                filesUri,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val dataIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                val relIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Files.FileColumns.RELATIVE_PATH)
+                } else -1
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                val dateIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                val mimeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+
+                while (cursor.moveToNext() && directFiles.size < limit) {
+                    val dataPath = (if (dataIdx >= 0) cursor.getString(dataIdx) else null)?.trim().orEmpty()
+                    val displayName = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)?.trim().orEmpty()
+                    val relPathCol = (if (relIdx >= 0) cursor.getString(relIdx) else null)?.trim()?.replace('\\', '/').orEmpty()
+
+                    val subPathInsideDir: String = when {
+                        dataPath.startsWith("$dirCanon/") ->
+                            dataPath.removePrefix("$dirCanon/").trimStart('/')
+                        relPathCol.isNotEmpty() && displayName.isNotEmpty() -> {
+                            val fullRel = "${relPathCol.trim('/')}/$displayName".trimStart('/')
+                            if (relDir.isEmpty()) fullRel
+                            else if (fullRel.startsWith("$relDir/", ignoreCase = true)) fullRel.substring(relDir.length + 1).trimStart('/')
+                            else ""
+                        }
+                        else -> ""
+                    }
+                    if (subPathInsideDir.isBlank()) continue
+
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                    val modifiedMs = (if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L) * 1000L
+
+                    if ('/' in subPathInsideDir) {
+                        val childFolder = subPathInsideDir.substringBefore('/').trim()
+                        if (childFolder.isNotEmpty() && !childFolder.startsWith(".")) {
+                            discoveredSubdirCounts[childFolder] = (discoveredSubdirCounts[childFolder] ?: 0) + 1
+                            val prevMod = discoveredSubdirModified[childFolder] ?: 0L
+                            if (modifiedMs > prevMod) discoveredSubdirModified[childFolder] = modifiedMs
+                        }
+                    } else {
+                        val fileObj = if (dataPath.isNotBlank()) File(dataPath) else File(directoryFile, subPathInsideDir)
+                        if (fileObj.isDirectory) {
+                            val folderName = fileObj.name
+                            if (folderName.isNotEmpty() && !folderName.startsWith(".")) {
+                                discoveredSubdirCounts[folderName] = (discoveredSubdirCounts[folderName] ?: 0)
+                            }
+                            continue
+                        }
+                        val effectiveSize = if (size > 0L) size else fileObj.length()
+                        if (!fileObj.exists() && effectiveSize <= 0L) continue
+                        val fileName = displayName.ifBlank { fileObj.name }
+                        val relToRoot = if (relDir.isEmpty()) fileName else "$relDir/$fileName"
+                        val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)?.takeIf { it.isNotBlank() }
+                            ?: resolveMimeType(fileObj)
+                        val sealedRes = if (compactForBluetooth) "" else ResourceTokenSealer.sealResource(
+                            sessionSecret = sessionSecret,
+                            kind = ResourceKind.FILE,
+                            targetPathOrUri = relToRoot,
+                            mimeType = mime
+                        )
+                        val sealedThumb = if (!compactForBluetooth && (mime.startsWith("image/") || mime.startsWith("video/"))) {
+                            ResourceTokenSealer.sealResource(
+                                sessionSecret = sessionSecret,
+                                kind = ResourceKind.THUMBNAIL,
+                                targetPathOrUri = relToRoot,
+                                mimeType = "image/webp"
+                            )
+                        } else ""
+
+                        directFiles.putIfAbsent(
+                            relToRoot,
+                            RemoteFileEntry(
+                                name = fileName,
+                                path = relToRoot,
+                                isDirectory = false,
+                                sizeBytes = effectiveSize,
+                                lastModified = if (modifiedMs > 0L) modifiedMs else fileObj.lastModified(),
+                                mimeType = mime,
+                                childCount = 0,
+                                bucketName = directoryFile.name.ifBlank { "Storage" },
+                                sealedResourceToken = sealedRes,
+                                sealedThumbnailToken = sealedThumb
+                            )
+                        )
+                    }
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "queryDirectoryFallbackEntries warning for $dirCanon: ${it.message}")
+        }
+
+        val subdirEntries = discoveredSubdirCounts.entries.map { (folderName, count) ->
+            val relToRoot = if (relDir.isEmpty()) folderName else "$relDir/$folderName"
+            val sealedRes = if (compactForBluetooth) "" else ResourceTokenSealer.sealResource(
+                sessionSecret = sessionSecret,
+                kind = ResourceKind.FILE,
+                targetPathOrUri = relToRoot,
+                mimeType = "inode/directory"
+            )
+            RemoteFileEntry(
+                name = folderName,
+                path = relToRoot,
+                isDirectory = true,
+                sizeBytes = 0L,
+                lastModified = discoveredSubdirModified[folderName] ?: 0L,
+                mimeType = "inode/directory",
+                childCount = count,
+                bucketName = directoryFile.name.ifBlank { "Storage" },
+                sealedResourceToken = sealedRes,
+                sealedThumbnailToken = ""
+            )
+        }.sortedBy { it.name.lowercase() }
+
+        return subdirEntries + directFiles.values
     }
 
     private fun scanBucketFromFilesystem(

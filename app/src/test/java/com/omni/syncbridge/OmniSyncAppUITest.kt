@@ -92,7 +92,7 @@ class OmniSyncAppUITest {
 
         composeRule.onNodeWithTag("guided_tab_bluetooth").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Nearby Receivers (0 found)").assertIsDisplayed()
+        composeRule.onNodeWithText("Available Receivers (0 live)").assertIsDisplayed()
         composeRule.onNodeWithTag("guided_bt_qr_button").assertIsDisplayed()
         composeRule.onNodeWithText("Show Host QR").assertIsDisplayed()
         composeRule.onNodeWithTag("guided_sheet_close_button").performClick()
@@ -189,8 +189,10 @@ class OmniSyncAppUITest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("walkie_talkie_status_banner").assertDoesNotExist()
 
+        composeRule.onNodeWithTag("device_page_chat_media_special_card").assertIsDisplayed()
         composeRule.onNodeWithTag("workspace_subtab_bar").assertIsDisplayed()
         composeRule.onNodeWithTag("workspace_tab_notifs").assertIsDisplayed()
+        composeRule.onNodeWithTag("workspace_tab_chat_hub").assertIsDisplayed()
         composeRule.onNodeWithTag("workspace_tab_calls").assertIsDisplayed()
         composeRule.onNodeWithTag("workspace_tab_sms").assertIsDisplayed()
         composeRule.onNodeWithTag("workspace_tab_files").assertIsDisplayed()

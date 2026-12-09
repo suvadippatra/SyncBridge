@@ -2,6 +2,10 @@ package com.omni.syncbridge
 
 import android.content.Context
 import com.omni.syncbridge.data.ActivityLogCategory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -16,6 +20,7 @@ class TransportPacketCoordinator(
     private val peerMap: ConcurrentHashMap<String, PeerDeviceState>
 ) {
 
+    private val coordinatorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lastCallStatesByKey = ConcurrentHashMap<String, CallSyncState>()
 
     private val deduplicationCache = object : LinkedHashMap<String, Long>(128, 0.75f, true) {
@@ -347,13 +352,36 @@ class TransportPacketCoordinator(
                 if (rawPacket.listing != null) {
                     router.fileAndStreamServer.onBtDirectoryListingReceived(rawPacket.listing)
                 } else {
-                    val listing = router.fileAndStreamServer.buildLocalDirectoryListing(rawPacket.requestPath)
-                    router.sendPacket(ControlPacket.BtFileListPacket(listing = listing), targetDeviceId = peerKey, preferLowPowerBt = true)
+                    coordinatorScope.launch {
+                        val listing = runCatching {
+                            router.fileAndStreamServer.buildLocalDirectoryListing(
+                                rawPath = rawPacket.requestPath,
+                                compactForBluetooth = true
+                            )
+                        }.getOrElse {
+                            RemoteDirectoryListing(
+                                currentPath = rawPacket.requestPath.orEmpty(),
+                                parentPath = null,
+                                freeSpaceBytes = 0L,
+                                totalSpaceBytes = 0L,
+                                entries = emptyList()
+                            )
+                        }
+                        router.sendPacket(
+                            ControlPacket.BtFileListPacket(listing = listing),
+                            targetDeviceId = peerKey.takeIf { peerMap.containsKey(it) },
+                            preferLowPowerBt = true
+                        )
+                    }
                 }
             }
             is ControlPacket.BtSmallFileTransferPacket -> {
                 router.fileAndStreamServer.handleIncomingBtSmallFilePacket(rawPacket) { reply ->
-                    router.sendPacket(reply, targetDeviceId = peerKey, preferLowPowerBt = true)
+                    router.sendPacket(
+                        reply,
+                        targetDeviceId = peerKey.takeIf { peerMap.containsKey(it) },
+                        preferLowPowerBt = true
+                    )
                 }
             }
             is ControlPacket.ModeToggleCommand -> router.backpackManager.applyRemoteModeCommand(rawPacket)
@@ -435,21 +463,33 @@ class TransportPacketCoordinator(
             is ControlPacket.RemoteContactMutationCommand -> router.personalDataSyncManager.handleRemoteContactMutationCommand(rawPacket)
             is ControlPacket.RemoteCallLogDeleteCommand -> router.personalDataSyncManager.handleRemoteCallLogDeleteCommand(rawPacket)
             is ControlPacket.MirroredNotificationPacket -> {
-                val fallbackSource = peerKey.takeUnless {
-                    it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
-                }.orEmpty()
+                val peerRecord = peerMap[peerKey]
+                val fallbackSource = peerRecord?.deviceId?.takeIf { it.isNotBlank() }
+                    ?: peerKey.takeUnless {
+                        it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+                    }.orEmpty()
                 val withSource = if (rawPacket.sourceDeviceId.isBlank()) rawPacket.copy(sourceDeviceId = fallbackSource) else rawPacket
                 effectivePacket = withSource
                 router.notificationFilterManager.onRemoteNotificationReceived(withSource, fallbackSource)
+                val senderName = peerMap[withSource.sourceDeviceId]?.deviceName ?: peerRecord?.deviceName
+                MirroredNotificationPoster.postOrCancel(
+                    context = context.applicationContext,
+                    packet = withSource,
+                    senderDeviceName = senderName
+                )
             }
             is ControlPacket.NotificationActionCommand -> {
                 CallNotificationListener.executeNotificationAction(context.applicationContext, rawPacket)
-                if (rawPacket.dismiss) router.notificationFilterManager.removeLocalNotification(rawPacket.notifKey)
+                if (rawPacket.dismiss) {
+                    router.notificationFilterManager.removeLocalNotification(rawPacket.notifKey)
+                    MirroredNotificationPoster.cancelMirroredNotification(context.applicationContext, rawPacket.notifKey)
+                }
             }
             is ControlPacket.NotificationDismissCommand -> {
                 val action = ControlPacket.NotificationActionCommand(notifKey = rawPacket.notificationKey, dismiss = true)
                 CallNotificationListener.executeNotificationAction(context.applicationContext, action)
                 router.notificationFilterManager.removeLocalNotification(rawPacket.notificationKey)
+                MirroredNotificationPoster.cancelMirroredNotification(context.applicationContext, rawPacket.notificationKey)
             }
             is ControlPacket.StudioMemberMuteCommand -> router.audioEngine.handleIncomingMemberMuteCommand(rawPacket)
             is ControlPacket.StudioGroupUpdatePacket -> router.audioEngine.handleIncomingStudioGroupUpdate(rawPacket)
@@ -506,6 +546,20 @@ class TransportPacketCoordinator(
             }
             is ControlPacket.LaunchRemoteAppCommand -> {
                 router.handleLaunchRemoteAppCommand(rawPacket)
+            }
+            is ControlPacket.DirectChatMessagePacket -> {
+                val cleanPeer = peerKey.takeUnless {
+                    it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+                }.orEmpty().ifBlank { rawPacket.senderDeviceId }
+                val enriched = if (rawPacket.senderDeviceId.isBlank()) rawPacket.copy(senderDeviceId = cleanPeer) else rawPacket
+                effectivePacket = enriched
+            }
+            is ControlPacket.DirectChatDeletePacket -> {
+                val cleanPeer = peerKey.takeUnless {
+                    it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
+                }.orEmpty().ifBlank { rawPacket.senderDeviceId }
+                val enriched = if (rawPacket.senderDeviceId.isBlank()) rawPacket.copy(senderDeviceId = cleanPeer) else rawPacket
+                effectivePacket = enriched
             }
             else -> Unit
         }

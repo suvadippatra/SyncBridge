@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.TabletMac
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -93,11 +92,9 @@ fun InteractiveRoleSelectorCard(
         label = "role_phase"
     )
 
-    ElevatedCard(
+    Surface(
         shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        ),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("step1_choose_mode_card")
@@ -216,9 +213,9 @@ private fun AnimatedRoleShapeBadge(
         MaterialTheme.colorScheme.onSurfaceVariant
     }
     val container = if (isSelected) {
-        MaterialTheme.colorScheme.surface.copy(alpha = 0.82f)
+        MaterialTheme.colorScheme.surfaceContainerLowest
     } else {
-        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
+        MaterialTheme.colorScheme.surfaceContainerHigh
     }
 
     val badgeShape = when (mode) {
@@ -521,14 +518,12 @@ fun HeroDiscoveryAndLinkCard(
         val isLocalTablet = localNode.isTablet || localFormFactor == DeviceFormFactor.TABLET
         val isRemoteTablet = primaryPeer?.isTablet ?: true
 
-        ElevatedCard(
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("local_node_card"),
             shape = RoundedCornerShape(26.dp),
-            colors = CardDefaults.elevatedCardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-            )
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
                 modifier = Modifier

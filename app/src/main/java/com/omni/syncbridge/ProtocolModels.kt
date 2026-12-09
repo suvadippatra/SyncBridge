@@ -116,7 +116,8 @@ enum class AudioEqPreset(val label: String) {
     FLAT("Flat Studio"),
     BASS_BOOST("Bass Boost"),
     CINEMA_DIALOGUE("Cinema Dialogue"),
-    VOCAL_CLARITY("Vocal Clarity")
+    VOCAL_CLARITY("Vocal Clarity"),
+    GAMING("Gaming")
 }
 
 /**
@@ -332,7 +333,9 @@ enum class CallActionType {
     MUTE,
     UNMUTE,
     SWITCH_AUDIO_ROUTE,
-    SEND_DTMF
+    SEND_DTMF,
+    SWAP_CALL,
+    MERGE_CONFERENCE
 }
 
 @Serializable
@@ -528,7 +531,13 @@ sealed interface ControlPacket {
         val isOnHold: Boolean = false,
         val callDurationSec: Int = 0,
         val isHostDefaultDialer: Boolean = true,
-        val simSlotIndex: Int = -1
+        val simSlotIndex: Int = -1,
+        val canSwap: Boolean = false,
+        val canMerge: Boolean = false,
+        val isConference: Boolean = false,
+        val secondaryCallNumber: String? = null,
+        val secondaryCallName: String? = null,
+        val isRemoteMirroredCall: Boolean = false
     ) : ControlPacket
 
     @Serializable
@@ -1064,6 +1073,33 @@ sealed interface ControlPacket {
         val appLabel: String = "",
         val preferVirtualDisplay: Boolean = true,
         val requestId: String = "app-${System.nanoTime()}"
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("direct_chat_message")
+    data class DirectChatMessagePacket(
+        val messageId: String,
+        val senderDeviceId: String,
+        val senderName: String,
+        val targetDeviceId: String = "",
+        val timestampMs: Long = System.currentTimeMillis(),
+        val kind: String = "TEXT",
+        val textBody: String = "",
+        val fileName: String = "",
+        val mimeType: String = "",
+        val fileSizeBytes: Long = 0L,
+        val voiceDurationMs: Long = 0L,
+        val remotePath: String = "",
+        val downloadUrl: String = "",
+        val forwardedFromDeviceName: String = ""
+    ) : ControlPacket
+
+    @Serializable
+    @SerialName("direct_chat_delete")
+    data class DirectChatDeletePacket(
+        val messageId: String,
+        val senderDeviceId: String,
+        val targetDeviceId: String = ""
     ) : ControlPacket
 }
 

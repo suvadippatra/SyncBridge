@@ -275,6 +275,52 @@ class RemoteFileAndStreamServerTest {
     }
 
     @Test
+    fun `bluetooth file transfer across two devices with distinct session tokens preserves exact bytes`(): Unit = runBlocking {
+        val originalBytes = ByteArray(72_500) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+        val sourceFile = File(tempRoot, "cross_device_photo.jpg").apply {
+            writeBytes(originalBytes)
+        }
+        val senderServer = RemoteFileAndStreamServer(
+            context = context,
+            storageRootProvider = { tempRoot },
+            sessionTokenProvider = { "device-A-local-token" }
+        )
+        val receiverServer = RemoteFileAndStreamServer(
+            context = context,
+            storageRootProvider = { tempRoot },
+            sessionTokenProvider = { "device-B-completely-different-token" }
+        )
+        try {
+            val captured = mutableListOf<ControlPacket.BtSmallFileTransferPacket>()
+            val sendRes = senderServer.sendSmallFileOverBluetooth(sourceFile, "") { pkt ->
+                if (pkt is ControlPacket.BtSmallFileTransferPacket) captured.add(pkt)
+                true
+            }
+            assertTrue(sendRes.isSuccess)
+            assertTrue(captured.size >= 3)
+
+            captured.forEach { chunk ->
+                receiverServer.handleIncomingBtSmallFilePacket(chunk) { true }
+            }
+            // Wait briefly for receiver's IO coroutine to flush the file
+            var savedPath: String? = null
+            repeat(30) {
+                savedPath = receiverServer.state.value.lastDownloadedFilePath
+                if (savedPath != null) return@repeat
+                kotlinx.coroutines.delay(50L)
+            }
+            assertTrue("Expected receiver to save file", !savedPath.isNullOrBlank())
+            val savedFile = File(savedPath!!)
+            assertTrue(savedFile.exists())
+            assertArrayEquals(originalBytes, savedFile.readBytes())
+            savedFile.delete()
+        } finally {
+            senderServer.destroy()
+            receiverServer.destroy()
+        }
+    }
+
+    @Test
     fun `thumbnail endpoint builds cached webp preview for images and rejects text files`() {
         val sampleImg = File(tempRoot, "preview.png")
         val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)

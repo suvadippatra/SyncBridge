@@ -154,7 +154,8 @@ class VoiceAnnouncementEngine(context: Context) {
     }
 
     /**
-     * Announces an incoming call on a Receiver device (when [enabledOnReceiver] is true)
+     * Announces an incoming call on a Receiver device (when [enabledOnReceiver] is true,
+     * routing directly to the Receiver's connected earphones/headset when attached)
      * or on the Host's connected audio accessories (when [enabledOnHostAccessories] is true
      * and an audio accessory is actively connected to the Host).
      */
@@ -168,10 +169,11 @@ class VoiceAnnouncementEngine(context: Context) {
         enabledOnHostAccessories: Boolean,
         isHostAccessoryConnected: Boolean = isHostAudioAccessoryConnected()
     ): Boolean {
+        val localAccessoryAttached = isHostAudioAccessoryConnected()
         val shouldAnnounce = if (isReceiverDevice) {
-            enabledOnReceiver
+            enabledOnReceiver || localAccessoryAttached
         } else {
-            enabledOnHostAccessories && isHostAccessoryConnected
+            enabledOnHostAccessories && (isHostAccessoryConnected || localAccessoryAttached)
         }
         if (!shouldAnnounce) return false
 

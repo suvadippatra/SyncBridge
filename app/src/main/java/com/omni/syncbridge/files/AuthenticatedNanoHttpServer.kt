@@ -2,6 +2,7 @@ package com.omni.syncbridge.files
 
 import android.content.Context
 import android.content.res.AssetFileDescriptor
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.StatFs
 import android.util.Log
@@ -287,7 +288,7 @@ class AuthenticatedNanoHttpServer(
         val freeBytes = (stat?.availableBytes?.takeIf { it > 0L } ?: targetDir.usableSpace).coerceAtLeast(1024L * 1024L)
         val totalBytes = (stat?.totalBytes?.takeIf { it > 0L } ?: targetDir.totalSpace).coerceAtLeast(freeBytes)
 
-        val children = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+        val directChildren = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
             ?.map { file ->
                 val rel = file.canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
                 val isDir = file.isDirectory
@@ -320,6 +321,30 @@ class AuthenticatedNanoHttpServer(
                     sealedThumbnailToken = sealedThumb
                 )
             }.orEmpty()
+
+        val mediaFallback = mediaStoreEngine.queryDirectoryFallbackEntries(
+            directoryFile = targetDir,
+            rootDir = root,
+            sessionSecret = secret,
+            compactForBluetooth = false,
+            limit = 400
+        )
+
+        val mergedMap = LinkedHashMap<String, RemoteFileEntry>()
+        directChildren.forEach { entry ->
+            mergedMap[entry.path] = entry
+        }
+        mediaFallback.forEach { fallbackEntry ->
+            val existing = mergedMap[fallbackEntry.path]
+            if (existing == null) {
+                mergedMap[fallbackEntry.path] = fallbackEntry
+            } else if (existing.isDirectory && existing.childCount == 0 && fallbackEntry.childCount > 0) {
+                mergedMap[fallbackEntry.path] = existing.copy(childCount = fallbackEntry.childCount)
+            }
+        }
+        val children = mergedMap.values.sortedWith(
+            compareBy<RemoteFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() }
+        )
 
         val curRel = targetDir.relativeToOrSelf(root).path.replace('\\', '/').let { if (it == ".") "" else it }
         val parRel = if (targetDir == root) null else targetDir.parentFile?.canonicalFile?.relativeToOrSelf(root)?.path?.replace('\\', '/')?.let { if (it == ".") "" else it }
@@ -356,12 +381,20 @@ class AuthenticatedNanoHttpServer(
     private fun handleUpload(session: IHTTPSession, rawTargetDir: String?, queryFilename: String?): Response {
         val needsApproval = requireUserApprovalProvider()
         val root = rootProvider().canonicalFile
+        val cleanTargetDir = rawTargetDir?.trim()?.takeUnless { it.isBlank() || it.startsWith("__BUCKET__:") }
         val defaultDestDir = if (needsApproval) {
             File(appContext.getExternalFilesDir("pending_incoming") ?: appContext.filesDir, "incoming").apply { mkdirs() }
-        } else if (rawTargetDir.isNullOrBlank()) {
+        } else if (cleanTargetDir == null) {
             RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).apply { mkdirs() }
         } else {
-            resolveSafeFile(root, rawTargetDir).apply { if (!exists()) mkdirs() }
+            val candidate = runCatching {
+                resolveSafeFile(root, cleanTargetDir).apply { if (!exists()) mkdirs() }
+            }.getOrNull()
+            if (candidate != null && candidate.isDirectory && candidate.canWrite()) {
+                candidate
+            } else {
+                RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).apply { mkdirs() }
+            }
         }
 
         if (!defaultDestDir.isDirectory) {
@@ -447,19 +480,41 @@ class AuthenticatedNanoHttpServer(
         } catch (ioe: IOException) {
             Log.w("AuthNanoHttpServer", "Disk write failed for $safeName: ${ioe.message}")
             if (resumeOffset == 0L) runCatching { outFile.delete() }
-            onInsufficientStorageError(safeName, contentLength.coerceAtLeast(bytesWritten), availableBytes)
+            val msg = ioe.message.orEmpty()
+            val isNoSpace = msg.contains("ENOSPC", ignoreCase = true) ||
+                msg.contains("No space", ignoreCase = true) ||
+                availableBytes < safetyReserveBytes
+            if (isNoSpace) {
+                onInsufficientStorageError(safeName, contentLength.coerceAtLeast(bytesWritten), availableBytes)
+                return newFixedLengthResponse(
+                    Response.Status.INTERNAL_ERROR,
+                    MIME_PLAINTEXT,
+                    "INSUFFICIENT_STORAGE: Write aborted ($msg)"
+                )
+            }
             return newFixedLengthResponse(
                 Response.Status.INTERNAL_ERROR,
                 MIME_PLAINTEXT,
-                "INSUFFICIENT_STORAGE: Write aborted (${ioe.message})"
+                "WRITE_FAILED: $msg"
             )
         }
 
         val totalFinalSize = outFile.length()
         val computedSha256Hex = sha256Digest?.digest()?.joinToString("") { "%02x".format(it) }.orEmpty()
+        val resolvedMime = RemoteFileAndStreamServer.guessMimeType(safeName)
+        if (!needsApproval) {
+            runCatching {
+                MediaScannerConnection.scanFile(
+                    appContext,
+                    arrayOf(outFile.absolutePath),
+                    arrayOf(resolvedMime),
+                    null
+                )
+            }
+        }
         onIncomingFileSaved(
             safeName,
-            RemoteFileAndStreamServer.guessMimeType(safeName),
+            resolvedMime,
             totalFinalSize,
             outFile,
             needsApproval

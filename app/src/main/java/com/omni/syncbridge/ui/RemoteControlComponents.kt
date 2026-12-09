@@ -85,7 +85,7 @@ fun EncryptedEngineBadge(
     Surface(
         modifier = modifier.testTag("encrypted_engine_badge"),
         shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+        color = MaterialTheme.colorScheme.secondaryContainer
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -384,7 +384,7 @@ fun ContinuousRemoteTouchPad(
             }
             Surface(
                 shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                color = MaterialTheme.colorScheme.primaryContainer
             ) {
                 Text(
                     text = "${engineMode.shortBadge} Stream",
@@ -402,8 +402,8 @@ fun ContinuousRemoteTouchPad(
                 .fillMaxWidth()
                 .height(170.dp)
                 .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f))
-                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
                 .onSizeChanged { padSize = it }
                 .testTag("continuous_remote_touch_pad")
                 .pointerInput(Unit) {

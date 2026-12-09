@@ -29,7 +29,15 @@ class AudioCaptureForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            val fromNotification = intent.getBooleanExtra(EXTRA_FROM_NOTIFICATION, false)
             _isCapturing.value = false
+            if (fromNotification) {
+                runCatching {
+                    val audio = com.omni.syncbridge.HybridTransportService.activeRouter?.audioEngine
+                    audio?.stopSystemAudioCapture()
+                    audio?.stopLiveMicCapture()
+                }
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -82,16 +90,40 @@ class AudioCaptureForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(isMicMode: Boolean = false): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun buildNotification(isMicMode: Boolean = false): Notification {
+        val openIntent = Intent(this, com.omni.syncbridge.MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = android.app.PendingIntent.getActivity(
+            this,
+            1002,
+            openIntent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = Intent(this, AudioCaptureForegroundService::class.java).apply {
+            action = ACTION_STOP
+            putExtra(EXTRA_FROM_NOTIFICATION, true)
+        }
+        val stopPi = android.app.PendingIntent.getService(
+            this,
+            1003,
+            stopIntent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(if (isMicMode) "Live Microphone Active" else "Sharing Audio")
             .setContentText(
                 if (isMicMode) "Streaming live voice to connected device"
-                else "Streaming device audio to connected speakers"
+                else "Streaming internal audio to connected speakers"
             )
+            .setSubText(if (isMicMode) "Live Mic" else "Studio Cast")
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
+            .setColor(0xFF4F46E5.toInt())
+            .setContentIntent(contentPi)
             .setOngoing(true)
+            .addAction(0, if (isMicMode) "Stop Live Mic" else "Stop Audio Cast", stopPi)
             .build()
+    }
 
     companion object {
         private const val CHANNEL_ID = "syncbridge_audio_capture"
@@ -99,6 +131,7 @@ class AudioCaptureForegroundService : Service() {
         const val ACTION_START = "com.omni.syncbridge.action.START_AUDIO_CAPTURE"
         const val ACTION_STOP = "com.omni.syncbridge.action.STOP_AUDIO_CAPTURE"
         const val EXTRA_CAPTURE_MODE = "extra_capture_mode"
+        const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"
         const val MODE_MEDIA_PROJECTION = "media_projection"
         const val MODE_MICROPHONE = "microphone"
 

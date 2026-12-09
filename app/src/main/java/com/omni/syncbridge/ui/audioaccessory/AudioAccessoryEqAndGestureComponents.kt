@@ -15,12 +15,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,7 +54,6 @@ fun AudioAccessoryEqualizerCard(
     liveState: AudioAccessoryLiveState,
     onSelectEqPreset: (AccessoryEqPreset) -> Unit,
     onApplyCustom10BandEq: (List<Int>) -> Unit,
-    onToggleSpatialAudio: (Boolean) -> Unit,
     onSetDynamicBass: (Boolean, Int) -> Unit,
     onToggleVolumeEnhancer: (Boolean) -> Unit
 ) {
@@ -71,8 +70,9 @@ fun AudioAccessoryEqualizerCard(
     }
     var show10BandSliders by remember { mutableStateOf(liveState.eqPreset == AccessoryEqPreset.CUSTOM) }
 
-    ElevatedCard(
+    Surface(
         shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("accessory_eq_card")
@@ -190,15 +190,6 @@ fun AudioAccessoryEqualizerCard(
                 }
             }
 
-            if (caps.supportsSpatialAudio) {
-                MinimalToggleRow(
-                    label = "360° Spatial Audio",
-                    checked = liveState.spatialAudioEnabled,
-                    testTag = "accessory_spatial_audio_switch",
-                    onCheckedChange = onToggleSpatialAudio
-                )
-            }
-
             if (caps.supportsDynamicBass) {
                 var draftBassLevel by remember(liveState.macAddress, liveState.dynamicBassLevel) {
                     androidx.compose.runtime.mutableIntStateOf(liveState.dynamicBassLevel)
@@ -280,8 +271,9 @@ fun AudioAccessoryGesturesCard(
         ActionFunction.entries.filter { caps.supportsAnc || it != ActionFunction.ANC_CYCLE }
     }
 
-    ElevatedCard(
+    Surface(
         shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("accessory_gestures_card")

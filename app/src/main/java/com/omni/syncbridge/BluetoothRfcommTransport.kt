@@ -266,7 +266,11 @@ class BluetoothRfcommTransport(
                             rssi = existing?.rssi ?: -65,
                             hasLiveRssi = existing?.hasLiveRssi == true
                         )
-                        if (bondState == BluetoothDevice.BOND_BONDED && manuallySelectedMacs.contains(mac) && !hasMacConnected(mac)) {
+                        if (bondState == BluetoothDevice.BOND_BONDED &&
+                            manuallySelectedMacs.contains(mac) &&
+                            !hasMacConnected(mac) &&
+                            !connectingMacs.contains(mac)
+                        ) {
                             openRfcommSocketsToDevice(device, manualSelection = true)
                         }
                     }
@@ -292,7 +296,7 @@ class BluetoothRfcommTransport(
                             str.equals(CONTROL_UUID.toString(), ignoreCase = true) ||
                                 str.equals(AUDIO_UUID.toString(), ignoreCase = true)
                         } == true
-                        val existing = discoveredMap[device.address]
+                        val existing = discoveredMap[device.address?.uppercase().orEmpty()]
                         upsertDiscoveredBtDevice(
                             device = device,
                             rssi = existing?.rssi ?: -65,
@@ -413,7 +417,7 @@ class BluetoothRfcommTransport(
         registerStateReceiver()
         startStalePeerPruner()
         startAcceptLoops()
-        pruneStaleDiscoveredDevices(maxBleAgeMs = 4_000L, maxClassicAgeMs = 6_000L)
+        pruneStaleDiscoveredDevices()
         refreshPairedDevicesInList()
         if (!hasScanPermission()) return false
         val started = runCatching {
@@ -426,17 +430,20 @@ class BluetoothRfcommTransport(
         return started
     }
 
-    fun stopDiscoveryScan() {
+    fun stopDiscoveryScan(): Boolean {
         isDiscoveryScanLoopActive = false
         classicRediscoveryJob?.cancel()
         classicRediscoveryJob = null
-        val adapter = bluetoothAdapter ?: return
-        if (!hasScanPermission()) return
-        runCatching {
+        val adapter = bluetoothAdapter ?: return false
+        if (!hasScanPermission()) return false
+        return runCatching {
             if (adapter.isDiscovering) {
                 adapter.cancelDiscovery()
+                true
+            } else {
+                false
             }
-        }
+        }.getOrDefault(false)
     }
 
     private fun startStalePeerPruner() {
@@ -451,10 +458,15 @@ class BluetoothRfcommTransport(
 
     private fun startClassicRediscoveryLoop() {
         if (classicRediscoveryJob?.isActive == true) return
+        val startedAtMs = System.currentTimeMillis()
         classicRediscoveryJob = scope.launch {
             while (isActive && isRunning && isDiscoveryScanLoopActive) {
                 kotlinx.coroutines.delay(CLASSIC_REDISCOVERY_INTERVAL_MS)
                 if (!isDiscoveryScanLoopActive || connectingMacs.isNotEmpty()) continue
+                if (System.currentTimeMillis() - startedAtMs >= 45_000L) {
+                    stopDiscoveryScan()
+                    break
+                }
                 val adapter = bluetoothAdapter ?: break
                 if (!adapter.isEnabled || !hasScanPermission()) continue
                 runCatching {
@@ -531,8 +543,8 @@ class BluetoothRfcommTransport(
             return
         }
         manuallySelectedMacs.add(normalizedMac)
-        stopDiscoveryScan()
-        openRfcommSocketsToDevice(device, manualSelection = true)
+        val wasDiscovering = stopDiscoveryScan()
+        openRfcommSocketsToDevice(device, manualSelection = true, wasDiscovering = wasDiscovering)
     }
 
     fun disconnectDevice(macAddress: String) {
@@ -763,7 +775,25 @@ class BluetoothRfcommTransport(
         Thread(r, "BtSocketConnectWatchdog").apply { isDaemon = true }
     }
 
-    private fun openRfcommSocketsToDevice(device: BluetoothDevice, manualSelection: Boolean) {
+    @SuppressLint("DiscouragedPrivateApi")
+    private fun createInsecureRfcommReflectionSocket(
+        device: BluetoothDevice,
+        channel: Int
+    ): BluetoothSocket? {
+        return runCatching {
+            val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+            method.invoke(device, channel) as? BluetoothSocket
+        }.recoverCatching {
+            val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+            method.invoke(device, channel) as? BluetoothSocket
+        }.getOrNull()
+    }
+
+    private fun openRfcommSocketsToDevice(
+        device: BluetoothDevice,
+        manualSelection: Boolean,
+        wasDiscovering: Boolean = false
+    ) {
         val mac = device.address.uppercase()
         if (!manualSelection) return
         if (hasMacConnected(mac, maxIdleMs = 10_000L)) return
@@ -773,140 +803,163 @@ class BluetoothRfcommTransport(
         val initialPeerKey = macToPeerKey[mac] ?: "bt-$mac"
 
         scope.launch {
+            var trackedClassicMac: String? = null
+            var dialTargetHandle: BluetoothDevice? = null
+            var resolvedClassicMac = ""
+            var isBleOnlyRpa = false
+            var knownL2capPsm = 0
             try {
-                stopDiscoveryScan()
-                var connectedCtrlSocket: BluetoothSocket? = null
-                val entry = resolveEntryForMac(mac)
-                val knownL2capPsm = entry?.l2capPsm ?: 0
-                val bleMac = entry?.bleMacAddress?.takeIf { it.isNotBlank() } ?: mac
-                val bleHandle = liveDeviceHandles[bleMac] ?: liveDeviceHandles[mac] ?: device
-                val isBleOnlyRpa = entry?.isBleRpaOnly == true
-
-                // Attempt 0: BLE Insecure L2CAP CoC (Android 10+ <-> Android 10+) using live ScanResult.device handle
-                if (knownL2capPsm > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    connectedCtrlSocket = tryConnectSocketWithTimeout(
-                        createSocket = { bleHandle.createInsecureL2capChannel(knownL2capPsm) },
-                        timeoutMs = 5_000L
-                    )
+                if (wasDiscovering || stopDiscoveryScan()) {
+                    // Only wait for baseband inquiry settlement when discovery was actually active
+                    kotlinx.coroutines.delay(250L)
                 }
 
-                // Resolve a real Classic BR/EDR MAC (required whenever either device is Android 8/9 or L2CAP fails)
-                val peerFriendlyName = entry?.name?.trim()?.takeIf {
-                    it.isNotEmpty() && !it.startsWith("SyncBridge ", ignoreCase = true) && !isRawMacAddress(it)
-                }.orEmpty()
-                val peerDeviceId = entry?.peerDeviceId?.trim().orEmpty()
-                var classicMac = entry?.classicMacAddress?.takeIf { it.isNotBlank() }
-                    ?: if (!isBleOnlyRpa) mac else ""
-                if (classicMac.isBlank()) {
-                    classicMac = findClassicMacForPeer(mac, peerDeviceId, peerFriendlyName).orEmpty()
-                }
+                val connectedCtrlSocket = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                    var sock: BluetoothSocket? = null
+                    val entry = resolveEntryForMac(mac)
+                    knownL2capPsm = entry?.l2capPsm ?: 0
+                    val bleMac = entry?.bleMacAddress?.takeIf { it.isNotBlank() } ?: mac
+                    val bleHandle = liveDeviceHandles[bleMac] ?: liveDeviceHandles[mac] ?: device
+                    isBleOnlyRpa = entry?.isBleRpaOnly == true
 
-                // If we only have a rotating BLE RPA (e.g. Android 8 Host without L2CAP), run a focused
-                // Classic BT inquiry to resolve the Host's real Classic BR/EDR MAC instead of dialing the RPA!
-                if (connectedCtrlSocket == null && classicMac.isBlank() && isBleOnlyRpa && hasScanPermission()) {
-                    registerStateReceiver()
-                    val adapter = bluetoothAdapter
-                    if (adapter != null && adapter.isEnabled) {
-                        runCatching {
-                            if (adapter.isDiscovering) adapter.cancelDiscovery()
-                            adapter.startDiscovery()
-                        }
-                        var waitedMs = 0L
-                        while (waitedMs < ON_DEMAND_CLASSIC_LOOKUP_MS && classicMac.isBlank() && isRunning) {
-                            kotlinx.coroutines.delay(350L)
-                            waitedMs += 350L
-                            val refreshedEntry = resolveEntryForMac(mac)
-                            classicMac = refreshedEntry?.classicMacAddress?.takeIf { it.isNotBlank() }
-                                ?: findClassicMacForPeer(mac, peerDeviceId, peerFriendlyName).orEmpty()
-                        }
-                        runCatching {
-                            if (adapter.isDiscovering) adapter.cancelDiscovery()
-                        }
-                    }
-                }
-
-                // Attempt 1 & 2: Classic BR/EDR RFCOMM (Insecure -> SDP refresh retry -> Secure -> Bond + Retry)
-                var dialTargetHandle: BluetoothDevice? = null
-                if (connectedCtrlSocket == null && classicMac.isNotBlank()) {
-                    val classicHandle = liveDeviceHandles[classicMac]
-                        ?: runCatching { bluetoothAdapter?.getRemoteDevice(classicMac) }.getOrNull()
-                    dialTargetHandle = classicHandle
-                    if (classicHandle != null) {
-                        connectedCtrlSocket = tryConnectSocketWithTimeout(
-                            createSocket = { classicHandle.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID) },
-                            timeoutMs = 5_000L
+                    // Stage 0: BLE Insecure L2CAP CoC (Android 10+ <-> Android 10+) using live ScanResult.device handle
+                    if (knownL2capPsm > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        sock = tryConnectSocketWithTimeout(
+                            createSocket = { bleHandle.createInsecureL2capChannel(knownL2capPsm) },
+                            timeoutMs = 3_500L
                         )
+                    }
 
-                        // Cold-SDP fallback for Android 8/9 OEM Bluetooth stacks whose SDP cache hasn't indexed CONTROL_UUID yet
-                        if (connectedCtrlSocket == null && hasConnectPermission()) {
-                            runCatching { classicHandle.fetchUuidsWithSdp() }
-                            kotlinx.coroutines.delay(1_200L)
-                            connectedCtrlSocket = tryConnectSocketWithTimeout(
-                                createSocket = { classicHandle.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID) },
-                                timeoutMs = 5_000L
-                            )
-                        }
+                    // Resolve a real Classic BR/EDR MAC (required whenever either device is Android 8/9 or L2CAP fails)
+                    val peerFriendlyName = entry?.name?.trim()?.takeIf {
+                        it.isNotEmpty() && !it.startsWith("SyncBridge ", ignoreCase = true) && !isRawMacAddress(it)
+                    }.orEmpty()
+                    val peerDeviceId = entry?.peerDeviceId?.trim().orEmpty()
+                    var classicMac = entry?.classicMacAddress?.takeIf { it.isNotBlank() }
+                        ?: if (!isBleOnlyRpa) mac else ""
+                    if (classicMac.isBlank()) {
+                        classicMac = findClassicMacForPeer(mac, peerDeviceId, peerFriendlyName).orEmpty()
+                    }
 
-                        if (connectedCtrlSocket == null) {
-                            val isBonded = runCatching { classicHandle.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
-                            if (isBonded) {
-                                connectedCtrlSocket = tryConnectSocketWithTimeout(
-                                    createSocket = { classicHandle.createRfcommSocketToServiceRecord(SECURE_CONTROL_UUID) },
-                                    timeoutMs = 5_000L
-                                ) ?: tryConnectSocketWithTimeout(
-                                    createSocket = { classicHandle.createRfcommSocketToServiceRecord(CONTROL_UUID) },
-                                    timeoutMs = 5_000L
-                                )
-                            } else if (runCatching { classicHandle.bondState == BluetoothDevice.BOND_NONE }.getOrDefault(false)) {
-                                runCatching { classicHandle.createBond() }
-                                var waitedMs = 0L
-                                while (waitedMs < 15_000L && runCatching { classicHandle.bondState != BluetoothDevice.BOND_BONDED }.getOrDefault(true)) {
-                                    kotlinx.coroutines.delay(350L)
-                                    waitedMs += 350L
-                                    if (runCatching { classicHandle.bondState == BluetoothDevice.BOND_NONE }.getOrDefault(false) && waitedMs >= 4_500L) {
-                                        break
-                                    }
-                                }
-                                if (runCatching { classicHandle.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)) {
-                                    connectedCtrlSocket = tryConnectSocketWithTimeout(
-                                        createSocket = { classicHandle.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID) },
-                                        timeoutMs = 5_000L
-                                    ) ?: tryConnectSocketWithTimeout(
-                                        createSocket = { classicHandle.createRfcommSocketToServiceRecord(SECURE_CONTROL_UUID) },
-                                        timeoutMs = 5_000L
-                                    )
+                    // If we only have a rotating BLE RPA, run a brief Classic BT lookup to resolve the real BR/EDR MAC
+                    if (sock == null && classicMac.isBlank() && isBleOnlyRpa && hasScanPermission()) {
+                        registerStateReceiver()
+                        val adapter = bluetoothAdapter
+                        if (adapter != null && adapter.isEnabled) {
+                            runCatching {
+                                if (adapter.isDiscovering) adapter.cancelDiscovery()
+                                adapter.startDiscovery()
+                            }
+                            var waitedMs = 0L
+                            val lookupCapMs = minOf(ON_DEMAND_CLASSIC_LOOKUP_MS, 4_000L)
+                            while (waitedMs < lookupCapMs && classicMac.isBlank() && isRunning) {
+                                kotlinx.coroutines.delay(300L)
+                                waitedMs += 300L
+                                val refreshedEntry = resolveEntryForMac(mac)
+                                classicMac = refreshedEntry?.classicMacAddress?.takeIf { it.isNotBlank() }
+                                    ?: findClassicMacForPeer(mac, peerDeviceId, peerFriendlyName).orEmpty()
+                            }
+                            runCatching {
+                                if (adapter.isDiscovering) {
+                                    adapter.cancelDiscovery()
+                                    kotlinx.coroutines.delay(250L)
                                 }
                             }
                         }
                     }
+
+                    resolvedClassicMac = classicMac
+
+                    // Stage 1 -> Stage 2 -> Stage 3: Classic BR/EDR RFCOMM cascade
+                    if (sock == null && classicMac.isNotBlank()) {
+                        if (!classicMac.equals(mac, ignoreCase = true)) {
+                            if (connectingMacs.add(classicMac)) {
+                                trackedClassicMac = classicMac
+                            }
+                        }
+                        val classicHandle = liveDeviceHandles[classicMac]
+                            ?: runCatching { bluetoothAdapter?.getRemoteDevice(classicMac) }.getOrNull()
+                        dialTargetHandle = classicHandle
+                        if (classicHandle != null) {
+                            // Stage 1: Insecure RFCOMM SDP lookup
+                            sock = tryConnectSocketWithTimeout(
+                                createSocket = { classicHandle.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID) },
+                                timeoutMs = 3_500L
+                            )
+
+                            // Cold-SDP refresh retry for OEM Bluetooth stacks whose SDP cache hasn't indexed CONTROL_UUID
+                            if (sock == null && hasConnectPermission()) {
+                                runCatching { classicHandle.fetchUuidsWithSdp() }
+                                kotlinx.coroutines.delay(850L)
+                                sock = tryConnectSocketWithTimeout(
+                                    createSocket = { classicHandle.createInsecureRfcommSocketToServiceRecord(CONTROL_UUID) },
+                                    timeoutMs = 3_000L
+                                )
+                            }
+
+                            // Stage 2: Secure RFCOMM SDP lookup (for bonded peers)
+                            val bondState = runCatching { classicHandle.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+                            if (sock == null && bondState == BluetoothDevice.BOND_BONDED) {
+                                sock = tryConnectSocketWithTimeout(
+                                    createSocket = { classicHandle.createRfcommSocketToServiceRecord(SECURE_CONTROL_UUID) },
+                                    timeoutMs = 3_000L
+                                ) ?: tryConnectSocketWithTimeout(
+                                    createSocket = { classicHandle.createRfcommSocketToServiceRecord(CONTROL_UUID) },
+                                    timeoutMs = 2_500L
+                                )
+                            }
+
+                            // Stage 3: RFCOMM reflection channel fallback (bypasses buggy OEM SDP tables on MIUI/Realme/Samsung)
+                            if (sock == null) {
+                                for (rfcommChannel in 1..3) {
+                                    if (!isRunning) break
+                                    sock = tryConnectSocketWithTimeout(
+                                        createSocket = { createInsecureRfcommReflectionSocket(classicHandle, rfcommChannel) },
+                                        timeoutMs = 1_800L
+                                    )
+                                    if (sock != null) break
+                                }
+                            }
+
+                            // Auto-bonding fallback: if all unbonded RFCOMM stages failed, request OS pairing so
+                            // ACTION_BOND_STATE_CHANGED automatically resumes RFCOMM connect once bonded.
+                            if (sock == null && bondState == BluetoothDevice.BOND_NONE && hasConnectPermission()) {
+                                val initiated = runCatching { classicHandle.createBond() }.getOrDefault(false)
+                                if (initiated) {
+                                    Log.d(TAG, "Initiated Bluetooth bonding for unbonded peer $classicMac")
+                                }
+                            }
+                        }
+                    }
+                    sock
                 }
 
                 val ctrlSocket = connectedCtrlSocket
                 if (ctrlSocket != null && ctrlSocket.isConnected) {
-                    val connectedMac = ctrlSocket.remoteDevice?.address?.uppercase() ?: classicMac.ifBlank { mac }
+                    val connectedMac = ctrlSocket.remoteDevice?.address?.uppercase() ?: resolvedClassicMac.ifBlank { mac }
                     updateDeviceConnectionStatus(mac, BtConnectionStatus.CONNECTED)
                     if (!connectedMac.equals(mac, ignoreCase = true)) {
                         updateDeviceConnectionStatus(connectedMac, BtConnectionStatus.CONNECTED)
                     }
                     handleControlSocket(ctrlSocket, fallbackKey = initialPeerKey, isInitiator = true)
                 } else {
-                    Log.d(TAG, "BT Control connect failed for $mac (classicMac=$classicMac, psm=$knownL2capPsm)")
-                    if (!hasMacConnected(mac) && (classicMac.isBlank() || !hasMacConnected(classicMac))) {
+                    Log.d(TAG, "BT Control connect failed or timed out for $mac (classicMac=$resolvedClassicMac, psm=$knownL2capPsm)")
+                    if (!hasMacConnected(mac) && (resolvedClassicMac.isBlank() || !hasMacConnected(resolvedClassicMac))) {
                         updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
-                        val reason = if (classicMac.isBlank() && isBleOnlyRpa && knownL2capPsm == 0) {
+                        val reason = if (resolvedClassicMac.isBlank() && isBleOnlyRpa && knownL2capPsm == 0) {
                             "Host not visible over Classic Bluetooth — tap 'Make Visible' on Host and retry"
                         } else {
-                            "Bluetooth connection failed — ensure SyncBridge is open and visible on peer"
+                            "Bluetooth connection timed out — ensure SyncBridge is open and visible on peer"
                         }
                         onSocketConnectFailed(mac, reason)
                     }
                 }
 
                 val resolvedPeerKey = macToPeerKey[mac]
-                    ?: (if (classicMac.isNotBlank()) macToPeerKey[classicMac] else null)
+                    ?: (if (resolvedClassicMac.isNotBlank()) macToPeerKey[resolvedClassicMac] else null)
                     ?: initialPeerKey
                 val audioHandle = dialTargetHandle
-                val hasActiveCtrl = hasMacConnected(mac) || (classicMac.isNotBlank() && hasMacConnected(classicMac))
+                val hasActiveCtrl = hasMacConnected(mac) || (resolvedClassicMac.isNotBlank() && hasMacConnected(resolvedClassicMac))
                 if (hasActiveCtrl && audioHandle != null && !audioSockets.containsKey(resolvedPeerKey)) {
                     runCatching {
                         val audioSocket = tryConnectSocketWithTimeout(
@@ -925,6 +978,10 @@ class BluetoothRfcommTransport(
                 }
             } finally {
                 connectingMacs.remove(mac)
+                trackedClassicMac?.let { connectingMacs.remove(it) }
+                if (!hasMacConnected(mac) && (resolvedClassicMac.isBlank() || !hasMacConnected(resolvedClassicMac))) {
+                    updateDeviceConnectionStatus(mac, BtConnectionStatus.DISCONNECTED)
+                }
             }
         }
     }
@@ -1296,12 +1353,16 @@ class BluetoothRfcommTransport(
             discoveredMap.remove(matchingBleDuplicateEntry.key)
         }
 
-        // On live Classic phone/tablet hits without confirmed SDP UUID, request SDP UUIDs (throttled)
+        // Only query SDP UUIDs when Classic BT inquiry is idle (calling fetchUuidsWithSdp during active
+        // inquiry stalls or aborts discovery on Android 12-15 stacks)
         if (isClassicDiscoveryHit && !hasUuid && iconType != BtDeviceClassIcon.AUDIO && hasConnectPermission()) {
-            val lastFetch = lastSdpFetchMsByMac[mac] ?: 0L
-            if (nowMs - lastFetch > 25_000L) {
-                lastSdpFetchMsByMac[mac] = nowMs
-                runCatching { device.fetchUuidsWithSdp() }
+            val isDiscovering = runCatching { bluetoothAdapter?.isDiscovering == true }.getOrDefault(false)
+            if (!isDiscovering) {
+                val lastFetch = lastSdpFetchMsByMac[mac] ?: 0L
+                if (nowMs - lastFetch > 25_000L) {
+                    lastSdpFetchMsByMac[mac] = nowMs
+                    runCatching { device.fetchUuidsWithSdp() }
+                }
             }
         }
 

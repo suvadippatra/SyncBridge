@@ -29,10 +29,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.media3.exoplayer.ExoPlayer
 import com.omni.syncbridge.*
+import com.omni.syncbridge.data.DeviceChatFilter
+import com.omni.syncbridge.data.DeviceChatHubUiState
+import com.omni.syncbridge.data.DeviceChatItem
 import com.omni.syncbridge.data.NotificationFilterMode
 import com.omni.syncbridge.files.MediaBucketFilter
 import com.omni.syncbridge.transport.NetworkTelemetryDashboardState
 import com.omni.syncbridge.ui.comms.CommsWorkspaceMode
+import com.omni.syncbridge.ui.comms.DeviceChatAndMediaHubView
+import com.omni.syncbridge.ui.comms.DevicePageChatAndMediaHubSpecialCard
 import com.omni.syncbridge.ui.components.RechartsConnectionDashboardCard
 import com.omni.syncbridge.ui.onboarding.PreConnectScope
 import java.text.SimpleDateFormat
@@ -113,20 +118,38 @@ fun DeviceWorkspaceScreen(
     isPeerSecurityVerified: Boolean = false,
     onOpenSecurityVerification: () -> Unit = {},
     onOpenRemoteScreenDialog: () -> Unit = {},
-    onOpenPxsDesktopStudio: () -> Unit = {},
     onSendRemoteInputJson: (String) -> Unit = {},
     onSendDtmf: (Char) -> Unit = {},
     onRequestHostStorageAccess: () -> Unit = onRefreshDirectory,
+    dismissedFilesStorageNotice: Boolean = false,
+    onDismissFilesStorageNotice: () -> Unit = {},
     showDeviceLatencyTelemetry: Boolean = false,
     networkTelemetry: NetworkTelemetryDashboardState = NetworkTelemetryDashboardState(),
     activeSpeakingSmsMessageId: Long? = null,
     onSpeakSmsMessage: (messageId: Long, senderDisplayName: String, body: String) -> Unit = { _, _, _ -> },
-    onStopSpeakingSms: () -> Unit = {}
+    onStopSpeakingSms: () -> Unit = {},
+    chatHubState: DeviceChatHubUiState = DeviceChatHubUiState(),
+    onSelectChatFilter: (DeviceChatFilter) -> Unit = {},
+    onReadClipboardForChat: () -> String = { "" },
+    onCopyChatText: (String) -> Unit = {},
+    onSendChatText: (String) -> Unit = {},
+    onSendChatMediaUris: (List<android.net.Uri>) -> Unit = {},
+    onStartChatVoiceRecording: () -> Unit = {},
+    onStopChatVoiceRecording: (Boolean) -> Unit = {},
+    onPlayOrPauseChatAudio: (DeviceChatItem) -> Unit = {},
+    onSaveChatItemToDownloads: (DeviceChatItem) -> Unit = {},
+    onOpenChatForwardSheet: (DeviceChatItem) -> Unit = {},
+    onDeleteChatItem: (String) -> Unit = {},
+    onDismissChatStatusBanner: () -> Unit = {},
+    onPulseConnectionNow: () -> Unit = {}
 ) {
-    // 0 = Notifications, 1 = Calls, 2 = SMS, 3 = Files
+    // 0 = Notifications (+ Special Chat & Media Hub Card), 1 = Calls, 2 = SMS, 3 = Files, 4 = Chat & Hub
     var selectedSubTab by remember { mutableIntStateOf(0) }
     var showDeviceSettings by remember { mutableStateOf(false) }
     var showInlineLatencyChart by remember { mutableStateOf(false) }
+    val peerChatMessages = remember(chatHubState.threadsByPeerId, peerId) {
+        chatHubState.itemsForPeer(peerId, DeviceChatFilter.ALL)
+    }
 
     val effectivePeerLatencyMs = remember(peer?.rttMs, networkTelemetry.currentLatencyMs) {
         val peerRtt = peer?.rttMs?.toInt() ?: 0
@@ -188,10 +211,6 @@ fun DeviceWorkspaceScreen(
             PersistentDeviceTopHeader(
                 displayName = displayName,
                 peer = peer,
-                savedPeer = savedPeer,
-                hasSimCard = hasSimCard,
-                peerSdkVersion = peerSdkVersion,
-                isHotspotActive = hotspotState.isActive || hotspotState.isClientBoundToRemoteHotspot || peer?.isHotspotOrProxySharingActive == true || peer?.activeTransport == TransportType.HOTSPOT_AP,
                 showBackButton = showBackButton || showDeviceSettings,
                 showDeviceSettings = showDeviceSettings,
                 onBackClick = {
@@ -201,27 +220,20 @@ fun DeviceWorkspaceScreen(
                         onBack()
                     }
                 },
-                onQuickToggleHotspot = { onEscalateHotspot(hotspotState.activeBand) },
                 onToggleSettingsClick = { showDeviceSettings = !showDeviceSettings },
                 peerId = peerId,
                 walkieTalkieState = walkieTalkieState,
-                onToggleWalkieTalkie = onToggleWalkieTalkie,
-                isPeerSecurityVerified = isPeerSecurityVerified,
-                onOpenSecurityVerification = onOpenSecurityVerification,
-                onOpenRemoteScreenDialog = onOpenRemoteScreenDialog,
-                onOpenPxsDesktopStudio = onOpenPxsDesktopStudio,
-                showDeviceLatencyTelemetry = showDeviceLatencyTelemetry,
-                effectiveLatencyMs = effectivePeerLatencyMs
+                onToggleWalkieTalkie = onToggleWalkieTalkie
             )
         },
         bottomBar = {
             if (!showDeviceSettings) {
                 NavigationBar(
                     modifier = Modifier
-                        .navigationBarsPadding()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                         .testTag("workspace_subtab_bar"),
                     windowInsets = WindowInsets(0, 0, 0, 0),
-                    tonalElevation = 4.dp
+                    tonalElevation = 3.dp
                 ) {
                     NavigationBarItem(
                         selected = selectedSubTab == 0,
@@ -237,8 +249,26 @@ fun DeviceWorkspaceScreen(
                                 Icon(Icons.Default.Notifications, contentDescription = "Notifications")
                             }
                         },
-                        label = { Text("Notifications", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+                        label = { Text("Alerts", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
                         modifier = Modifier.testTag("workspace_tab_notifs")
+                    )
+
+                    NavigationBarItem(
+                        selected = selectedSubTab == 4,
+                        onClick = { selectedSubTab = 4 },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (peerChatMessages.isNotEmpty()) {
+                                        Badge { Text("${peerChatMessages.size}") }
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.Forum, contentDescription = "Chat & Media Hub")
+                            }
+                        },
+                        label = { Text("Chat & Hub", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+                        modifier = Modifier.testTag("workspace_tab_chat_hub")
                     )
 
                     // Smart Detect (Answer 2): Hide Calls & SMS tabs completely when peer has no SIM card!
@@ -258,7 +288,7 @@ fun DeviceWorkspaceScreen(
                             onClick = { selectedSubTab = 2 },
                             icon = { Icon(Icons.Default.Sms, contentDescription = "SMS") },
                             label = {
-                                Text("SMS & OTP", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                Text("SMS", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             },
                             modifier = Modifier.testTag("workspace_tab_sms")
                         )
@@ -311,108 +341,155 @@ fun DeviceWorkspaceScreen(
                 )
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    if (showDeviceLatencyTelemetry && peer != null) {
-                        DeviceLatencyTelemetryStrip(
-                            telemetry = peerScopedTelemetry,
-                            expanded = showInlineLatencyChart,
-                            onToggleExpand = { showInlineLatencyChart = !showInlineLatencyChart },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                     ) {
+                        // Strictly NEVER use inner 2-column split inside DeviceWorkspaceScreen (prevents 3-column layout on tablets!)
                         when (selectedSubTab) {
-                    0 -> GatheredDeviceNotificationsView(
-                        notifications = mirroredNotifications,
-                        hostFilterMode = hostFilterMode,
-                        onDismiss = onDismissNotification,
-                        onReply = onReplyNotification,
-                        onClearAll = onClearAllNotifications,
-                        onOpenSettingsForNotifApps = onOpenSettingsForNotifApps
-                    )
-                    1 -> CommsHubScreen(
-                        callState = callState,
-                        personalData = personalData,
-                        peerName = displayName,
-                        isExpanded = isExpanded,
-                        workspaceMode = CommsWorkspaceMode.CALLS_ONLY,
-                        dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
-                        onDismissCapabilityNotice = onDismissCommsNotice,
-                        onDialNumber = onDialNumber,
-                        onSendSms = onSendSms,
-                        onSelectSmsThread = onSelectSmsThread,
-                        onSyncContacts = onSyncContacts,
-                        onSyncCallHistory = onSyncCallHistory,
-                        onSyncSmsThreads = onSyncSmsThreads,
-                        onLoadOlderPage = onLoadOlderCommsPage,
-                        onCopyOtp = onCopyOtp,
-                        onMutateContact = onMutateContact,
-                        onDeleteCallLog = onDeleteCallLog,
-                        simSlotLabels = simSlotLabels,
-                        selectedSimSlotIndex = selectedSimSlotIndex,
-                        onSelectSimSlotIndex = onSelectSimSlotIndex,
-                        onSendDtmf = onSendDtmf,
-                        activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
-                        onSpeakSmsMessage = onSpeakSmsMessage,
-                        onStopSpeakingSms = onStopSpeakingSms,
-                        onSwitchToSmsTab = {
-                            if (hasSimCard) selectedSubTab = 2
-                        }
-                    )
-                    2 -> CommsHubScreen(
-                        callState = callState,
-                        personalData = personalData,
-                        peerName = displayName,
-                        isExpanded = isExpanded,
-                        workspaceMode = CommsWorkspaceMode.SMS_ONLY,
-                        dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
-                        onDismissCapabilityNotice = onDismissCommsNotice,
-                        onDialNumber = onDialNumber,
-                        onSendSms = onSendSms,
-                        onSelectSmsThread = onSelectSmsThread,
-                        onSyncContacts = onSyncContacts,
-                        onSyncCallHistory = onSyncCallHistory,
-                        onSyncSmsThreads = onSyncSmsThreads,
-                        onLoadOlderPage = onLoadOlderCommsPage,
-                        onCopyOtp = onCopyOtp,
-                        onMutateContact = onMutateContact,
-                        onDeleteCallLog = onDeleteCallLog,
-                        simSlotLabels = simSlotLabels,
-                        selectedSimSlotIndex = selectedSimSlotIndex,
-                        onSelectSimSlotIndex = onSelectSimSlotIndex,
-                        onSendDtmf = onSendDtmf,
-                        activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
-                        onSpeakSmsMessage = onSpeakSmsMessage,
-                        onStopSpeakingSms = onStopSpeakingSms
-                    )
-                    3 -> FileExplorerScreen(
-                        fileState = fileState,
-                        peers = if (peer != null) listOf(peer) else peers,
-                        isExpanded = isExpanded,
-                        exoPlayer = exoPlayer,
-                        playbackProgressFraction = playbackProgressFraction,
-                        onRefreshDirectory = onRefreshDirectory,
-                        onOpenDirectory = onOpenDirectory,
-                        onNavigateUp = onNavigateUp,
-                        onSelectBucketFilter = onSelectBucketFilter,
-                        onPlayStreamEntry = onPlayStreamEntry,
-                        onCloseStreamEntry = onCloseStreamEntry,
-                        onDownloadEntry = onDownloadEntry,
-                        onRequestUploadFile = onRequestUploadFile,
-                        onTriggerTransportElevation = onTriggerTransportElevation,
-                        onGoToDevicesTab = onBack,
-                        onCastEntryToStudio = onCastEntryToStudio,
-                        onToggleRequireFileAcceptConfirmation = onToggleRequireFileAcceptConfirmation,
-                        onApproveIncomingTransfer = onApproveIncomingTransfer,
-                        onCancelOrRemoveTransfer = onCancelOrRemoveTransfer,
-                        onClearCompletedTransfers = onClearCompletedTransfers,
-                        onRequestHostStorageAccess = onRequestHostStorageAccess
-                    )
+                            0 -> GatheredDeviceNotificationsView(
+                                notifications = mirroredNotifications,
+                                hostFilterMode = hostFilterMode,
+                                onDismiss = onDismissNotification,
+                                onReply = onReplyNotification,
+                                onClearAll = onClearAllNotifications,
+                                onOpenSettingsForNotifApps = onOpenSettingsForNotifApps,
+                                topOverviewHeader = {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        DeviceConnectionOverviewCard(
+                                            peerId = peerId,
+                                            peer = peer,
+                                            savedPeer = savedPeer,
+                                            hasSimCard = hasSimCard,
+                                            isHotspotActive = hotspotState.isActive ||
+                                                hotspotState.isClientBoundToRemoteHotspot ||
+                                                peer?.isHotspotOrProxySharingActive == true ||
+                                                peer?.activeTransport == TransportType.HOTSPOT_AP,
+                                            walkieTalkieState = walkieTalkieState,
+                                            onToggleWalkieTalkie = onToggleWalkieTalkie,
+                                            onQuickToggleHotspot = { onEscalateHotspot(hotspotState.activeBand) },
+                                            isPeerSecurityVerified = isPeerSecurityVerified,
+                                            onOpenSecurityVerification = onOpenSecurityVerification,
+                                            onOpenAppFilter = onOpenSettingsForNotifApps,
+                                            telemetry = peerScopedTelemetry,
+                                            showInlineLatencyChart = showInlineLatencyChart,
+                                            onToggleLatencyChart = { showInlineLatencyChart = !showInlineLatencyChart },
+                                            onPulseConnectionNow = onPulseConnectionNow
+                                        )
+                                        DevicePageChatAndMediaHubSpecialCard(
+                                            peerId = peerId,
+                                            peerDisplayName = displayName,
+                                            chatHubState = chatHubState,
+                                            onReadClipboard = onReadClipboardForChat,
+                                            onSendText = onSendChatText,
+                                            onAttachUri = { uri -> onSendChatMediaUris(listOf(uri)) },
+                                            onOpenFullChatHub = { selectedSubTab = 4 },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            )
+                            1 -> CommsHubScreen(
+                                callState = callState,
+                                personalData = personalData,
+                                peerName = displayName,
+                                isExpanded = false,
+                                workspaceMode = CommsWorkspaceMode.CALLS_ONLY,
+                                dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
+                                onDismissCapabilityNotice = onDismissCommsNotice,
+                                onDialNumber = onDialNumber,
+                                onSendSms = onSendSms,
+                                onSelectSmsThread = onSelectSmsThread,
+                                onSyncContacts = onSyncContacts,
+                                onSyncCallHistory = onSyncCallHistory,
+                                onSyncSmsThreads = onSyncSmsThreads,
+                                onLoadOlderPage = onLoadOlderCommsPage,
+                                onCopyOtp = onCopyOtp,
+                                onMutateContact = onMutateContact,
+                                onDeleteCallLog = onDeleteCallLog,
+                                simSlotLabels = simSlotLabels,
+                                selectedSimSlotIndex = selectedSimSlotIndex,
+                                onSelectSimSlotIndex = onSelectSimSlotIndex,
+                                onSendDtmf = onSendDtmf,
+                                activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
+                                onSpeakSmsMessage = onSpeakSmsMessage,
+                                onStopSpeakingSms = onStopSpeakingSms,
+                                onSwitchToSmsTab = {
+                                    if (hasSimCard) selectedSubTab = 2
+                                }
+                            )
+                            2 -> CommsHubScreen(
+                                callState = callState,
+                                personalData = personalData,
+                                peerName = displayName,
+                                isExpanded = false,
+                                workspaceMode = CommsWorkspaceMode.SMS_ONLY,
+                                dismissedCapabilityNotice = dismissedCommsCapabilityNotice,
+                                onDismissCapabilityNotice = onDismissCommsNotice,
+                                onDialNumber = onDialNumber,
+                                onSendSms = onSendSms,
+                                onSelectSmsThread = onSelectSmsThread,
+                                onSyncContacts = onSyncContacts,
+                                onSyncCallHistory = onSyncCallHistory,
+                                onSyncSmsThreads = onSyncSmsThreads,
+                                onLoadOlderPage = onLoadOlderCommsPage,
+                                onCopyOtp = onCopyOtp,
+                                onMutateContact = onMutateContact,
+                                onDeleteCallLog = onDeleteCallLog,
+                                simSlotLabels = simSlotLabels,
+                                selectedSimSlotIndex = selectedSimSlotIndex,
+                                onSelectSimSlotIndex = onSelectSimSlotIndex,
+                                onSendDtmf = onSendDtmf,
+                                activeSpeakingSmsMessageId = activeSpeakingSmsMessageId,
+                                onSpeakSmsMessage = onSpeakSmsMessage,
+                                onStopSpeakingSms = onStopSpeakingSms
+                            )
+                            3 -> FileExplorerScreen(
+                                fileState = fileState,
+                                peers = if (peer != null) listOf(peer) else peers,
+                                isExpanded = false,
+                                exoPlayer = exoPlayer,
+                                playbackProgressFraction = playbackProgressFraction,
+                                onRefreshDirectory = onRefreshDirectory,
+                                onOpenDirectory = onOpenDirectory,
+                                onNavigateUp = onNavigateUp,
+                                onSelectBucketFilter = onSelectBucketFilter,
+                                onPlayStreamEntry = onPlayStreamEntry,
+                                onCloseStreamEntry = onCloseStreamEntry,
+                                onDownloadEntry = onDownloadEntry,
+                                onRequestUploadFile = onRequestUploadFile,
+                                onTriggerTransportElevation = onTriggerTransportElevation,
+                                onGoToDevicesTab = onBack,
+                                onCastEntryToStudio = onCastEntryToStudio,
+                                onToggleRequireFileAcceptConfirmation = onToggleRequireFileAcceptConfirmation,
+                                onApproveIncomingTransfer = onApproveIncomingTransfer,
+                                onCancelOrRemoveTransfer = onCancelOrRemoveTransfer,
+                                onClearCompletedTransfers = onClearCompletedTransfers,
+                                onRequestHostStorageAccess = onRequestHostStorageAccess,
+                                dismissedFilesStorageNotice = dismissedFilesStorageNotice,
+                                onDismissFilesStorageNotice = onDismissFilesStorageNotice
+                            )
+                            4 -> DeviceChatAndMediaHubView(
+                                peerId = peerId,
+                                peerDisplayName = displayName,
+                                chatHubState = chatHubState,
+                                onSelectFilter = onSelectChatFilter,
+                                onReadClipboard = onReadClipboardForChat,
+                                onCopyText = onCopyChatText,
+                                onSendText = onSendChatText,
+                                onAttachUris = onSendChatMediaUris,
+                                onStartVoiceRecording = onStartChatVoiceRecording,
+                                onStopVoiceRecording = onStopChatVoiceRecording,
+                                onTogglePlayVoiceOrAudio = onPlayOrPauseChatAudio,
+                                onSaveToDownloads = onSaveChatItemToDownloads,
+                                onRequestForwardItem = onOpenChatForwardSheet,
+                                onDeleteItem = onDeleteChatItem,
+                                onDismissStatusBanner = onDismissChatStatusBanner
+                            )
                         }
                     }
                 }
@@ -421,42 +498,27 @@ fun DeviceWorkspaceScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PersistentDeviceTopHeader(
     displayName: String,
     peer: PeerDeviceState?,
-    savedPeer: SavedPeerRecord? = null,
-    hasSimCard: Boolean,
-    peerSdkVersion: Int?,
-    isHotspotActive: Boolean = false,
     showBackButton: Boolean,
     showDeviceSettings: Boolean,
     onBackClick: () -> Unit,
-    onQuickToggleHotspot: () -> Unit = {},
     onToggleSettingsClick: () -> Unit,
     peerId: String = "",
     walkieTalkieState: com.omni.syncbridge.audio.WalkieTalkieUiState = com.omni.syncbridge.audio.WalkieTalkieUiState(),
-    onToggleWalkieTalkie: () -> Unit = {},
-    isPeerSecurityVerified: Boolean = false,
-    onOpenSecurityVerification: () -> Unit = {},
-    onOpenRemoteScreenDialog: () -> Unit = {},
-    onOpenPxsDesktopStudio: () -> Unit = {},
-    showDeviceLatencyTelemetry: Boolean = false,
-    effectiveLatencyMs: Int = 0
+    onToggleWalkieTalkie: () -> Unit = {}
 ) {
     val isWalkieActiveHere = walkieTalkieState.isActive &&
         (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
     val isPeerTalkingHere = walkieTalkieState.isPeerTransmitting &&
         (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
-    val activeTransport = peer?.activeTransport ?: TransportType.NONE
-    val isLegacyAndroid8Or9 = peerSdkVersion != null && peerSdkVersion in 24..28
-    val peerRole = peer?.topologyMode ?: savedPeer?.topologyMode ?: if (hasSimCard) TopologyMode.HOST else TopologyMode.RECEIVER
-    val peerRoleLabel = if (peerRole == TopologyMode.RECEIVER) "Receiver" else "Host"
 
     Surface(
-        tonalElevation = 3.dp,
-        shadowElevation = 2.dp,
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("workspace_persistent_header")
@@ -464,215 +526,85 @@ private fun PersistentDeviceTopHeader(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar))
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
         ) {
+            // Strict 1-Line Compact Pixel Top Bar: Back + Device Title + Online Dot + Default Pill + Settings Icon
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                if (showBackButton) {
-                    IconButton(
-                        onClick = onBackClick,
-                        modifier = Modifier.testTag("workspace_back_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back to Devices"
-                        )
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 4.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = if (showDeviceSettings) "$displayName · Settings" else displayName,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (peer?.isDefaultPeer == true) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Text(
-                                    text = "Default",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
+                    if (showBackButton) {
+                        IconButton(
+                            onClick = onBackClick,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("workspace_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back to Devices"
+                            )
                         }
+                    } else {
+                        Spacer(modifier = Modifier.width(8.dp))
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    // Responsive FlowRow: strict zero fake telemetry when offline or before live heartbeat
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        TelemetryBadge(peerRoleLabel)
-
-                        if (peer == null) {
-                            TelemetryBadge("Saved Offline")
-                        } else {
-                            val linkLabel = when (activeTransport) {
-                                TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
-                                TransportType.HOTSPOT_AP -> "Hotspot AP"
-                                TransportType.LAN_MDNS -> if (peer.hasLiveTelemetry) "Wi-Fi ${peer.wifiSignalPercent}%" else "Wi-Fi"
-                                TransportType.BLUETOOTH_RFCOMM -> if (peer.hasLiveTelemetry) "BT ${peer.btSignalPercent}%" else "Bluetooth"
-                                else -> "Connected"
-                            }
-                            TelemetryBadge(linkLabel)
-
-                            if (showDeviceLatencyTelemetry) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.testTag("device_header_latency_badge")
-                                ) {
-                                    Text(
-                                        text = "${effectiveLatencyMs} ms",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-
-                            if (peer.hasLiveTelemetry) {
-                                if (hasSimCard) {
-                                    TelemetryBadge("SIM ${peer.cellularSignalBars}/4")
-                                } else {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
-                                        shape = RoundedCornerShape(6.dp),
-                                        modifier = Modifier.testTag("no_sim_device_badge")
-                                    ) {
-                                        Text(
-                                            text = "Wi-Fi Only",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-
-                                TelemetryBadge("🔋 ${peer.batteryPct}%")
-                                if (peer.tempCelsius > 0f) {
-                                    TelemetryBadge(String.format(Locale.US, "🌡 %.0f°C", peer.tempCelsius))
-                                }
-
-                                EncryptedEngineBadge(capabilities = peer.capabilities)
-                            } else {
-                                EncryptedEngineBadge(capabilities = peer.capabilities)
-                            }
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (peer != null) Color(0xFF22C55E)
+                                else MaterialTheme.colorScheme.outline
+                            )
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (showDeviceSettings) "$displayName · Settings" else displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (peer?.isDefaultPeer == true) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                text = "Default",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
                         }
                     }
                 }
 
                 IconButton(
                     onClick = onToggleSettingsClick,
-                    modifier = Modifier.testTag("workspace_device_settings_button")
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("workspace_device_settings_button")
                 ) {
                     Icon(
                         imageVector = if (showDeviceSettings) Icons.Default.Close else Icons.Default.Settings,
                         contentDescription = "Device Settings",
                         tint = if (showDeviceSettings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-
-            // Second Compact Tool Row: prevents narrow windows / DeX mode from squishing device title vertically
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                IconButton(
-                    onClick = onToggleWalkieTalkie,
-                    modifier = Modifier.testTag("walkie_talkie_toggle_button")
-                ) {
-                    Icon(
-                        imageVector = if (isWalkieActiveHere) Icons.Default.Mic else Icons.Default.RecordVoiceOver,
-                        contentDescription = if (isWalkieActiveHere) "Stop Walkie-Talkie" else "Start Walkie-Talkie",
-                        tint = when {
-                            isWalkieActiveHere -> MaterialTheme.colorScheme.primary
-                            isPeerTalkingHere -> MaterialTheme.colorScheme.tertiary
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-                }
-
-                IconButton(
-                    onClick = onQuickToggleHotspot,
-                    modifier = Modifier.testTag("workspace_top_bar_hotspot_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.WifiTethering,
-                        contentDescription = "Remote Hotspot & Internet Share",
-                        tint = if (isHotspotActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenRemoteScreenDialog,
-                    modifier = Modifier.testTag("workspace_remote_screen_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CastConnected,
-                        contentDescription = "Remote Screen Control",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenPxsDesktopStudio,
-                    modifier = Modifier.testTag("workspace_pxs_desktop_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DesktopWindows,
-                        contentDescription = "PXS Desktop",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenSecurityVerification,
-                    modifier = Modifier.testTag("workspace_verify_security_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.VerifiedUser,
-                        contentDescription = "Verify Safety Number",
-                        tint = if (isPeerSecurityVerified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -695,7 +627,7 @@ private fun PersistentDeviceTopHeader(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
                         .testTag("walkie_talkie_status_banner"),
                     shape = RoundedCornerShape(12.dp)
                 ) {
@@ -745,11 +677,208 @@ private fun PersistentDeviceTopHeader(
     }
 }
 
+/**
+ * Scrollable Connection Overview & Device Details Card shown at the top of the Device Page scroll view.
+ * Combines live device telemetry pills, merged Connection Health & Link Speed, and quick action pills
+ * so the pinned top bar stays strictly 1 compact line.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeviceConnectionOverviewCard(
+    peerId: String,
+    peer: PeerDeviceState?,
+    savedPeer: SavedPeerRecord?,
+    hasSimCard: Boolean,
+    isHotspotActive: Boolean,
+    walkieTalkieState: com.omni.syncbridge.audio.WalkieTalkieUiState,
+    onToggleWalkieTalkie: () -> Unit,
+    onQuickToggleHotspot: () -> Unit,
+    isPeerSecurityVerified: Boolean,
+    onOpenSecurityVerification: () -> Unit,
+    onOpenAppFilter: () -> Unit,
+    telemetry: NetworkTelemetryDashboardState,
+    showInlineLatencyChart: Boolean,
+    onToggleLatencyChart: () -> Unit,
+    onPulseConnectionNow: () -> Unit = {}
+) {
+    val activeTransport = peer?.activeTransport ?: TransportType.NONE
+    val peerRole = peer?.topologyMode ?: savedPeer?.topologyMode ?: if (hasSimCard) TopologyMode.HOST else TopologyMode.RECEIVER
+    val peerRoleLabel = if (peerRole == TopologyMode.RECEIVER) "Receiver" else "Host"
+    val isWalkieActiveHere = walkieTalkieState.isActive &&
+        (walkieTalkieState.activePeerId.isNullOrBlank() || walkieTalkieState.activePeerId == peerId)
+
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("device_connection_overview_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Row 1: Telemetry & Link Status Pills
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                TelemetryBadge(peerRoleLabel)
+
+                if (peer == null) {
+                    TelemetryBadge("Saved Offline")
+                } else {
+                    val linkLabel = when (activeTransport) {
+                        TransportType.WIFI_DIRECT -> "Wi-Fi Direct"
+                        TransportType.HOTSPOT_AP -> "Hotspot AP"
+                        TransportType.LAN_MDNS -> if (peer.hasLiveTelemetry) "Wi-Fi ${peer.wifiSignalPercent}%" else "Wi-Fi"
+                        TransportType.BLUETOOTH_RFCOMM -> if (peer.hasLiveTelemetry) "BT ${peer.btSignalPercent}%" else "Bluetooth"
+                        else -> "Connected"
+                    }
+                    TelemetryBadge(linkLabel)
+
+                    if (peer.hasLiveTelemetry) {
+                        if (hasSimCard) {
+                            TelemetryBadge("SIM ${peer.cellularSignalBars}/4")
+                        } else {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.testTag("no_sim_device_badge")
+                            ) {
+                                Text(
+                                    text = "Wi-Fi Only",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+
+                        TelemetryBadge("🔋 ${peer.batteryPct}%")
+                        if (peer.tempCelsius > 0f) {
+                            TelemetryBadge(String.format(Locale.US, "🌡 %.0f°C", peer.tempCelsius))
+                        }
+                    }
+                    EncryptedEngineBadge(capabilities = peer.capabilities)
+                }
+            }
+
+            // Row 2: Merged Connection Health & Link Speed Strip
+            if (peer != null) {
+                DeviceLatencyTelemetryStrip(
+                    telemetry = telemetry,
+                    expanded = showInlineLatencyChart,
+                    onToggleExpand = onToggleLatencyChart,
+                    onPulseNow = onPulseConnectionNow,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            // Row 3: Quick Action Pills (Walkie-Talkie, Hotspot, Safety Number, App Filter)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OverviewActionPill(
+                    icon = if (isWalkieActiveHere) Icons.Default.Mic else Icons.Default.RecordVoiceOver,
+                    label = if (isWalkieActiveHere) "Walkie Live" else "Walkie-Talkie",
+                    active = isWalkieActiveHere,
+                    onClick = onToggleWalkieTalkie,
+                    testTag = "walkie_talkie_toggle_button"
+                )
+                OverviewActionPill(
+                    icon = Icons.Default.WifiTethering,
+                    label = if (isHotspotActive) "Hotspot On" else "Hotspot",
+                    active = isHotspotActive,
+                    onClick = onQuickToggleHotspot,
+                    testTag = "workspace_top_bar_hotspot_button"
+                )
+                OverviewActionPill(
+                    icon = Icons.Default.VerifiedUser,
+                    label = if (isPeerSecurityVerified) "Verified" else "Safety Number",
+                    active = isPeerSecurityVerified,
+                    onClick = onOpenSecurityVerification,
+                    testTag = "workspace_verify_security_button"
+                )
+                OverviewActionPill(
+                    icon = Icons.Default.FilterList,
+                    label = "App Filter",
+                    active = false,
+                    onClick = onOpenAppFilter,
+                    testTag = "overview_app_filter_button"
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverviewActionPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (active) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (active) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
 @Composable
 private fun TelemetryBadge(text: String) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(6.dp)
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(999.dp)
     ) {
         Text(
             text = text,
@@ -757,7 +886,7 @@ private fun TelemetryBadge(text: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             softWrap = false,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
         )
     }
 }
@@ -767,6 +896,7 @@ private fun DeviceLatencyTelemetryStrip(
     telemetry: NetworkTelemetryDashboardState,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
+    onPulseNow: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val qualityColor = when {
@@ -797,7 +927,7 @@ private fun DeviceLatencyTelemetryStrip(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -831,12 +961,35 @@ private fun DeviceLatencyTelemetryStrip(
                     )
                 }
 
-                Icon(
-                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (expanded) "Hide Chart" else "Show Chart",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onPulseNow)
+                            .testTag("device_overview_pulse_now_button")
+                    ) {
+                        Text(
+                            text = "Pulse",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                    Icon(
+                        imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (expanded) "Hide Chart" else "Show Chart",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
 
@@ -858,7 +1011,8 @@ private fun GatheredDeviceNotificationsView(
     onDismiss: (String) -> Unit,
     onReply: (String, String) -> Unit,
     onClearAll: () -> Unit,
-    onOpenSettingsForNotifApps: () -> Unit
+    onOpenSettingsForNotifApps: () -> Unit,
+    topOverviewHeader: (@Composable () -> Unit)? = null
 ) {
     var replyingKey by remember { mutableStateOf<String?>(null) }
     var replyDraft by remember { mutableStateOf("") }
@@ -889,116 +1043,130 @@ private fun GatheredDeviceNotificationsView(
             .fillMaxSize()
             .testTag("workspace_notifications_view")
     ) {
-        if (notifications.isNotEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                com.omni.syncbridge.ui.components.CompactSearchBar(
-                    query = notifSearchQuery,
-                    onQueryChange = { notifSearchQuery = it },
-                    placeholder = "Search notifications...",
-                    testTag = "notifications_search_input"
-                )
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            contentPadding = PaddingValues(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (topOverviewHeader != null) {
+                item(key = "device_top_overview_header") {
+                    topOverviewHeader()
+                }
+            }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilterChip(
-                        selected = selectedAppFilter == null,
-                        onClick = { selectedAppFilter = null },
-                        label = {
-                            Text(
-                                text = "All (${notifications.size})",
-                                maxLines = 1,
-                                softWrap = false
+            if (notifications.isNotEmpty()) {
+                item(key = "notif_search_and_filter_bar") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        com.omni.syncbridge.ui.components.CompactSearchBar(
+                            query = notifSearchQuery,
+                            onQueryChange = { notifSearchQuery = it },
+                            placeholder = "Search notifications...",
+                            testTag = "notifications_search_input"
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = selectedAppFilter == null,
+                                onClick = { selectedAppFilter = null },
+                                label = {
+                                    Text(
+                                        text = "All (${notifications.size})",
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
+                                modifier = Modifier.testTag("notif_filter_all")
                             )
-                        },
-                        modifier = Modifier.testTag("notif_filter_all")
-                    )
-                    appGroups.forEach { (appLabel, items) ->
-                        FilterChip(
-                            selected = selectedAppFilter == appLabel,
-                            onClick = {
-                                selectedAppFilter = if (selectedAppFilter == appLabel) null else appLabel
-                            },
-                            label = {
-                                Text(
-                                    text = "$appLabel (${items.size})",
-                                    maxLines = 1,
-                                    softWrap = false
+                            appGroups.forEach { (appLabel, items) ->
+                                FilterChip(
+                                    selected = selectedAppFilter == appLabel,
+                                    onClick = {
+                                        selectedAppFilter = if (selectedAppFilter == appLabel) null else appLabel
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "$appLabel (${items.size})",
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
                                 )
                             }
-                        )
+                        }
                     }
                 }
             }
-        }
 
-        if (filteredNotifications.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.NotificationsNone,
-                        contentDescription = null,
-                        modifier = Modifier.size(48.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = if (notifications.isEmpty()) {
-                            "No mirrored notifications from this device"
-                        } else {
-                            "No notifications match your current filter"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "Host Filter Mode: ${hostFilterMode.label}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedButton(
-                        onClick = onOpenSettingsForNotifApps,
-                        modifier = Modifier.testTag("configure_host_notif_apps_button")
+            if (filteredNotifications.isEmpty()) {
+                item(key = "notif_empty_state") {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
                     ) {
-                        Text("Configure App Filter", maxLines = 1, softWrap = false)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.NotificationsNone,
+                                contentDescription = null,
+                                modifier = Modifier.size(40.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = if (notifications.isEmpty()) {
+                                    "No mirrored notifications from this device"
+                                } else {
+                                    "No notifications match your current filter"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Filter Mode: ${hostFilterMode.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FilledTonalButton(
+                                onClick = onOpenSettingsForNotifApps,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.testTag("configure_host_notif_apps_button")
+                            ) {
+                                Text("Configure App Filter", maxLines = 1, softWrap = false)
+                            }
+                        }
                     }
                 }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            } else {
                 items(filteredNotifications, key = { it.notifKey }) { notif ->
                     val formattedTime = remember(notif.timestamp) {
                         timeFormatter.format(Date(notif.timestamp))
                     }
-                    ElevatedCard(
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("mirrored_notif_${notif.notifKey}"),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(
@@ -1013,7 +1181,7 @@ private fun GatheredDeviceNotificationsView(
                                 ) {
                                     Surface(
                                         color = MaterialTheme.colorScheme.secondaryContainer,
-                                        shape = RoundedCornerShape(6.dp)
+                                        shape = RoundedCornerShape(8.dp)
                                     ) {
                                         Text(
                                             text = notif.appName,
@@ -1143,41 +1311,47 @@ private fun GatheredDeviceNotificationsView(
             }
         }
 
-        Surface(
-            tonalElevation = 4.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("notifications_summary_bar")
-        ) {
-            Row(
+        if (notifications.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .testTag("notifications_summary_bar")
             ) {
-                Text(
-                    text = "${filteredNotifications.size} of ${notifications.size} Notifications",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(
-                        onClick = onOpenSettingsForNotifApps,
-                        modifier = Modifier.testTag("summary_configure_notif_apps_button")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${filteredNotifications.size} of ${notifications.size} Notifications",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Text("App Filter", maxLines = 1, softWrap = false)
-                    }
-                    TextButton(
-                        onClick = onClearAll,
-                        enabled = notifications.isNotEmpty(),
-                        modifier = Modifier.testTag("clear_all_notifications_button")
-                    ) {
-                        Icon(Icons.Default.ClearAll, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Clear All", maxLines = 1, softWrap = false)
+                        TextButton(
+                            onClick = onOpenSettingsForNotifApps,
+                            modifier = Modifier.testTag("summary_bar_app_filter_button")
+                        ) {
+                            Text("App Filter", maxLines = 1, softWrap = false)
+                        }
+                        TextButton(
+                            onClick = onClearAll,
+                            modifier = Modifier.testTag("clear_all_notifications_button")
+                        ) {
+                            Icon(Icons.Default.ClearAll, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Clear All", maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
@@ -1246,7 +1420,7 @@ private fun PerDeviceSettingsPage(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
             .padding(16.dp)
             .testTag("per_device_settings_screen"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1261,13 +1435,14 @@ private fun PerDeviceSettingsPage(
             )
         }
 
-        // Connection & Link Mode
-        ElevatedCard(
+        // Connection & Link Mode (Pixel-style rounded surface container)
+        Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
@@ -1366,10 +1541,11 @@ private fun PerDeviceSettingsPage(
             }
         }
 
-        // Remote Hotspot & Internet Sharing
-        ElevatedCard(
+        // Remote Hotspot & Internet Sharing (Pixel-style rounded surface container)
+        Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             var bandMenuExpanded by remember { mutableStateOf(false) }
             var chosenBand by remember(hotspotState.activeBand, supports5Ghz) {
@@ -1380,7 +1556,7 @@ private fun PerDeviceSettingsPage(
             }
 
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
@@ -1478,13 +1654,14 @@ private fun PerDeviceSettingsPage(
             }
         }
 
-        // Feature Controls
-        ElevatedCard(
+        // Feature Controls (Pixel-style rounded surface container)
+        Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
@@ -1563,13 +1740,14 @@ private fun PerDeviceSettingsPage(
             )
         }
 
-        // Device Identity & Actions
-        ElevatedCard(
+        // Device Identity & Actions (Pixel-style rounded surface container)
+        Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(

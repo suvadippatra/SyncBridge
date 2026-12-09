@@ -31,9 +31,8 @@ import com.omni.syncbridge.data.NotificationFilterMode
 import com.omni.syncbridge.ui.components.CompactSearchBar
 
 /**
- * Compact Summary Launcher Card shown on the main Settings page (fixes Screenshot 4):
- * Never dumps the installed app list inline on the main Settings page; instead, opens the
- * dedicated full-screen [NotificationMirroringDedicatedPage].
+ * Compact Summary Launcher Card shown on the main Settings page:
+ * Opens the dedicated full-screen [NotificationMirroringDedicatedPage].
  */
 @Composable
 fun NotificationMirroringSummaryCard(
@@ -45,10 +44,10 @@ fun NotificationMirroringSummaryCard(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(28.dp))
+            .clip(RoundedCornerShape(24.dp))
             .clickable { onOpenDedicatedPage() }
             .testTag("host_notification_filter_card"),
-        shape = RoundedCornerShape(28.dp),
+        shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Row(
@@ -82,7 +81,7 @@ fun NotificationMirroringSummaryCard(
                     Text(
                         text = "Notification Mirroring & App Filter",
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.ExtraBold
+                        fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = when {
@@ -115,7 +114,8 @@ fun NotificationMirroringSummaryCard(
 }
 
 /**
- * Dedicated Full-Screen Page for Notification Mirroring & App Filter (fixes Screenshot 4).
+ * Dedicated Full-Screen Page for Notification Mirroring & App Filter with safe-area top margins,
+ * direct 3-segment mode selector pills, and flat zero-shadow Google Pixel app rows.
  */
 @Composable
 fun NotificationMirroringDedicatedPage(
@@ -147,60 +147,50 @@ fun NotificationMirroringDedicatedPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-            .testTag("notification_mirroring_dedicated_page"),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .testTag("notification_mirroring_dedicated_page")
     ) {
-        // Dedicated Page Header with Back Button
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.testTag("notif_page_back_button")
+        com.omni.syncbridge.ui.components.PixelSafeSubpageHeader(
+            title = if (isHubRole) "App Notification Filter" else "Receiver Notification Filter",
+            onBack = onBack,
+            subtitleBadge = {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back to Settings"
-                    )
-                }
-                Column {
                     Text(
-                        text = if (isHubRole) "Notification Mirroring" else "Receiver Notification Filter",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = if (isHubRole) {
-                            "${allowedPackages.size} Active Apps"
-                        } else {
-                            "Filter incoming Host notifications · ${allowedPackages.size} selected"
-                        },
+                        text = "${allowedPackages.size}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     )
                 }
+            },
+            actions = {
+                IconButton(
+                    onClick = onLoadApps,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("refresh_notif_apps_button")
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh Apps")
+                }
             }
+        )
 
-            IconButton(
-                onClick = onLoadApps,
-                modifier = Modifier.testTag("refresh_notif_apps_button")
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Refresh Apps")
-            }
-        }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
 
         if (isHubRole && !isListenerConnected) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f),
+                color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(20.dp))
@@ -232,14 +222,14 @@ fun NotificationMirroringDedicatedPage(
                     Text(
                         text = "Enable",
                         style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.ExtraBold,
+                        fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
             }
         }
 
-        // Filter Mode Popup Row (3 choices -> Popup Menu) + System Apps Switch
+        // Direct 3-State Mode Selector Pills + System Apps Switch
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -247,37 +237,77 @@ fun NotificationMirroringDedicatedPage(
         ) {
             Column(
                 modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                SettingsPopupMenuRow(
-                    title = "Mirroring Mode",
-                    selectedValue = filterMode,
-                    selectedLabel = filterMode.label,
-                    options = listOf(
-                        NotificationFilterMode.CHOOSE_APPS to "Choose Apps",
-                        NotificationFilterMode.EXCLUDE_FROM_CHOSEN to "Exclude Apps",
-                        NotificationFilterMode.DISABLED to "Paused"
-                    ),
-                    onOptionSelected = onSelectFilterMode,
-                    rowTestTag = "notif_filter_mode_popup",
-                    optionTagPrefix = "notif_filter_mode"
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Include System Apps",
+                        text = "Forward Notifications",
                         style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.SemiBold
                     )
                     Switch(
-                        checked = includeSystemApps,
-                        onCheckedChange = { includeSystemApps = it },
-                        modifier = Modifier.testTag("notif_include_system_apps_chip")
+                        checked = filterMode != NotificationFilterMode.DISABLED,
+                        onCheckedChange = { enabled ->
+                            onSelectFilterMode(
+                                if (enabled) NotificationFilterMode.ALL_APPS else NotificationFilterMode.DISABLED
+                            )
+                        },
+                        modifier = Modifier.testTag("notif_forwarding_master_switch")
                     )
+                }
+
+                if (filterMode != NotificationFilterMode.DISABLED) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("notif_filter_mode_popup"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val modes = listOf(
+                            NotificationFilterMode.ALL_APPS to "All Apps",
+                            NotificationFilterMode.CHOOSE_APPS to "Selected Only",
+                            NotificationFilterMode.EXCLUDE_FROM_CHOSEN to "Hide Selected"
+                        )
+                        modes.forEach { (mode, label) ->
+                            val selected = filterMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectFilterMode(mode) },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("notif_filter_mode_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Include System Apps",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Switch(
+                            checked = includeSystemApps,
+                            onCheckedChange = { includeSystemApps = it },
+                            modifier = Modifier.testTag("notif_include_system_apps_chip")
+                        )
+                    }
                 }
             }
         }
@@ -350,7 +380,7 @@ fun NotificationMirroringDedicatedPage(
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
+                                .clip(RoundedCornerShape(18.dp))
                                 .clickable {
                                     if (filterMode == NotificationFilterMode.EXCLUDE_FROM_CHOSEN) {
                                         onSetAppExcluded(app.packageName, !isChecked)
@@ -359,8 +389,8 @@ fun NotificationMirroringDedicatedPage(
                                     }
                                 }
                                 .testTag("app_filter_row_${app.packageName}"),
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f)
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow
                         ) {
                             Row(
                                 modifier = Modifier
@@ -376,7 +406,7 @@ fun NotificationMirroringDedicatedPage(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(34.dp)
+                                            .size(36.dp)
                                             .clip(CircleShape)
                                             .background(MaterialTheme.colorScheme.primaryContainer),
                                         contentAlignment = Alignment.Center
@@ -421,6 +451,7 @@ fun NotificationMirroringDedicatedPage(
                     }
                 }
             }
+        }
         }
     }
 }

@@ -1,8 +1,12 @@
 package com.omni.syncbridge.ui.comms
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Message
@@ -11,8 +15,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -63,19 +67,13 @@ fun CommsHubScreen(
     selectedSimSlotIndex: Int = -1,
     onSelectSimSlotIndex: (Int) -> Unit = {},
     onSelectCommsSource: (CommsSourceTarget) -> Unit = {},
-    meshState: com.omni.syncbridge.mesh.OfflineMeshUiState = com.omni.syncbridge.mesh.OfflineMeshUiState(),
-    onSendMeshMessage: (String, String) -> Unit = { _, _ -> },
-    onMeshTypingChanged: (Boolean) -> Unit = {},
-    onSendMeshVoiceMarker: (String) -> Unit = {},
-    onPlayMeshVoiceClip: (String) -> Unit = {},
     onSendDtmf: (Char) -> Unit = {},
     activeSpeakingSmsMessageId: Long? = null,
     onSpeakSmsMessage: (messageId: Long, senderDisplayName: String, body: String) -> Unit = { _, _, _ -> },
     onStopSpeakingSms: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val config = LocalConfiguration.current
-    val isTabletLayout = isExpanded || config.smallestScreenWidthDp >= 600
+    val isTabletLayout = isExpanded
 
     var selectedSection by remember(workspaceMode) {
         mutableIntStateOf(if (workspaceMode == CommsWorkspaceMode.SMS_ONLY) 2 else 0)
@@ -90,10 +88,11 @@ fun CommsHubScreen(
     var newMessageRecipient by remember { mutableStateOf("") }
     var smsDraftBody by remember { mutableStateOf("") }
     var otpBannerDismissed by remember(personalData.latestOtp?.code) { mutableStateOf(false) }
+    var localDismissedNotice by remember { mutableStateOf(false) }
     var contactSearchQuery by remember { mutableStateOf("") }
     var expandedCallLogId by remember { mutableStateOf<Long?>(null) }
 
-    // Dual-SIM "Ask Which SIM" popup state (Answer 5)
+    // Dual-SIM "Ask Which SIM" popup state
     var pendingSimPromptDialNumber by remember { mutableStateOf<String?>(null) }
     var pendingSimPromptSms by remember { mutableStateOf<Triple<String, String, Long?>?>(null) }
     val effectiveSimLabels = remember(simSlotLabels) {
@@ -148,7 +147,10 @@ fun CommsHubScreen(
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("comms_source_switcher")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .testTag("comms_source_switcher")
                 ) {
                     Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         val isLocal = activeCommsSource is CommsSourceTarget.ThisDeviceLocalSim
@@ -156,17 +158,37 @@ fun CommsHubScreen(
                             shape = RoundedCornerShape(999.dp),
                             color = if (isLocal) MaterialTheme.colorScheme.primary else Color.Transparent,
                             contentColor = if (isLocal) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f).clickable { onSelectCommsSource(CommsSourceTarget.ThisDeviceLocalSim) }
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onSelectCommsSource(CommsSourceTarget.ThisDeviceLocalSim) }
                         ) {
-                            Text("📱 This Phone", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 6.dp))
+                            Text(
+                                text = "📱 This Phone",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
                         }
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = if (!isLocal) MaterialTheme.colorScheme.primary else Color.Transparent,
                             contentColor = if (!isLocal) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f).clickable { onSelectCommsSource(CommsSourceTarget.RemotePeer("", peerName)) }
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onSelectCommsSource(CommsSourceTarget.RemotePeer("", peerName)) }
                         ) {
-                            Text("🔗 $peerName", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 6.dp))
+                            Text(
+                                text = "🔗 $peerName",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
                         }
                     }
                 }
@@ -177,46 +199,119 @@ fun CommsHubScreen(
                 Surface(
                     color = MaterialTheme.colorScheme.tertiaryContainer,
                     shape = RoundedCornerShape(999.dp),
-                    tonalElevation = 4.dp,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("live_otp_alert_banner")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .testTag("live_otp_alert_banner")
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f).clickable {
-                                onCopyOtp(latestOtp.code)
-                                copyToClipboard(context, "OTP", latestOtp.code)
-                            }.testTag("copy_otp_button")
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    onCopyOtp(latestOtp.code)
+                                    copyToClipboard(context, "OTP", latestOtp.code)
+                                }
+                                .testTag("copy_otp_button")
                         ) {
-                            Icon(Icons.Default.Key, contentDescription = null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(18.dp))
-                            Text("Copy OTP: ${latestOtp.code}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onTertiaryContainer)
-                            Text("· ${latestOtp.sender}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Copy OTP: ${latestOtp.code}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = "· ${latestOtp.sender}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        IconButton(onClick = { otpBannerDismissed = true }, modifier = Modifier.size(28.dp).testTag("dismiss_otp_button")) {
-                            Icon(Icons.Default.Close, contentDescription = "Dismiss OTP", tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(16.dp))
+                        IconButton(
+                            onClick = { otpBannerDismissed = true },
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("dismiss_otp_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss OTP",
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 }
             }
 
-            // Notice Card
-            if (!dismissedCapabilityNotice) {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("comms_capability_notice_card")) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
-                        Icon(Icons.Default.Info, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(18.dp))
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("System Dialer & SMS Stay Default", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                            Text("Answer/end calls, dial, read/send SMS, Caller ID & OTP stay bridged automatically.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                        }
-                        IconButton(onClick = onDismissCapabilityNotice, modifier = Modifier.size(28.dp).testTag("dismiss_comms_capability_notice")) {
-                            Icon(Icons.Default.Close, contentDescription = "Dismiss Notice", tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(16.dp))
+            // Dismissible Notice Pill (never permanent or non-removable!)
+            if (!dismissedCapabilityNotice && !localDismissedNotice) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("comms_capability_notice_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Calls, SMS, Caller ID & OTP stay bridged automatically.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                localDismissedNotice = true
+                                onDismissCapabilityNotice()
+                            },
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("dismiss_comms_capability_notice")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss Notice",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 }
             }
 
-            // Equal-Weight Segmented Navigation Row ([Recents] [Contacts] [Messages])
+            // Clean 3-Segment Navigation Row ([Recents] [Contacts] [Messages] — Mesh sub-tab removed; zero truncation!)
             if (isTabletLayout || activeChatAddress == null || selectedSection != 2) {
                 Row(
                     modifier = Modifier
@@ -226,14 +321,14 @@ fun CommsHubScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.weight(1f)
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(3.dp),
+                                .padding(4.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -267,15 +362,6 @@ fun CommsHubScreen(
                                         .weight(1f)
                                         .testTag("comms_subtab_2")
                                 )
-                                CommsSegmentButton(
-                                    label = "Mesh",
-                                    icon = Icons.Default.Lock,
-                                    selected = selectedSection == 3,
-                                    onClick = { selectedSection = 3 },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("comms_subtab_3")
-                                )
                             }
                         }
                     }
@@ -300,70 +386,201 @@ fun CommsHubScreen(
                 }
             }
 
+            // Compact Dual-SIM Selector Pill Row on Calls / Recents View (only when 2+ SIMs exist)
+            if (selectedSection == 0 && simSlotLabels.size >= 2) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                        .testTag("calls_sim_selector_row"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val simOptions = listOf(
+                        -1 to "Auto SIM",
+                        0 to effectiveSimLabels.getOrElse(0) { "SIM 1" },
+                        1 to effectiveSimLabels.getOrElse(1) { "SIM 2" }
+                    )
+                    simOptions.forEach { (slotIndex, label) ->
+                        val selected = selectedSimSlotIndex == slotIndex
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectSimSlotIndex(slotIndex) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.SimCard,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag(
+                                if (slotIndex == -1) "calls_sim_pill_auto" else "calls_sim_pill_$slotIndex"
+                            )
+                        )
+                    }
+                }
+            }
+
             // Main Content
             if (isTabletLayout) {
-                if (selectedSection == 3) {
-                    OfflineMeshChatView(
-                        meshState = meshState,
-                        onSendMessage = onSendMeshMessage,
-                        onTypingChanged = onMeshTypingChanged,
-                        onSendVoiceNoteMarker = onSendMeshVoiceMarker,
-                        onPlayVoiceClip = onPlayMeshVoiceClip,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    ResizableSplitPane(
-                        initialSplitFraction = 0.42f,
-                        minSplitFraction = 0.26f,
-                        maxSplitFraction = 0.68f,
-                        splitKey = "tablet_comms_split_pane_$selectedSection",
-                        modifier = Modifier.fillMaxSize().testTag("tablet_comms_split_pane"),
-                        leftPane = {
-                            when (selectedSection) {
-                                0 -> RecentsListView(callLogs = personalData.callHistory, hasMore = personalData.hasMoreCallHistory, expandedCallLogId = expandedCallLogId, onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> if (workspaceMode == CommsWorkspaceMode.CALLS_ONLY && onSwitchToSmsTab != null) { onSwitchToSmsTab() } else { selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name ?: t?.contactName; onSelectSmsThread(activeChatThreadId ?: 0L, num) } }, onCopyNumber = { copyToClipboard(context, "Phone Number", it) }, onDeleteCallLog = onDeleteCallLog, onSyncCallHistory = onSyncCallHistory, onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) })
-                                1 -> ContactsListView(contacts = personalData.contacts, hasMore = personalData.hasMoreContacts, peerName = peerName, searchQuery = contactSearchQuery, onSearchQueryChange = { contactSearchQuery = it }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name; onSelectSmsThread(activeChatThreadId ?: 0L, num) }, onMutateContact = onMutateContact, onSyncContacts = onSyncContacts, onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) })
-                                2 -> SmsThreadsListView(smsThreads = personalData.smsThreads, hasMore = personalData.hasMoreSmsThreads, activeChatAddress = activeChatAddress, onSelectThread = { t -> activeChatThreadId = t.threadId; activeChatAddress = t.address; activeChatName = t.contactName; onSelectSmsThread(t.threadId, t.address) }, onSyncSmsThreads = onSyncSmsThreads, onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) })
-                            }
-                        },
-                        rightPane = {
-                            if (selectedSection == 2 && activeChatAddress != null) {
-                                val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
-                                DrillDownSmsChatThreadView(
-                                    address = activeChatAddress!!,
-                                    senderName = activeChatName,
-                                    messages = messages,
-                                    draftBody = smsDraftBody,
-                                    onDraftChange = { smsDraftBody = it },
-                                    onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } },
-                                    onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) },
-                                    onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null },
-                                    showBackButton = false,
-                                    onCopyOtp = onCopyOtp,
-                                    activeSpeakingMessageId = activeSpeakingSmsMessageId,
-                                    onSpeakMessage = onSpeakSmsMessage,
-                                    onStopSpeaking = onStopSpeakingSms
-                                )
-                            } else {
-                                NativeT9DialpadView(
-                                    dialInput = dialInput,
-                                    contacts = personalData.contacts,
-                                    peerName = peerName,
-                                    onDialInputChange = { dialInput = it },
-                                    onCallPressed = { if (dialInput.isNotBlank()) triggerDialWithSimCheck(dialInput) },
-                                    isInCallDtmfMode = isInCallActive,
-                                    onSendDtmf = onSendDtmf,
-                                    simSlotLabels = simSlotLabels,
-                                    selectedSimSlotIndex = selectedSimSlotIndex,
-                                    onSelectSimSlotIndex = onSelectSimSlotIndex
-                                )
-                            }
+                ResizableSplitPane(
+                    initialSplitFraction = 0.44f,
+                    minSplitFraction = 0.28f,
+                    maxSplitFraction = 0.68f,
+                    splitKey = "tablet_comms_split_pane_$selectedSection",
+                    modifier = Modifier.fillMaxSize().testTag("tablet_comms_split_pane"),
+                    leftPane = {
+                        when (selectedSection) {
+                            0 -> RecentsListView(
+                                callLogs = personalData.callHistory,
+                                hasMore = personalData.hasMoreCallHistory,
+                                expandedCallLogId = expandedCallLogId,
+                                onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id },
+                                onCallNumber = { triggerDialWithSimCheck(it) },
+                                onMessageNumber = { num, name ->
+                                    if (workspaceMode == CommsWorkspaceMode.CALLS_ONLY && onSwitchToSmsTab != null) {
+                                        onSwitchToSmsTab()
+                                    } else {
+                                        selectedSection = 2
+                                        val t = personalData.smsThreads.firstOrNull { it.address == num }
+                                        activeChatThreadId = t?.threadId ?: 0L
+                                        activeChatAddress = num
+                                        activeChatName = name ?: t?.contactName
+                                        onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                                    }
+                                },
+                                onCopyNumber = { copyToClipboard(context, "Phone Number", it) },
+                                onDeleteCallLog = onDeleteCallLog,
+                                onSyncCallHistory = onSyncCallHistory,
+                                onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) }
+                            )
+                            1 -> ContactsListView(
+                                contacts = personalData.contacts,
+                                hasMore = personalData.hasMoreContacts,
+                                peerName = peerName,
+                                searchQuery = contactSearchQuery,
+                                onSearchQueryChange = { contactSearchQuery = it },
+                                onCallNumber = { triggerDialWithSimCheck(it) },
+                                onMessageNumber = { num, name ->
+                                    selectedSection = 2
+                                    val t = personalData.smsThreads.firstOrNull { it.address == num }
+                                    activeChatThreadId = t?.threadId ?: 0L
+                                    activeChatAddress = num
+                                    activeChatName = name
+                                    onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                                },
+                                onMutateContact = onMutateContact,
+                                onSyncContacts = onSyncContacts,
+                                onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) }
+                            )
+                            2 -> SmsThreadsListView(
+                                smsThreads = personalData.smsThreads,
+                                hasMore = personalData.hasMoreSmsThreads,
+                                activeChatAddress = activeChatAddress,
+                                onSelectThread = { t ->
+                                    activeChatThreadId = t.threadId
+                                    activeChatAddress = t.address
+                                    activeChatName = t.contactName
+                                    onSelectSmsThread(t.threadId, t.address)
+                                },
+                                onSyncSmsThreads = onSyncSmsThreads,
+                                onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) }
+                            )
                         }
-                    )
-                }
+                    },
+                    rightPane = {
+                        if (selectedSection == 2 && activeChatAddress != null) {
+                            val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
+                            DrillDownSmsChatThreadView(
+                                address = activeChatAddress!!,
+                                senderName = activeChatName,
+                                messages = messages,
+                                draftBody = smsDraftBody,
+                                onDraftChange = { smsDraftBody = it },
+                                onSend = {
+                                    if (smsDraftBody.isNotBlank()) {
+                                        triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId)
+                                        smsDraftBody = ""
+                                    }
+                                },
+                                onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) },
+                                onBack = {
+                                    activeChatThreadId = null
+                                    activeChatAddress = null
+                                    activeChatName = null
+                                },
+                                showBackButton = false,
+                                onCopyOtp = onCopyOtp,
+                                activeSpeakingMessageId = activeSpeakingSmsMessageId,
+                                onSpeakMessage = onSpeakSmsMessage,
+                                onStopSpeaking = onStopSpeakingSms
+                            )
+                        } else {
+                            NativeT9DialpadView(
+                                dialInput = dialInput,
+                                contacts = personalData.contacts,
+                                peerName = peerName,
+                                onDialInputChange = { dialInput = it },
+                                onCallPressed = { if (dialInput.isNotBlank()) triggerDialWithSimCheck(dialInput) },
+                                isInCallDtmfMode = isInCallActive,
+                                onSendDtmf = onSendDtmf,
+                                simSlotLabels = simSlotLabels,
+                                selectedSimSlotIndex = selectedSimSlotIndex,
+                                onSelectSimSlotIndex = onSelectSimSlotIndex
+                            )
+                        }
+                    }
+                )
             } else {
                 when (selectedSection) {
-                    0 -> RecentsListView(callLogs = personalData.callHistory, hasMore = personalData.hasMoreCallHistory, expandedCallLogId = expandedCallLogId, onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name ?: t?.contactName; onSelectSmsThread(activeChatThreadId ?: 0L, num) }, onCopyNumber = { copyToClipboard(context, "Phone Number", it) }, onDeleteCallLog = onDeleteCallLog, onSyncCallHistory = onSyncCallHistory, onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) })
-                    1 -> ContactsListView(contacts = personalData.contacts, hasMore = personalData.hasMoreContacts, peerName = peerName, searchQuery = contactSearchQuery, onSearchQueryChange = { contactSearchQuery = it }, onCallNumber = { triggerDialWithSimCheck(it) }, onMessageNumber = { num, name -> selectedSection = 2; val t = personalData.smsThreads.firstOrNull { it.address == num }; activeChatThreadId = t?.threadId ?: 0L; activeChatAddress = num; activeChatName = name; onSelectSmsThread(activeChatThreadId ?: 0L, num) }, onMutateContact = onMutateContact, onSyncContacts = onSyncContacts, onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) })
+                    0 -> RecentsListView(
+                        callLogs = personalData.callHistory,
+                        hasMore = personalData.hasMoreCallHistory,
+                        expandedCallLogId = expandedCallLogId,
+                        onToggleExpand = { id -> expandedCallLogId = if (expandedCallLogId == id) null else id },
+                        onCallNumber = { triggerDialWithSimCheck(it) },
+                        onMessageNumber = { num, name ->
+                            selectedSection = 2
+                            val t = personalData.smsThreads.firstOrNull { it.address == num }
+                            activeChatThreadId = t?.threadId ?: 0L
+                            activeChatAddress = num
+                            activeChatName = name ?: t?.contactName
+                            onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                        },
+                        onCopyNumber = { copyToClipboard(context, "Phone Number", it) },
+                        onDeleteCallLog = onDeleteCallLog,
+                        onSyncCallHistory = onSyncCallHistory,
+                        onLoadOlder = { onLoadOlderPage(DataSyncScope.CALL_HISTORY) }
+                    )
+                    1 -> ContactsListView(
+                        contacts = personalData.contacts,
+                        hasMore = personalData.hasMoreContacts,
+                        peerName = peerName,
+                        searchQuery = contactSearchQuery,
+                        onSearchQueryChange = { contactSearchQuery = it },
+                        onCallNumber = { triggerDialWithSimCheck(it) },
+                        onMessageNumber = { num, name ->
+                            selectedSection = 2
+                            val t = personalData.smsThreads.firstOrNull { it.address == num }
+                            activeChatThreadId = t?.threadId ?: 0L
+                            activeChatAddress = num
+                            activeChatName = name
+                            onSelectSmsThread(activeChatThreadId ?: 0L, num)
+                        },
+                        onMutateContact = onMutateContact,
+                        onSyncContacts = onSyncContacts,
+                        onLoadOlder = { onLoadOlderPage(DataSyncScope.CONTACTS) }
+                    )
                     2 -> {
                         if (activeChatAddress != null) {
                             val messages = resolveThreadMessages(personalData, activeChatThreadId, activeChatAddress!!)
@@ -373,9 +590,18 @@ fun CommsHubScreen(
                                 messages = messages,
                                 draftBody = smsDraftBody,
                                 onDraftChange = { smsDraftBody = it },
-                                onSend = { if (smsDraftBody.isNotBlank()) { triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId); smsDraftBody = "" } },
+                                onSend = {
+                                    if (smsDraftBody.isNotBlank()) {
+                                        triggerSendSmsWithSimCheck(activeChatAddress!!, smsDraftBody, activeChatThreadId)
+                                        smsDraftBody = ""
+                                    }
+                                },
                                 onCallSender = { triggerDialWithSimCheck(activeChatAddress!!) },
-                                onBack = { activeChatThreadId = null; activeChatAddress = null; activeChatName = null },
+                                onBack = {
+                                    activeChatThreadId = null
+                                    activeChatAddress = null
+                                    activeChatName = null
+                                },
                                 showBackButton = true,
                                 onCopyOtp = onCopyOtp,
                                 activeSpeakingMessageId = activeSpeakingSmsMessageId,
@@ -383,18 +609,20 @@ fun CommsHubScreen(
                                 onStopSpeaking = onStopSpeakingSms
                             )
                         } else {
-                            SmsThreadsListView(smsThreads = personalData.smsThreads, hasMore = personalData.hasMoreSmsThreads, activeChatAddress = null, onSelectThread = { t -> activeChatThreadId = t.threadId; activeChatAddress = t.address; activeChatName = t.contactName; onSelectSmsThread(t.threadId, t.address) }, onSyncSmsThreads = onSyncSmsThreads, onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) })
+                            SmsThreadsListView(
+                                smsThreads = personalData.smsThreads,
+                                hasMore = personalData.hasMoreSmsThreads,
+                                activeChatAddress = null,
+                                onSelectThread = { t ->
+                                    activeChatThreadId = t.threadId
+                                    activeChatAddress = t.address
+                                    activeChatName = t.contactName
+                                    onSelectSmsThread(t.threadId, t.address)
+                                },
+                                onSyncSmsThreads = onSyncSmsThreads,
+                                onLoadOlder = { onLoadOlderPage(DataSyncScope.SMS_THREADS) }
+                            )
                         }
-                    }
-                    3 -> {
-                        OfflineMeshChatView(
-                            meshState = meshState,
-                            onSendMessage = onSendMeshMessage,
-                            onTypingChanged = onMeshTypingChanged,
-                            onSendVoiceNoteMarker = onSendMeshVoiceMarker,
-                            onPlayVoiceClip = onPlayMeshVoiceClip,
-                            modifier = Modifier.fillMaxSize()
-                        )
                     }
                 }
             }
@@ -403,11 +631,29 @@ fun CommsHubScreen(
         // Floating Action Buttons on Phone
         if (!isTabletLayout) {
             if (selectedSection == 0 || selectedSection == 1) {
-                FloatingActionButton(onClick = { showDialpadSheet = true }, containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp).testTag("open_dialpad_fab")) {
+                FloatingActionButton(
+                    onClick = { showDialpadSheet = true },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(20.dp)
+                        .testTag("open_dialpad_fab")
+                ) {
                     Icon(Icons.Default.Dialpad, contentDescription = "Open Keypad")
                 }
             } else if (selectedSection == 2 && activeChatAddress == null) {
-                ExtendedFloatingActionButton(onClick = { showNewMessageDialog = true }, icon = { Icon(Icons.Default.Edit, contentDescription = null) }, text = { Text("New Message") }, containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp).testTag("new_sms_message_fab"))
+                ExtendedFloatingActionButton(
+                    onClick = { showNewMessageDialog = true },
+                    icon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                    text = { Text("New Message") },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(20.dp)
+                        .testTag("new_sms_message_fab")
+                )
             }
         }
 
@@ -418,7 +664,12 @@ fun CommsHubScreen(
                 contacts = personalData.contacts,
                 peerName = peerName,
                 onDialInputChange = { dialInput = it },
-                onCallPressed = { if (dialInput.isNotBlank()) { triggerDialWithSimCheck(dialInput); showDialpadSheet = false } },
+                onCallPressed = {
+                    if (dialInput.isNotBlank()) {
+                        triggerDialWithSimCheck(dialInput)
+                        showDialpadSheet = false
+                    }
+                },
                 onDismissRequest = { showDialpadSheet = false },
                 isInCallDtmfMode = isInCallActive,
                 onSendDtmf = onSendDtmf,
@@ -428,29 +679,190 @@ fun CommsHubScreen(
             )
         }
 
-        // New SMS Dialog Sheet
+        // Upgraded New SMS Conversation Sheet with Live Contact Search & Inline Contact Picker List
         if (showNewMessageDialog) {
-            ModalBottomSheet(onDismissRequest = { showNewMessageDialog = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("New SMS Conversation", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    OutlinedTextField(value = newMessageRecipient, onValueChange = { newMessageRecipient = it }, label = { Text("Recipient Phone Number") }, singleLine = true, shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth().testTag("new_sms_recipient_input"))
-                    Button(onClick = {
-                        if (newMessageRecipient.isNotBlank()) {
-                            val target = newMessageRecipient.trim()
-                            activeChatThreadId = 0L
-                            activeChatAddress = target
-                            activeChatName = personalData.contacts.firstOrNull { c -> c.phoneNumber.contains(target) || target.contains(c.phoneNumber) }?.displayName
-                            onSelectSmsThread(0L, target)
-                            newMessageRecipient = ""
-                            showNewMessageDialog = false
+            val matchingContacts = remember(personalData.contacts, newMessageRecipient) {
+                val query = newMessageRecipient.trim()
+                if (query.isEmpty()) {
+                    personalData.contacts.take(30)
+                } else {
+                    personalData.contacts.filter { c ->
+                        c.displayName.contains(query, ignoreCase = true) ||
+                            c.phoneNumber.contains(query, ignoreCase = true)
+                    }.take(30)
+                }
+            }
+
+            ModalBottomSheet(
+                onDismissRequest = { showNewMessageDialog = false },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "New Message",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (personalData.contacts.isEmpty()) {
+                            FilledTonalButton(
+                                onClick = onSyncContacts,
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("new_sms_sync_contacts_button")
+                            ) {
+                                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Sync Contacts", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                            }
                         }
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Start Chat") }
-                    Spacer(modifier = Modifier.height(12.dp))
+                    }
+
+                    OutlinedTextField(
+                        value = newMessageRecipient,
+                        onValueChange = { newMessageRecipient = it },
+                        label = { Text("Type name or phone number") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (newMessageRecipient.isNotEmpty()) {
+                                IconButton(onClick = { newMessageRecipient = "" }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Clear")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("new_sms_recipient_input")
+                    )
+
+                    if (matchingContacts.isNotEmpty()) {
+                        Text(
+                            text = "Contacts (${matchingContacts.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(matchingContacts, key = { "${it.contactId}_${it.phoneNumber}" }) { contact ->
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable {
+                                            val targetNumber = contact.phoneNumber.trim()
+                                            val existingThread = personalData.smsThreads.firstOrNull {
+                                                it.address == targetNumber
+                                            }
+                                            activeChatThreadId = existingThread?.threadId ?: 0L
+                                            activeChatAddress = targetNumber
+                                            activeChatName = contact.displayName
+                                            onSelectSmsThread(activeChatThreadId ?: 0L, targetNumber)
+                                            newMessageRecipient = ""
+                                            showNewMessageDialog = false
+                                        }
+                                        .testTag("new_sms_pick_contact_${contact.contactId}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.primaryContainer),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = contact.displayName.take(1).uppercase(),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = contact.displayName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = contact.phoneNumber,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Message,
+                                            contentDescription = "Message Contact",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            if (newMessageRecipient.isNotBlank()) {
+                                val target = newMessageRecipient.trim()
+                                val matchedContact = personalData.contacts.firstOrNull { c ->
+                                    c.displayName.equals(target, ignoreCase = true) ||
+                                        c.phoneNumber.contains(target) ||
+                                        target.contains(c.phoneNumber)
+                                }
+                                val resolvedNumber = matchedContact?.phoneNumber?.ifBlank { target } ?: target
+                                activeChatThreadId = 0L
+                                activeChatAddress = resolvedNumber
+                                activeChatName = matchedContact?.displayName
+                                onSelectSmsThread(0L, resolvedNumber)
+                                newMessageRecipient = ""
+                                showNewMessageDialog = false
+                            }
+                        },
+                        enabled = newMessageRecipient.isNotBlank(),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Text("Start Chat", fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
                 }
             }
         }
 
-        // Dual-SIM "Ask Which SIM" Popup Dialog (Answer 5)
+        // Dual-SIM "Ask Which SIM" Popup Dialog
         if (pendingSimPromptDialNumber != null || pendingSimPromptSms != null) {
             AlertDialog(
                 onDismissRequest = {
@@ -524,24 +936,24 @@ private fun CommsSegmentButton(
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(9.dp),
+        shape = RoundedCornerShape(10.dp),
         color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.heightIn(min = 38.dp)
+        modifier = modifier.heightIn(min = 40.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(16.dp)
             )
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,

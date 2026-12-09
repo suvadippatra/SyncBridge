@@ -244,7 +244,7 @@ class OmniContactsAndCallsEngine(
      * websites, starred status, compact thumbnailBase64, and XChaCha20-Poly1305 sealed photo tokens.
      */
     fun loadRichContacts(
-        maxContacts: Int = 500,
+        maxContacts: Int = 2000,
         includeThumbnails: Boolean = true,
         sessionSecret: String = "syncbridge-default-resource-secret"
     ): List<SyncedContactEntry> {
@@ -314,9 +314,7 @@ class OmniContactsAndCallsEngine(
 
         if (contactMap.isEmpty()) return emptyList()
 
-        // Batch hydrate Emails, Organizations, Notes, Postal Addresses, and Websites from ContactsContract.Data
-        val ids = contactMap.keys.take(250)
-        val idPlaceholders = ids.joinToString(",")
+        // Batch hydrate Emails, Organizations, Notes, Postal Addresses, and Websites across ALL contacts in chunks of 250 IDs
         val dataProjection = arrayOf(
             ContactsContract.Data.CONTACT_ID,
             ContactsContract.Data.MIMETYPE,
@@ -330,63 +328,71 @@ class OmniContactsAndCallsEngine(
             ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE,
             ContactsContract.CommonDataKinds.Website.CONTENT_ITEM_TYPE
         )
-        val selection = "${ContactsContract.Data.CONTACT_ID} IN ($idPlaceholders) AND " +
-            "${ContactsContract.Data.MIMETYPE} IN (?,?,?,?,?)"
 
-        runCatching {
-            context.contentResolver.query(
-                ContactsContract.Data.CONTENT_URI,
-                dataProjection,
-                selection,
-                mimetypes,
-                null
-            )?.use { cursor ->
-                val cIdIdx = cursor.getColumnIndex(ContactsContract.Data.CONTACT_ID)
-                val mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE)
-                val d1Idx = cursor.getColumnIndex(ContactsContract.Data.DATA1)
-                val d4Idx = cursor.getColumnIndex(ContactsContract.Data.DATA4)
+        contactMap.keys.toList().chunked(250).forEach { idBatch ->
+            val idPlaceholders = idBatch.joinToString(",")
+            val selection = "${ContactsContract.Data.CONTACT_ID} IN ($idPlaceholders) AND " +
+                "${ContactsContract.Data.MIMETYPE} IN (?,?,?,?,?)"
 
-                while (cursor.moveToNext()) {
-                    val cId = if (cIdIdx >= 0) cursor.getLong(cIdIdx) else continue
-                    val acc = contactMap[cId] ?: continue
-                    val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null) ?: continue
-                    val data1 = (if (d1Idx >= 0) cursor.getString(d1Idx) else null)?.trim().orEmpty()
-                    val data4 = (if (d4Idx >= 0) cursor.getString(d4Idx) else null)?.trim().orEmpty()
-                    if (data1.isBlank()) continue
+            runCatching {
+                context.contentResolver.query(
+                    ContactsContract.Data.CONTENT_URI,
+                    dataProjection,
+                    selection,
+                    mimetypes,
+                    null
+                )?.use { cursor ->
+                    val cIdIdx = cursor.getColumnIndex(ContactsContract.Data.CONTACT_ID)
+                    val mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE)
+                    val d1Idx = cursor.getColumnIndex(ContactsContract.Data.DATA1)
+                    val d4Idx = cursor.getColumnIndex(ContactsContract.Data.DATA4)
 
-                    when (mime) {
-                        ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE -> {
-                            if (!acc.emails.contains(data1)) acc.emails.add(data1)
-                        }
-                        ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE -> {
-                            acc.organization = if (data4.isNotBlank()) "$data1 • $data4" else data1
-                        }
-                        ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE -> {
-                            acc.notes = data1
-                        }
-                        ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE -> {
-                            acc.postalAddress = data1
-                        }
-                        ContactsContract.CommonDataKinds.Website.CONTENT_ITEM_TYPE -> {
-                            if (!acc.websites.contains(data1)) acc.websites.add(data1)
+                    while (cursor.moveToNext()) {
+                        val cId = if (cIdIdx >= 0) cursor.getLong(cIdIdx) else continue
+                        val acc = contactMap[cId] ?: continue
+                        val mime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null) ?: continue
+                        val data1 = (if (d1Idx >= 0) cursor.getString(d1Idx) else null)?.trim().orEmpty()
+                        val data4 = (if (d4Idx >= 0) cursor.getString(d4Idx) else null)?.trim().orEmpty()
+                        if (data1.isBlank()) continue
+
+                        when (mime) {
+                            ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE -> {
+                                if (!acc.emails.contains(data1)) acc.emails.add(data1)
+                            }
+                            ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE -> {
+                                acc.organization = if (data4.isNotBlank()) "$data1 • $data4" else data1
+                            }
+                            ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE -> {
+                                acc.notes = data1
+                            }
+                            ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE -> {
+                                acc.postalAddress = data1
+                            }
+                            ContactsContract.CommonDataKinds.Website.CONTENT_ITEM_TYPE -> {
+                                if (!acc.websites.contains(data1)) acc.websites.add(data1)
+                            }
                         }
                     }
                 }
+            }.onFailure {
+                Log.w(TAG, "loadRichContacts detail batch pass error: ${it.message}")
             }
-        }.onFailure {
-            Log.w(TAG, "loadRichContacts detail batch pass error: ${it.message}")
         }
 
         var thumbCount = 0
         return contactMap.values.map { acc ->
             val primaryPhone = acc.phones.firstOrNull() ?: ""
-            val sealedPhoto = acc.photoUri?.takeIf { it.isNotBlank() }?.let { uri ->
-                ResourceTokenSealer.sealResource(
-                    sessionSecret = sessionSecret,
-                    kind = ResourceKind.CONTACT_PHOTO,
-                    targetPathOrUri = uri,
-                    mimeType = "image/jpeg"
-                )
+            val sealedPhoto = if (includeThumbnails) {
+                acc.photoUri?.takeIf { it.isNotBlank() }?.let { uri ->
+                    ResourceTokenSealer.sealResource(
+                        sessionSecret = sessionSecret,
+                        kind = ResourceKind.CONTACT_PHOTO,
+                        targetPathOrUri = uri,
+                        mimeType = "image/jpeg"
+                    )
+                }
+            } else {
+                null
             }
             val thumbBase64 = if (includeThumbnails && thumbCount < MAX_INLINE_THUMBNAILS && !acc.photoUri.isNullOrBlank()) {
                 loadCompactThumbnailBase64(acc.photoUri!!)?.also { thumbCount++ }
@@ -397,7 +403,7 @@ class OmniContactsAndCallsEngine(
                 contactId = acc.contactId.toString(),
                 displayName = acc.displayName,
                 phoneNumber = primaryPhone,
-                photoUri = acc.photoUri,
+                photoUri = if (includeThumbnails) acc.photoUri else null,
                 thumbnailBase64 = thumbBase64,
                 additionalPhones = acc.phones.drop(1),
                 emails = acc.emails,

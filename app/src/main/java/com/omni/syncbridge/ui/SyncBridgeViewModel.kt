@@ -63,12 +63,16 @@ data class SyncBridgeUiState(
     val selectedHotspotBand: HotspotBand = HotspotBand.BAND_5GHZ,
     val hotspotAutoWakeEnabled: Boolean = true, val allowHotspotPasswordSharing: Boolean = true,
     val savedPeers: List<SavedPeerRecord> = emptyList(), val defaultPeerId: String = "",
-    val mirrorAllNotifications: Boolean = false, val notificationFilterMode: NotificationFilterMode = NotificationFilterMode.CHOOSE_APPS,
+    val mirrorAllNotifications: Boolean = false, val notificationFilterMode: NotificationFilterMode = NotificationFilterMode.EXCLUDE_FROM_CHOSEN,
     val installedApps: List<InstalledAppEntry> = emptyList(), val isLoadingInstalledApps: Boolean = false,
     val allowedNotificationPackages: Set<String> = emptySet(), val hiddenNotificationPackages: Set<String> = emptySet(),
     val mirroredNotifications: List<ControlPacket.MirroredNotificationPacket> = emptyList(),
     val isNotificationListenerConnected: Boolean = false, val backpackSpeakerFirewallEnabled: Boolean = true,
     val dismissedPreFlightBanner: Boolean = false, val dismissedCommsCapabilityNotice: Boolean = false,
+    val dismissedFilesStorageNotice: Boolean = false,
+    val dismissedDialerInfoNotice: Boolean = false,
+    val dismissedNotificationsInfoNotice: Boolean = false,
+    val dismissedAudioInfoNotice: Boolean = false,
     val developerDiagnosticsEnabled: Boolean = false, val selectedWorkspacePeerId: String? = null,
     val backpackScopeMode: BackpackScopeMode = BackpackScopeMode.OFF, val themeMode: AppThemeMode = AppThemeMode.NIGHT,
     val fontPreset: AppFontPreset = AppFontPreset.PREMIUM, val dynamicColor: Boolean = true,
@@ -105,6 +109,7 @@ data class SyncBridgeUiState(
     val clipboardQuickShare: com.omni.syncbridge.clipboard.ClipboardAndQuickShareUiState = com.omni.syncbridge.clipboard.ClipboardAndQuickShareUiState(),
     val universalCast: com.omni.syncbridge.cast.UniversalCastUiState = com.omni.syncbridge.cast.UniversalCastUiState(),
     val showQuickShareSheet: Boolean = false,
+    val pendingOpenStudioTab: Boolean = false,
     val backgroundAutoReconnectDefault: Boolean = true,
     val wakeOnDemandCommandsEnabled: Boolean = true,
     val activityLogEntries: List<ActivityLogEntry> = emptyList(),
@@ -125,9 +130,6 @@ data class SyncBridgeUiState(
     val arGlasses: com.omni.syncbridge.desktop.ArGlassesUiState =
         com.omni.syncbridge.desktop.ArGlassesUiState(),
     val showRemoteHostDialog: Boolean = false,
-    val showPxsDesktopStudio: Boolean = false,
-    val selectedPxsModality: com.omni.syncbridge.cast.PxsProjectionModality =
-        com.omni.syncbridge.cast.PxsProjectionModality.ANYSCREEN_WEB,
     val securityTrust: com.omni.syncbridge.security.SecurityTrustUiState =
         com.omni.syncbridge.security.SecurityTrustUiState(),
     val offlineMesh: com.omni.syncbridge.mesh.OfflineMeshUiState =
@@ -141,7 +143,8 @@ data class SyncBridgeUiState(
     val announceCallerIdOnHostAccessories: Boolean = false,
     val autoReadIncomingSmsAloud: Boolean = false,
     val isSpeakingVoiceAnnouncement: Boolean = false,
-    val activeSpeakingSmsMessageId: Long? = null
+    val activeSpeakingSmsMessageId: Long? = null,
+    val deviceChatHub: DeviceChatHubUiState = DeviceChatHubUiState()
 )
 
 /**
@@ -275,6 +278,23 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         com.omni.syncbridge.transport.NetworkTelemetrySampler(scope = viewModelScope)
     }
 
+    val deviceChatHubStore by lazy {
+        DeviceChatAndMediaHubStore(
+            context = application,
+            scope = viewModelScope,
+            localDeviceIdProvider = { _uiState.value.localNode.deviceId },
+            localDeviceNameProvider = { _uiState.value.localNode.deviceName },
+            connectedPeerResolver = { peerId -> _connectedPeers.value.firstOrNull { it.deviceId == peerId } },
+            fileServerProvider = { activeFileServer() },
+            onSendPacket = { pkt, targetId ->
+                (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt, targetDeviceId = targetId, preferLowPowerBt = true) ?: false
+            },
+            onTriggerContinuousDiscoveryForOfflineTarget = { targetPeerId ->
+                triggerContinuousBackgroundDiscoveryAndReconnect(targetPeerId)
+            }
+        )
+    }
+
     val workspaceController = PerPeerWorkspaceController(viewModelScope, { boundRouter ?: HybridTransportService.activeRouter }, { activePersonalDataManager() }, { activeFileServer() })
     val dualPersonaController = DualPersonaDialerController(application, viewModelScope)
     val connectionController = ConnectionController(viewModelScope, { boundRouter ?: HybridTransportService.activeRouter }, settingsStore)
@@ -310,6 +330,10 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             backpackSpeakerFirewallEnabled = settingsStore.backpackSpeakerFirewallEnabled.value,
             dismissedPreFlightBanner = settingsStore.dismissedPreFlightBanner.value,
             dismissedCommsCapabilityNotice = settingsStore.dismissedCommsCapabilityNotice.value,
+            dismissedFilesStorageNotice = settingsStore.dismissedFilesStorageNotice.value,
+            dismissedDialerInfoNotice = settingsStore.dismissedDialerInfoNotice.value,
+            dismissedNotificationsInfoNotice = settingsStore.dismissedNotificationsInfoNotice.value,
+            dismissedAudioInfoNotice = settingsStore.dismissedAudioInfoNotice.value,
             developerDiagnosticsEnabled = settingsStore.developerDiagnosticsEnabled.value,
             themeMode = settingsStore.themeMode.value, fontPreset = settingsStore.fontPreset.value,
             dynamicColor = settingsStore.dynamicColor.value,
@@ -394,6 +418,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
             }.collect()
+        }
+        viewModelScope.launch {
+            deviceChatHubStore.state.collect { hubState ->
+                _uiState.update { it.copy(deviceChatHub = hubState) }
+            }
         }
     }
 
@@ -517,6 +546,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                             peer,
                             _uiState.value.savedPeers.firstOrNull { it.deviceId == peer.deviceId }
                         )
+                        deviceChatHubStore.flushQueuedItemsForPeer(peer)
                     }
                 }
             }
@@ -527,6 +557,13 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             launch {
                 router.fileAndStreamServer.state.collect { f ->
                     workspaceController.onFileServerStateUpdated(f)
+                    val savedPath = f.lastDownloadedFilePath
+                    if (!savedPath.isNullOrBlank()) {
+                        val savedFile = File(savedPath)
+                        if (savedFile.exists()) {
+                            deviceChatHubStore.onFileSavedLocally(savedFile.name, savedFile)
+                        }
+                    }
                     _uiState.update { it.copy(fileExplorer = f) }
                 }
             }
@@ -715,6 +752,26 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     workspaceController.onDirectoryListingUpdated(peerId, listing)
                 }
             }
+            is ControlPacket.DirectChatMessagePacket -> {
+                val senderPeerId = packet.senderDeviceId.ifBlank {
+                    _uiState.value.selectedWorkspacePeerId
+                        ?: _connectedPeers.value.firstOrNull()?.deviceId.orEmpty()
+                }
+                val peer = _connectedPeers.value.firstOrNull { it.deviceId == senderPeerId }
+                deviceChatHubStore.onIncomingDirectChatPacket(
+                    packet = packet,
+                    fallbackPeerId = senderPeerId,
+                    peerIp = peer?.ipAddress,
+                    peerHttpPort = peer?.httpStreamPort ?: RemoteFileAndStreamServer.HTTP_PORT
+                )
+            }
+            is ControlPacket.DirectChatDeletePacket -> {
+                val senderPeerId = packet.senderDeviceId.ifBlank {
+                    _uiState.value.selectedWorkspacePeerId
+                        ?: _connectedPeers.value.firstOrNull()?.deviceId.orEmpty()
+                }
+                deviceChatHubStore.onIncomingDirectChatDelete(packet, senderPeerId)
+            }
             else -> Unit
         }
     }
@@ -780,7 +837,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    // Remote Screen Control (AnyScreen WebClient + Native Viewer) & PXS Desktop Actions
+    // Remote Screen Control (AnyScreen WebClient + Native Viewer)
     fun setRemoteHostDialogVisible(visible: Boolean) {
         _uiState.update { it.copy(showRemoteHostDialog = visible) }
     }
@@ -818,16 +875,6 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun requestRemoteViewerKeyframe() = activeNativeRemoteViewer().requestKeyFrame()
     fun toggleRemoteViewerMute(muted: Boolean) = activeNativeRemoteViewer().setAudioMuted(muted)
 
-    fun setPxsDesktopStudioVisible(visible: Boolean) {
-        if (visible) {
-            activeDesktopPresentation().refreshExternalDisplays()
-            activeArGlassesTracker().scanAttachedGlasses()
-        }
-        _uiState.update { it.copy(showPxsDesktopStudio = visible) }
-    }
-    fun selectPxsModality(modality: com.omni.syncbridge.cast.PxsProjectionModality) {
-        _uiState.update { it.copy(selectedPxsModality = modality) }
-    }
     fun updateDesktopWorkspace(next: com.omni.syncbridge.desktop.DesktopWorkspaceState) {
         activeDesktopPresentation().updateWorkspace(next)
     }
@@ -847,7 +894,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             .sortedByDescending { it.zIndex }
             .firstOrNull { it.bounds.contains(ws.cursorPosition.x, ws.cursorPosition.y) }
         if (hit != null) {
-            mgr.updateWorkspace(com.omni.syncbridge.desktop.PxsDesktopWindowManager.focusWindow(ws, hit.id))
+            mgr.updateWorkspace(com.omni.syncbridge.desktop.DesktopWindowManager.focusWindow(ws, hit.id))
         }
         if (_uiState.value.remoteScreenViewer.isConnected) {
             val (nx, ny) = mgr.normalizedCursorPosition()
@@ -874,7 +921,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val dx = win.bounds.width * (clampedScale - 1f)
         val dy = win.bounds.height * (clampedScale - 1f)
         mgr.updateWorkspace(
-            com.omni.syncbridge.desktop.PxsDesktopWindowManager.resizeWindow(
+            com.omni.syncbridge.desktop.DesktopWindowManager.resizeWindow(
                 state = ws,
                 windowId = activeId,
                 zone = com.omni.syncbridge.desktop.ResizeZone.BOTTOM_RIGHT,
@@ -983,18 +1030,96 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(walkieTalkie = controller.uiState.value) }
     }
 
-    // Quick Share & Two-Way Clipboard Sync Actions
+    // Quick Share & Two-Way Clipboard Sync + Per-Device Chat & Media Hub Actions
     fun openQuickShareSheet() { _uiState.update { it.copy(showQuickShareSheet = true) } }
     fun closeQuickShareSheet() { _uiState.update { it.copy(showQuickShareSheet = false) } }
+    fun requestOpenStudioVideoTab() {
+        val engine = activeAudioEngine()
+        val invite = engine.state.value.incomingGroupInvite
+        if (invite != null && !invite.isGroupClosed && !invite.isPasswordProtected && invite.streamType == StudioStreamType.LOCAL_VIDEO) {
+            engine.respondToStudioGroupInvite(accept = true)
+        }
+        _uiState.update { it.copy(pendingOpenStudioTab = true) }
+    }
+    fun consumeOpenStudioTabRequest() {
+        _uiState.update { it.copy(pendingOpenStudioTab = false) }
+    }
     fun shareQuickFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
         activeClipboardQuickShareManager().hostQuickShareUris(uris)
         _uiState.update { it.copy(showQuickShareSheet = true) }
     }
     fun onExternalShareUrisReceived(uris: List<Uri>) {
-        if (uris.isEmpty()) return
-        shareQuickFiles(uris)
+        onExternalShareReceived(uris, "")
     }
+    fun onExternalShareReceived(uris: List<Uri>, sharedText: String = "") {
+        if (uris.isEmpty() && sharedText.isBlank()) return
+        if (uris.isNotEmpty()) {
+            activeClipboardQuickShareManager().hostQuickShareUris(uris)
+        }
+        deviceChatHubStore.setPendingExternalShare(
+            PendingExternalShareRequest(uris = uris, sharedText = sharedText)
+        )
+        startBluetoothDiscoveryScan()
+        startWifiDiscoveryScan()
+    }
+    fun confirmExternalShareToPeers(targets: List<Pair<String, String>>) {
+        val pending = _uiState.value.deviceChatHub.pendingExternalShare ?: return
+        deviceChatHubStore.setPendingExternalShare(null)
+        targets.forEach { (peerId, displayName) ->
+            if (pending.sharedText.isNotBlank()) {
+                deviceChatHubStore.sendTextMessage(peerId = peerId, text = pending.sharedText)
+            }
+            pending.uris.forEach { uri ->
+                deviceChatHubStore.sendMediaUriToPeer(
+                    peerId = peerId,
+                    peerDisplayName = displayName,
+                    sourceUri = uri
+                )
+            }
+        }
+    }
+    fun dismissExternalShareAndForwardSheet() {
+        deviceChatHubStore.setForwardCandidate(null)
+        deviceChatHubStore.setPendingExternalShare(null)
+    }
+    fun setDeviceChatFilter(filter: DeviceChatFilter) = deviceChatHubStore.setFilter(filter)
+    fun readClipboardForDeviceChat(): String = deviceChatHubStore.readClipboardText()
+    fun copyDeviceChatText(text: String) = deviceChatHubStore.copyTextToClipboard(text)
+    fun sendDeviceChatText(peerId: String, text: String) = deviceChatHubStore.sendTextMessage(peerId, text)
+    fun sendDeviceChatMediaUris(peerId: String, peerDisplayName: String, uris: List<Uri>) {
+        uris.forEach { uri ->
+            deviceChatHubStore.sendMediaUriToPeer(peerId = peerId, peerDisplayName = peerDisplayName, sourceUri = uri)
+        }
+    }
+    fun startDeviceChatVoiceRecording(peerId: String): Boolean = deviceChatHubStore.startVoiceNoteRecording(peerId)
+    fun stopDeviceChatVoiceRecording(sendToPeer: Boolean, peerDisplayName: String) =
+        deviceChatHubStore.stopVoiceNoteRecording(sendToPeer, peerDisplayName)
+    fun togglePlayDeviceChatAudio(item: DeviceChatItem) = deviceChatHubStore.togglePlayVoiceOrAudioItem(item)
+    fun saveDeviceChatItemToDownloads(item: DeviceChatItem) = deviceChatHubStore.saveItemToPublicDownloads(item)
+    fun requestForwardDeviceChatItem(item: DeviceChatItem) {
+        deviceChatHubStore.setForwardCandidate(item)
+        startBluetoothDiscoveryScan()
+        startWifiDiscoveryScan()
+    }
+    fun confirmForwardDeviceChatItem(targetPeerId: String, targetDisplayName: String, sourceDisplayName: String) {
+        val candidate = _uiState.value.deviceChatHub.forwardCandidateItem ?: return
+        deviceChatHubStore.forwardItemToPeer(
+            item = candidate,
+            targetPeerId = targetPeerId,
+            targetPeerDisplayName = targetDisplayName,
+            sourceDeviceDisplayName = sourceDisplayName
+        )
+    }
+    fun deleteDeviceChatItem(peerId: String, messageId: String) = deviceChatHubStore.deleteChatItem(peerId, messageId)
+    fun clearDeviceChatBanner() = deviceChatHubStore.clearStatusBanner()
+
+    private fun triggerContinuousBackgroundDiscoveryAndReconnect(targetPeerId: String) {
+        startBluetoothDiscoveryScan()
+        startWifiDiscoveryScan()
+        connectSavedOrScannedPeer(targetPeerId)
+    }
+
     fun clearQuickShareHosting() = activeClipboardQuickShareManager().clearHostedQuickShareItems()
     fun toggleStandaloneFtpServer(): Boolean = activeClipboardQuickShareManager().toggleFtpServer()
     fun setStandaloneFtpServerEnabled(enabled: Boolean): Boolean = activeClipboardQuickShareManager().setFtpServerEnabled(enabled)
@@ -1203,29 +1328,49 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("OTP", otpCode))
     }
+    private fun resolveNotificationSourcePeer(key: String, explicitPeerId: String?): String? {
+        explicitPeerId?.takeIf { it.isNotBlank() }?.let { return it }
+        _uiState.value.mirroredNotifications.firstOrNull { it.notifKey == key }?.sourceDeviceId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        return _uiState.value.selectedWorkspacePeerId
+            ?: _connectedPeers.value.firstOrNull()?.deviceId
+    }
+
     fun dismissMirroredNotification(key: String, peerId: String? = null) {
-        val target = peerId ?: _uiState.value.selectedWorkspacePeerId
+        val target = resolveNotificationSourcePeer(key, peerId)
         (boundRouter ?: HybridTransportService.activeRouter)?.sendNotificationAction(
             notifKey = key,
             dismiss = true,
             targetDeviceId = target
         )
-        if (target != null) workspaceController.onNotificationDismissed(target, key)
+        MirroredNotificationPoster.cancelMirroredNotification(getApplication(), key)
+        workspaceController.removeNotificationLocally(target, key)
     }
+
     fun replyMirroredNotification(key: String, text: String, peerId: String? = null) {
-        val target = peerId ?: _uiState.value.selectedWorkspacePeerId
+        val target = resolveNotificationSourcePeer(key, peerId)
         if (text.startsWith("__ACTION__:")) {
             val label = text.removePrefix("__ACTION__:").trim()
             triggerMirroredNotificationQuickAction(key, label, target)
             return
         }
-        val pkt = ControlPacket.NotificationActionCommand(notifKey = key, replyText = text)
-        (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt, targetDeviceId = target)
+        (boundRouter ?: HybridTransportService.activeRouter)?.sendNotificationAction(
+            notifKey = key,
+            dismiss = false,
+            replyText = text,
+            targetDeviceId = target
+        )
     }
+
     fun triggerMirroredNotificationQuickAction(key: String, actionLabel: String, peerId: String? = null) {
-        val target = peerId ?: _uiState.value.selectedWorkspacePeerId
-        val pkt = ControlPacket.NotificationActionCommand(notifKey = key, actionLabel = actionLabel)
-        (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(pkt, targetDeviceId = target)
+        val target = resolveNotificationSourcePeer(key, peerId)
+        (boundRouter ?: HybridTransportService.activeRouter)?.sendNotificationAction(
+            notifKey = key,
+            dismiss = false,
+            actionLabel = actionLabel,
+            targetDeviceId = target
+        )
     }
     fun syncAllPersonalDataAndNotificationsNow(peerId: String? = null) {
         val target = peerId ?: _uiState.value.selectedWorkspacePeerId ?: _connectedPeers.value.firstOrNull()?.deviceId
@@ -1260,6 +1405,10 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun dismissCallOverlay() { _uiState.update { it.copy(isCallOverlayDismissed = true) } }
     fun reopenCallOverlay() { _uiState.update { it.copy(isCallOverlayDismissed = false) } }
     fun dismissCommsCapabilityNotice() { settingsStore.setDismissedCommsCapabilityNotice(true); _uiState.update { it.copy(dismissedCommsCapabilityNotice = true) } }
+    fun dismissFilesStorageNotice() { settingsStore.setDismissedFilesStorageNotice(true); _uiState.update { it.copy(dismissedFilesStorageNotice = true) } }
+    fun dismissDialerInfoNotice() { settingsStore.setDismissedDialerInfoNotice(true); _uiState.update { it.copy(dismissedDialerInfoNotice = true) } }
+    fun dismissNotificationsInfoNotice() { settingsStore.setDismissedNotificationsInfoNotice(true); _uiState.update { it.copy(dismissedNotificationsInfoNotice = true) } }
+    fun dismissAudioInfoNotice() { settingsStore.setDismissedAudioInfoNotice(true); _uiState.update { it.copy(dismissedAudioInfoNotice = true) } }
 
     // Audio / Studio
     fun getExoPlayerOrNull(): ExoPlayer? = activeAudioEngine().getExoPlayerOrNull()
@@ -1306,6 +1455,18 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun setAudioEqPreset(preset: AudioEqPreset) {
         settingsStore.setAudioEqPreset(preset)
         activeAudioEngine().setAudioEqPreset(preset)
+    }
+    fun setCustomEqBandDb(bandIndex: Int, gainDb: Float) {
+        activeAudioEngine().setCustomEqBandDb(bandIndex, gainDb)
+    }
+    fun resetCustomEqBands() {
+        activeAudioEngine().resetCustomEqBands()
+    }
+    fun setPlaybackSpeed(speed: Float) {
+        activeAudioEngine().setPlaybackSpeed(speed)
+    }
+    fun setPlaybackPitch(pitch: Float) {
+        activeAudioEngine().setPlaybackPitch(pitch)
     }
     fun setMicGainBoostDb(boostDb: Float) {
         activeAudioEngine().setMicGainBoostDb(boostDb)
@@ -1374,16 +1535,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val host = peer?.ipAddress?.takeIf { it.isNotBlank() } ?: _uiState.value.fileExplorer.selectedPeerHost
         val port = if (peer != null && peer.httpStreamPort > 0) peer.httpStreamPort else activeFileServer().getListeningPort()
         val router = boundRouter ?: HybridTransportService.activeRouter
-        if (host.isNullOrBlank()) {
-            val hasBtPeer = _connectedPeers.value.any { it.activeTransport != TransportType.NONE }
-            if (hasBtPeer && router != null) {
-                router.sendPacket(
-                    ControlPacket.BtFileListPacket(requestPath = path),
-                    targetDeviceId = peer?.deviceId,
-                    preferLowPowerBt = true
-                )
-                return
-            }
+        if (host.isNullOrBlank() && _connectedPeers.value.isEmpty()) {
             if (_uiState.value.savedPeers.isNotEmpty() && settingsStore.wakeOnDemandCommandsEnabled.value) {
                 router?.wakeAndReconnectDefaultPeer()
             }
@@ -1395,9 +1547,12 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
         val peer = _connectedPeers.value.firstOrNull { !selectedPeerId.isNullOrBlank() && it.deviceId == selectedPeerId }
             ?: _connectedPeers.value.firstOrNull { !it.ipAddress.isNullOrBlank() }
             ?: _connectedPeers.value.firstOrNull()
-        val host = peer?.ipAddress?.takeIf { it.isNotBlank() } ?: _uiState.value.fileExplorer.selectedPeerHost
+        val isBtOnlyPeer = peer != null && peer.activeTransport == TransportType.BLUETOOTH_RFCOMM && peer.ipAddress.isNullOrBlank()
+        val host = peer?.ipAddress?.takeIf { it.isNotBlank() }
+            ?: if (isBtOnlyPeer) null else _uiState.value.fileExplorer.selectedPeerHost
         val port = if (peer != null && peer.httpStreamPort > 0) peer.httpStreamPort else activeFileServer().getListeningPort()
         val out = dest ?: File(RemoteFileAndStreamServer.defaultDownloadsDirectory(getApplication()), entry.name)
+        val targetPeerId = (peer?.deviceId ?: selectedPeerId)?.takeIf { it.isNotBlank() }
         if (!host.isNullOrBlank()) {
             viewModelScope.launch {
                 val res = activeFileServer().downloadFile(host, port, entry.path, out)
@@ -1405,7 +1560,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     activeFileServer().requestBtFileDownload(entry) { pkt ->
                         (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(
                             pkt,
-                            targetDeviceId = selectedPeerId ?: peer?.deviceId,
+                            targetDeviceId = targetPeerId,
                             preferLowPowerBt = true
                         ) ?: false
                     }
@@ -1415,7 +1570,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             activeFileServer().requestBtFileDownload(entry) { pkt ->
                 (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(
                     pkt,
-                    targetDeviceId = selectedPeerId ?: peer?.deviceId,
+                    targetDeviceId = targetPeerId,
                     preferLowPowerBt = true
                 ) ?: false
             }
@@ -1436,13 +1591,19 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             ?: savedPeer?.customName?.takeIf { it.isNotBlank() }
             ?: connectedPeer?.deviceName
             ?: "Saved Device"
-        val peerIp = connectedPeer?.ipAddress ?: _uiState.value.fileExplorer.selectedPeerHost
+        val isBtOnlyPeer = connectedPeer != null &&
+            connectedPeer.activeTransport == TransportType.BLUETOOTH_RFCOMM &&
+            connectedPeer.ipAddress.isNullOrBlank()
+        val peerIp = connectedPeer?.ipAddress?.takeIf { it.isNotBlank() }
+            ?: if (isBtOnlyPeer) null else _uiState.value.fileExplorer.selectedPeerHost
         val peerPort = if (connectedPeer != null && connectedPeer.httpStreamPort > 0) {
             connectedPeer.httpStreamPort
         } else {
             RemoteFileAndStreamServer.HTTP_PORT
         }
         val isBtConnected = connectedPeer != null && connectedPeer.activeTransport != TransportType.NONE
+        val rawDest = destinationDir.ifBlank { _uiState.value.fileExplorer.currentPath }
+        val cleanDest = if (rawDest.startsWith("__BUCKET__:")) "" else rawDest
 
         activeFileServer().enqueueOrSendUriToPeer(
             peerId = selectedPeerId,
@@ -1451,7 +1612,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             peerPort = peerPort,
             isBluetoothConnected = isBtConnected,
             sourceUri = sourceUri,
-            destinationDir = destinationDir.ifBlank { _uiState.value.fileExplorer.currentPath },
+            destinationDir = cleanDest,
             onSendBtPacket = { pkt ->
                 (boundRouter ?: HybridTransportService.activeRouter)?.sendPacket(
                     pkt,

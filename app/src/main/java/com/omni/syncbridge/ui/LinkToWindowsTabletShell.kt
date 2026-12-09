@@ -44,7 +44,6 @@ import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -163,11 +162,9 @@ fun LinkToWindowsTabletShell(
                 )
 
                 // 2. Dual Transport Instant Connect Bar (Bluetooth + Standalone Wi-Fi Direct + QR)
-                ElevatedCard(
+                Surface(
                     shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -297,11 +294,9 @@ fun LinkToWindowsTabletShell(
                 }
 
                 // 3. Phone Link Quick Toggles (Quick Share, Clipboard, Audio Studio, Bag Lock)
-                ElevatedCard(
+                Surface(
                     shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -361,11 +356,9 @@ fun LinkToWindowsTabletShell(
 
                 // 4. Saved & Linked Devices List (1-tap switch or instant reconnect)
                 if (uiState.savedPeers.isNotEmpty() || connectedPeers.isNotEmpty()) {
-                    ElevatedCard(
+                    Surface(
                         shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.elevatedCardColors(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -570,20 +563,6 @@ fun LinkToWindowsTabletShell(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                                ) {
-                                    Text(
-                                        text = "${uiState.personalData.contacts.size} Contacts · ${uiState.personalData.callHistory.size} Calls · ${uiState.personalData.smsThreads.size} SMS",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
-
                                 FilledTonalButton(
                                     onClick = onRefreshDataSync,
                                     shape = RoundedCornerShape(999.dp),
@@ -632,8 +611,8 @@ fun LinkToWindowsTabletShell(
     } else {
         ResizableSplitPane(
             initialSplitFraction = 0.28f,
-            minSplitFraction = 0.21f,
-            maxSplitFraction = 0.45f,
+            minSplitFraction = 0.24f,
+            maxSplitFraction = 0.42f,
             splitKey = "link_to_windows_tablet_shell",
             modifier = modifier
                 .fillMaxSize()
@@ -674,7 +653,7 @@ private fun LinkToWindowsDeviceHeaderCard(
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+            containerColor = MaterialTheme.colorScheme.primaryContainer
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -789,7 +768,7 @@ private fun LinkToWindowsDeviceHeaderCard(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -815,7 +794,7 @@ private fun LinkToWindowsDeviceHeaderCard(
 
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -842,7 +821,7 @@ private fun LinkToWindowsDeviceHeaderCard(
                     if (activePeer.hasSimCard) {
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),

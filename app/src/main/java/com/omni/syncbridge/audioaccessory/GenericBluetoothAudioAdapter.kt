@@ -90,14 +90,13 @@ class GenericBluetoothAudioAdapter(
     override suspend fun connect(device: BluetoothDevice, saved: SavedAudioAccessory): Result<Unit> =
         withContext(Dispatchers.IO) {
             targetDevice = device
-            initSystemAudioEffectsOnce()
             _state.update {
                 it.copy(
                     displayName = saved.effectiveName,
                     brand = saved.brand,
                     formFactor = saved.formFactor,
                     connectionState = AudioAccessoryConnectionState.CONNECTING,
-                    statusNotice = "Checking Bluetooth audio..."
+                    statusNotice = "Connecting Bluetooth audio..."
                 )
             }
 
@@ -270,21 +269,6 @@ class GenericBluetoothAudioAdapter(
             BatteryTelemetry.Unknown
         }
 
-        val hasEq = systemEqualizer != null
-        val hasBass = systemBassBoost != null
-        val hasLoudness = systemLoudnessEnhancer != null
-        val caps = AudioAccessoryCapabilities.GENERIC_BLUETOOTH.copy(
-            supportsEqPresets = hasEq,
-            supportsCustom10BandEq = hasEq,
-            supportsDynamicBass = hasBass,
-            supportsVolumeEnhancer = hasLoudness
-        )
-        val notice = if (!hasEq && !hasBass && !hasLoudness) {
-            "Hardware & System DSP controls are unsupported on this Bluetooth device."
-        } else {
-            null
-        }
-
         val volumeFraction = readMediaVolumePercentage()
         val volumeLabel = if (volumeFraction >= 0) " · Vol $volumeFraction%" else ""
 
@@ -292,13 +276,14 @@ class GenericBluetoothAudioAdapter(
             it.copy(
                 connectionState = AudioAccessoryConnectionState.CONNECTED,
                 battery = telemetry,
-                capabilities = caps,
+                capabilities = AudioAccessoryCapabilities.GENERIC_BLUETOOTH,
                 isVendorControlSupported = false,
-                vendorUnsupportedNotice = notice,
+                vendorUnsupportedNotice = null,
+                lastError = null,
                 statusNotice = when {
-                    a2dpConnected && hfpConnected -> "A2DP + HFP Active$volumeLabel"
-                    a2dpConnected -> "A2DP Media Active$volumeLabel"
-                    hfpConnected -> "HFP Call Audio Active$volumeLabel"
+                    a2dpConnected && hfpConnected -> "Basic Audio Controls$volumeLabel"
+                    a2dpConnected -> "Media Audio Active$volumeLabel"
+                    hfpConnected -> "Call Audio Active$volumeLabel"
                     else -> "Connected"
                 }
             )

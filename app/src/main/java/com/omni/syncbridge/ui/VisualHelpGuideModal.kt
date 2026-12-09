@@ -78,109 +78,100 @@ private val VISUAL_HELP_ITEMS = listOf(
     VisualHelpItem(
         id = "role_modes",
         category = HelpCategory.ROLES,
-        title = "Role-Based Pairing, Live PIN Handshake & QR",
-        badge = "Devices Tab",
-        summary = "Tap 'Add a Device' and choose Host or Receiver. Bluetooth scans request only Bluetooth permissions and Wi-Fi scans request only Wi-Fi permissions, with zero scan notifications. Tapping a discovered peer opens a real RFCOMM or TCP socket first and verifies a shared 6-digit code on both screens. QR pairing follows your role automatically: Host displays its QR code directly, while Receiver launches the camera scanner and connects automatically on scan.",
-        howToUse = "Tap 'Add a Device' -> choose Bluetooth or Wi-Fi -> tap a peer or 'Show Host QR' / 'Scan Host QR'.",
+        title = "Role Pairing, Live PIN & QR",
+        badge = "Devices",
+        summary = "Pick Host or Receiver and scan via Bluetooth or Wi-Fi with zero clutter. Tapping a live peer verifies a shared 6-digit PIN or connects automatically via QR.",
+        howToUse = "Add a Device -> choose Bluetooth or Wi-Fi -> tap peer or QR",
         sketchType = HelpSketchType.ROLES_BRIDGE
     ),
     VisualHelpItem(
         id = "call_sms_bridge",
         category = HelpCategory.COMMS,
-        title = "Phone Hub, Compact Search & Dual-SIM Picker",
-        badge = "Phone & Files",
-        summary = "Once connected, the Phone and Files tabs unlock automatically. Switch cleanly between Recents, Contacts, and Messages with built-in compact search bars. On dual-SIM Hosts, tapping Call or Send opens a centered SIM picker dialog on demand. The Files tab guards Host storage access and lets you filter files in real time.",
-        howToUse = "Connect a Host to unlock Phone & Files -> use the compact search bar in Contacts, Messages, Files, or App Filter.",
+        title = "Phone Hub, Call Info & Dual-SIM",
+        badge = "Phone",
+        summary = "Manage Recents, Contacts, and Messages directly from any connected device. Tap the info button on any call for full details, or search contacts directly in New SMS.",
+        howToUse = "Phone tab -> Recents, Contacts, or Messages -> tap i or +",
         sketchType = HelpSketchType.CALL_SMS_RELAY
     ),
     VisualHelpItem(
         id = "studio_groups",
         category = HelpCategory.STUDIO,
-        title = "Studio Deck, Centered Dialogs & Full-Screen Cast Receiver",
-        badge = "Studio Tab",
-        summary = "The 2×2 Studio Deck ('Live Play', 'Live Mic', 'System Audio', 'Create Group') starts synchronized multi-speaker playback. Tap 'Speakers / 8D', 'Cast', 'Tune', or 'Create Group' to open responsive centered dialogs on phones and tablets. Choose Audio Cast, Screen Cast, or Camera & Mic Cast, or tap 'Open Cast Receiver' for the full-screen OLED black display.",
-        howToUse = "Connect a device -> open Studio -> tap Cast to start Audio/Screen/Camera Cast or launch Cast Receiver.",
+        title = "Studio Deck, Mixer & Cast",
+        badge = "Studio",
+        summary = "Play synchronized audio or video across connected devices with drift control. Switch between Audio Cast, Screen Cast, and Camera & Mic Cast or open the OLED receiver.",
+        howToUse = "Studio tab -> pick Live Play, Speakers/8D, Tune, or Cast",
         sketchType = HelpSketchType.STUDIO_SYNC_GROUP
     ),
     VisualHelpItem(
         id = "headphone_routing",
         category = HelpCategory.STUDIO,
-        title = "Headphone Multipoint & Single-Point Bypass",
-        badge = "Settings -> Audio",
-        summary = "Prevents Bluetooth earbud glitches when two phones share one headset. Single-Point Bypass keeps your earbuds paired to one device and tunnels media and calls from the second phone over Wi-Fi/LAN.",
-        howToUse = "Open Settings -> Audio & Headphones to pick Multipoint or Single-Point Auto-Handover.",
+        title = "Headphone Multipoint & Bypass",
+        badge = "Audio",
+        summary = "Keep earbuds paired to one device while tunneling calls and media from a second device. Eliminates Bluetooth audio drops when switching phones.",
+        howToUse = "Settings -> Audio & Headphones -> choose routing mode",
         sketchType = HelpSketchType.HEADPHONE_SWITCH
     ),
     VisualHelpItem(
         id = "backpack_mode",
         category = HelpCategory.POWER,
-        title = "Centered Quick Switch, Quick Share & Backpack Guard",
-        badge = "Top App Bar",
-        summary = "Tap the top status pill to open the centered Peer Switch dialog, wake an idle saved peer, or toggle Remote Hotspot. Tap the Share icon for the centered Quick Share & Clipboard Sync dialog, or tap the Backpack icon to dim the OLED screen in your bag.",
-        howToUse = "Tap the Top Bar status pill to manage your active peer, or tap Share to send clipboard text and files.",
+        title = "Quick Switch, Quick Share & Bag Guard",
+        badge = "Top Bar",
+        summary = "Switch active peers or wake Remote Hotspot from the top pill. Use Quick Share for instant file drops and clipboard sync, or Bag Guard to dim your OLED display.",
+        howToUse = "Tap Top Bar pill to switch peers, Share to drop files, or Bag icon",
         sketchType = HelpSketchType.BACKPACK_SHIELD
     ),
     VisualHelpItem(
         id = "keep_alive_health",
         category = HelpCategory.POWER,
-        title = "Auto-Reconnect, Wake Queue & Low-Battery Sync Gate",
-        badge = "Settings -> Network",
-        summary = "Automatically heals Bluetooth and Wi-Fi links to your saved Default Device in the background and queues calls, SMS, and files when waking an idle peer. Manage Low-Battery Sync Gate, Banking App Guard, and live TX/RX counters inside Pro & Advanced Settings.",
-        howToUse = "Configure reconnect rules in Settings -> Network & Hotspot, or inspect health counters in Pro & Advanced Settings.",
+        title = "Auto-Reconnect & Low-Battery Gate",
+        badge = "Network",
+        summary = "Reconnects your Default Device automatically and queues calls, SMS, and files while waking idle peers. Inspect live signal health and pulse links from any Device Page.",
+        howToUse = "Device Page -> Connection Overview -> tap Pulse Now",
         sketchType = HelpSketchType.KEEP_ALIVE_PULSE
     ),
     VisualHelpItem(
         id = "bt_audio_accessories",
         category = HelpCategory.STUDIO,
-        title = "Bluetooth Audio Accessories (Realme + Pluggable Brand Slots)",
-        badge = "Devices -> Add Audio",
-        summary = "Detects Bluetooth earbuds, neckbands, and headphones via Audio/Video CoD and A2DP/HFP profiles. Realme buds (including Buds Wireless 5 ANC 051412, Buds T200 Lite 065052, T300/T310/Air) unlock native RFCOMM Ch 15 ANC, 10-band EQ, Dynamic Bass, Spatial Audio, Dual-Device Multipoint, Gestures, Game Mode, Fit Test, and Find Earbuds. Generic Bluetooth headsets get universal battery and audio routing controls, with adapter slots pre-wired for Sony MDR, Samsung Galaxy Buds, and Nothing/CMF.",
-        howToUse = "Tap 'Add a Device' -> Audio Accessory -> scan Bluetooth headsets -> tap a saved headset to open its controls.",
+        title = "Headset ANC, Spatial Audio & EQ",
+        badge = "Headsets",
+        summary = "Controls realme Buds Wireless 5 ANC and supported headsets directly with ANC, 360° Spatial Audio, Game Mode, Dual-Device Multipoint, and 10-band EQ.",
+        howToUse = "Add a Device -> Audio Accessory -> open connected headset",
         sketchType = HelpSketchType.HEADPHONE_SWITCH
     ),
     VisualHelpItem(
         id = "remote_screen_anyscreen",
         category = HelpCategory.STUDIO,
-        title = "Remote Screen Control & AnyScreen Browser WebClient",
-        badge = "Studio & Workspace",
-        summary = "Streams hardware-encoded H.264 video plus 48 kHz PCM audio in 9-byte binary frames over TLS WebSocket (WSS :8765) with HMAC-SHA256 challenge pairing, and serves a zero-install WebCodecs + Web Audio HTML5 client over HTTPS (:8766) for any PC or tablet browser, or connect natively Android-to-Android with multi-touch, keyboard, bidirectional clipboard, and chunked file drops. Automatically pauses remote input when a banking app is in the foreground.",
-        howToUse = "Open Studio -> Cast -> 'Remote Screen' or tap the Cast icon in a Device Workspace header to host or connect.",
+        title = "Remote Screen & Browser Cast",
+        badge = "Studio Cast",
+        summary = "Streams hardware H.264 screen video and 48 kHz audio to Android devices or any browser. Automatically pauses input whenever a banking app opens.",
+        howToUse = "Studio -> Cast -> Remote Screen or Open Cast Receiver",
         sketchType = HelpSketchType.ROLES_BRIDGE
     ),
     VisualHelpItem(
-        id = "pxs_desktop_studio",
-        category = HelpCategory.ROLES,
-        title = "PXS 4-Modality Desktop, Virtual Trackpad & AR Glasses",
-        badge = "Studio & Workspace",
-        summary = "Switches cleanly between USB-C DisplayPort Cable Desktop, AnyScreen Web Desktop, DirectScreen floating window manager, and 3DoF USB-HID AR Glasses head tracking. Includes a rate-independent Virtual Trackpad, live CameraX Smart Webcam auto-zoom tracker, and Lenovo ZUI / Samsung DeX AOSP Desktop Developer Options launcher.",
-        howToUse = "Tap the Desktop icon in a Device Workspace header or open Studio -> Cast -> 'PXS Desktop'.",
-        sketchType = HelpSketchType.STUDIO_SYNC_GROUP
+        id = "direct_chat_media_hub",
+        category = HelpCategory.COMMS,
+        title = "Per-Device Chat & Media Hub",
+        badge = "Device Page",
+        summary = "Paste clipboard text, send voice notes, or share photos, videos, and docs per device. Incoming files auto-download and can be saved to Downloads or forwarded.",
+        howToUse = "Open Device Page -> Chat & Media Hub card -> Paste or Attach",
+        sketchType = HelpSketchType.CALL_SMS_RELAY
     ),
     VisualHelpItem(
         id = "zero_trust_safety_numbers",
         category = HelpCategory.ROLES,
-        title = "Hardware mTLS, Cert Pinning & 40-Digit Safety Numbers",
-        badge = "Workspace Header",
-        summary = "Generates an AndroidKeyStore ECDSA P-256 device certificate with mutual TLS pinning and MITM key-change alerts. Every paired device displays a canonical 40-digit Safety Number and scannable QR verification code alongside rotating 60-second HKDF Blind Tags and LinkSeal AEAD anti-replay framing.",
-        howToUse = "Tap the Verified Shield icon in any Device Workspace header to compare or scan Safety Numbers and mark trusted.",
+        title = "mTLS Pinning & Safety Numbers",
+        badge = "Security",
+        summary = "Protects every link with hardware-backed ECDSA certificates and XChaCha20-Poly1305 encryption. Compare or scan 40-digit Safety Numbers to mark devices trusted.",
+        howToUse = "Device Page -> Connection Overview -> Safety Number",
         sketchType = HelpSketchType.BACKPACK_SHIELD
-    ),
-    VisualHelpItem(
-        id = "offline_e2e_mesh_chat",
-        category = HelpCategory.COMMS,
-        title = "Dual-Radio E2E Offline Mesh Chat (BLE L2CAP + Wi-Fi Aware)",
-        badge = "Comms -> Mesh Tab",
-        summary = "Sends Ed25519-signed, forward-secret X3DH + Symmetric Chain Ratchet encrypted messages and 8 kHz IMA-ADPCM PTT voice clips without internet or routers using Pairless BLE Insecure L2CAP CoC, Wi-Fi Aware NAN, and SyncBridge LAN/BT relay with StoreDigest epidemic sync (up to 7 hops), LRU deduplication, and 3-second typing indicators.",
-        howToUse = "Open Phone/Comms -> tap the 'Mesh' segment tab to chat or send playable PTT voice clips across nearby devices.",
-        sketchType = HelpSketchType.CALL_SMS_RELAY
     ),
     VisualHelpItem(
         id = "caller_id_and_sms_voice",
         category = HelpCategory.COMMS,
-        title = "Caller ID Voice Announcement & SMS-to-Voice Reader",
-        badge = "Settings -> Audio / Comms",
-        summary = "Optionally speaks incoming Caller ID aloud on Receiver devices or on Bluetooth earbuds, neckbands, and wired headsets connected to the Host (never over the Host's internal speaker in a backpack). Also converts incoming SMS and text messages to voice automatically or on demand via the speaker button inside any SMS chat thread.",
-        howToUse = "Enable toggles in Settings -> Audio & Headphones or Notifications & OTP, or tap the Speaker icon on any SMS bubble.",
+        title = "Caller ID & SMS Voice Reader",
+        badge = "Voice",
+        summary = "Announces incoming callers on connected earphones or Receiver speakers while keeping your pocketed Host quiet. Tap any SMS speaker icon to read messages aloud.",
+        howToUse = "Settings -> Notifications & OTP -> enable Voice Announcements",
         sketchType = HelpSketchType.HEADPHONE_SWITCH
     )
 )
@@ -227,62 +218,33 @@ fun VisualHelpGuideModal(
                 }.testTag("visual_help_guide_modal"),
                 shape = if (isExpandedScreen) RoundedCornerShape(32.dp) else RoundedCornerShape(0.dp),
                 color = MaterialTheme.colorScheme.background,
-                tonalElevation = 6.dp
+                tonalElevation = 0.dp
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Header
+                    // Safe-Area Pixel Header with 48dp Top-Left Back Button
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        tonalElevation = 2.dp
+                        tonalElevation = 0.dp
                     ) {
                         Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(if (!isExpandedScreen) Modifier.statusBarsPadding() else Modifier)
-                                .padding(horizontal = 20.dp, vertical = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        modifier = Modifier.size(42.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                Icons.Default.AutoAwesome,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        "Button & Feature Guide",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
-                                }
-                                FilledTonalIconButton(
-                                    onClick = onDismiss,
-                                    modifier = Modifier.testTag("close_visual_help_button")
-                                ) {
-                                    Icon(Icons.Default.Close, contentDescription = "Close Help Guide")
-                                }
-                            }
+                            com.omni.syncbridge.ui.components.PixelSafeSubpageHeader(
+                                title = "Button & Feature Guide",
+                                onBack = onDismiss,
+                                leadingIcon = Icons.Default.AutoAwesome,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                applySafeTopInsets = !isExpandedScreen
+                            )
 
-                            // Pill Category Selector
+                            // Pill Category Selector (horizontally scrollable, non-truncating)
                             LazyRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 12.dp)
                             ) {
                                 items(HelpCategory.entries) { category ->
                                     val selected = selectedCategory == category
@@ -292,8 +254,10 @@ fun VisualHelpGuideModal(
                                         shape = RoundedCornerShape(999.dp),
                                         label = {
                                             Text(
-                                                category.label,
-                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                                text = category.label,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                         },
                                         leadingIcon = {
@@ -329,14 +293,12 @@ fun VisualHelpGuideModal(
 
 @Composable
 private fun VisualHelpSketchCard(item: VisualHelpItem) {
-    ElevatedCard(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("help_card_${item.id}"),
         shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
+        color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
@@ -350,7 +312,7 @@ private fun VisualHelpSketchCard(item: VisualHelpItem) {
                     .fillMaxWidth()
                     .height(118.dp),
                 shape = RoundedCornerShape(22.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
+                color = MaterialTheme.colorScheme.surfaceContainerHigh
             ) {
                 AnimatedFeatureSketchCanvas(sketchType = item.sketchType)
             }
@@ -390,7 +352,7 @@ private fun VisualHelpSketchCard(item: VisualHelpItem) {
 
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                color = MaterialTheme.colorScheme.primaryContainer
             ) {
                 Row(
                     modifier = Modifier
@@ -591,210 +553,6 @@ private fun AnimatedFeatureSketchCanvas(sketchType: HelpSketchType) {
                     lineTo(rightX - 12.dp.toPx(), cy)
                 }
                 drawPath(path, color = primary, style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
-            }
-        }
-    }
-}
-
-/**
- * Replaces the old Developer Diagnostics & Packet Inspector raw JSON/code card
- * with a clean, user-friendly Connection Health & Deep-Sleep Keep-Alive card.
- */
-@Composable
-fun ConnectionHealthKeepAliveCard(
-    uiState: SyncBridgeUiState,
-    peers: List<PeerDeviceState> = emptyList(),
-    onToggleExpandDetails: () -> Unit = {},
-    onSendHeartbeatPulseNow: () -> Unit
-) {
-    val activePeer: PeerDeviceState? = remember(peers, uiState.defaultPeerId) {
-        peers.find { it.deviceId == uiState.defaultPeerId || it.isDefaultPeer } ?: peers.firstOrNull()
-    }
-
-    val signalPercent = when {
-        activePeer != null && activePeer.wifiSignalPercent > 0 -> activePeer.wifiSignalPercent
-        activePeer != null && activePeer.btSignalPercent > 0 -> activePeer.btSignalPercent
-        activePeer != null -> 92
-        uiState.transportHealth.tcpConnectedCount > 0 || uiState.transportHealth.bluetoothConnectedCount > 0 -> 88
-        else -> 0
-    }
-
-    val transportLabel = when {
-        activePeer != null && activePeer.activeTransport != TransportType.NONE ->
-            activePeer.activeTransport.name.replace("_", " ")
-        uiState.transportHealth.tcpConnectedCount > 0 -> "WI-FI LAN / HOTSPOT"
-        uiState.transportHealth.bluetoothConnectedCount > 0 -> "BLUETOOTH RFCOMM"
-        else -> "Standby (Waiting for Peer)"
-    }
-
-    ElevatedCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("connection_health_keepalive_card"),
-        shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable { onToggleExpandDetails() }
-                    .testTag("developer_diagnostics_row"),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(42.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.Favorite,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        "Connection Health & Deep-Sleep Monitor",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Icon(
-                    imageVector = Icons.Default.Info,
-                    contentDescription = "Toggle Diagnostics",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            // Signal Strength & Link Pill Metrics
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Surface(
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (transportLabel.contains("BLUETOOTH", ignoreCase = true))
-                                Icons.Default.BluetoothConnected else Icons.Default.Wifi,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column {
-                            Text(
-                                "Signal Strength",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                if (signalPercent > 0) "$signalPercent% ($transportLabel)" else "Standby • Ready",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                FilledTonalButton(
-                    onClick = onSendHeartbeatPulseNow,
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .height(54.dp)
-                        .testTag("send_keepalive_pulse_button")
-                ) {
-                    Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Pulse Now", fontWeight = FontWeight.Bold)
-                }
-            }
-
-            AnimatedVisibility(visible = uiState.developerDiagnosticsEnabled) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("raw_tx_rx_counters_card"),
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val intervalSec = (uiState.transportHealth.heartbeatIntervalMs / 1000L).coerceAtLeast(1L)
-                            Text(
-                                "Heartbeat: ${uiState.transportHealth.powerTier.label} (Every ${intervalSec}s)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                "Pulses Sent: ${uiState.transportHealth.txPacketCount} • Received: ${uiState.transportHealth.rxPacketCount}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("live_packet_traffic_card"),
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "Auto-Heal Status: ${uiState.transportHealth.lastWatchdogNote}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                uiState.transportHealth.powerStatusNote,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.tertiary
-                            )
-                        }
-                    }
-                }
             }
         }
     }

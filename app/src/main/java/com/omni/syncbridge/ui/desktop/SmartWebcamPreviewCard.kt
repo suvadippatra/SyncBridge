@@ -112,7 +112,7 @@ fun SmartWebcamPreviewCard(
                         },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("pxs_webcam_flip")
+                            .testTag("smart_webcam_flip")
                     ) {
                         Icon(Icons.Default.Cameraswitch, contentDescription = "Switch Camera")
                     }
@@ -175,7 +175,7 @@ fun SmartWebcamPreviewCard(
                             }
                         }
                     },
-                    modifier = Modifier.testTag("pxs_webcam_toggle")
+                    modifier = Modifier.testTag("smart_webcam_toggle")
                 ) {
                     Text(if (state.isActive) "Stop" else "Auto-Zoom")
                 }
@@ -183,7 +183,7 @@ fun SmartWebcamPreviewCard(
                 if (state.isActive) {
                     FilledTonalButton(
                         onClick = { engine.resetFraming() },
-                        modifier = Modifier.testTag("pxs_webcam_reframe")
+                        modifier = Modifier.testTag("smart_webcam_reframe")
                     ) {
                         Icon(Icons.Default.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.size(4.dp))

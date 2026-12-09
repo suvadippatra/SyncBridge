@@ -49,14 +49,26 @@ class AudioAccessoryCoordinator(
         savedMacsProvider = { settingsStore.savedAudioAccessories.value.map { it.macAddress }.toSet() },
         onAudioConnectionChanged = { mac, isConnected ->
             val normalized = mac.uppercase()
-            val isSaved = settingsStore.savedAudioAccessories.value.any {
-                it.macAddress.equals(normalized, ignoreCase = true)
-            }
-            if (isSaved) {
-                scope.launch(Dispatchers.IO) {
-                    if (isConnected) {
+            scope.launch(Dispatchers.IO) {
+                if (isConnected) {
+                    val isSaved = settingsStore.savedAudioAccessories.value.any {
+                        it.macAddress.equals(normalized, ignoreCase = true)
+                    }
+                    if (isSaved) {
                         connectAccessory(normalized)
                     } else {
+                        val candidate = detector.candidates.value.firstOrNull {
+                            it.macAddress.equals(normalized, ignoreCase = true)
+                        }
+                        if (candidate != null) {
+                            autoRegisterConnectedCandidateIfNeeded(candidate)
+                        }
+                    }
+                } else {
+                    val isSaved = settingsStore.savedAudioAccessories.value.any {
+                        it.macAddress.equals(normalized, ignoreCase = true)
+                    }
+                    if (isSaved) {
                         clearDisconnectedAccessoryState(normalized)
                     }
                 }
@@ -91,6 +103,10 @@ class AudioAccessoryCoordinator(
                 detector.candidates.collect { candidates ->
                     _uiState.update { it.copy(detectedCandidates = candidates) }
                     val candidateByMac = candidates.associateBy { it.macAddress.uppercase() }
+                    // Automatically detect & register currently connected Bluetooth audio headsets
+                    candidates.filter { it.isAudioConnected }.forEach { connectedCandidate ->
+                        autoRegisterConnectedCandidateIfNeeded(connectedCandidate)
+                    }
                     settingsStore.savedAudioAccessories.value.forEach { saved ->
                         val mac = saved.macAddress.uppercase()
                         val cand = candidateByMac[mac]
@@ -170,6 +186,27 @@ class AudioAccessoryCoordinator(
             connectAccessory(saved.macAddress)
         }
         return saved
+    }
+
+    private fun autoRegisterConnectedCandidateIfNeeded(candidate: BluetoothAudioCandidate) {
+        val mac = candidate.macAddress.uppercase()
+        if (userDisconnectedMacs.contains(mac)) return
+        val normalizedNewName = candidate.name.trim()
+            .removePrefix("LE-").removePrefix("le-")
+            .removePrefix("BLE-").removePrefix("ble-")
+            .trim()
+            .lowercase()
+        val alreadyExists = settingsStore.savedAudioAccessories.value.any { existing ->
+            existing.macAddress.equals(mac, ignoreCase = true) ||
+                (normalizedNewName.isNotBlank() && existing.displayName.trim()
+                    .removePrefix("LE-").removePrefix("le-")
+                    .removePrefix("BLE-").removePrefix("ble-")
+                    .trim()
+                    .lowercase() == normalizedNewName)
+        }
+        if (!alreadyExists) {
+            addBluetoothAudioAccessory(candidate)
+        }
     }
 
     fun removeAudioAccessory(macAddress: String) {
@@ -286,8 +323,8 @@ class AudioAccessoryCoordinator(
         headphoneControllerProvider()?.selectTargetHeadphone(btDevice.address, saved.effectiveName)
 
         val result = adapter.connect(btDevice, saved)
-        if (result.isFailure && saved.adapterId != AdapterIds.GENERIC_BT && saved.adapterId != AdapterIds.REALME_RFCOMM) {
-            // Automatic seamless fallback to Generic Bluetooth Audio for non-Realme adapters
+        if (result.isFailure && saved.adapterId != AdapterIds.GENERIC_BT) {
+            // Automatic seamless fallback to Basic Bluetooth Audio controls whenever vendor protocol is unavailable
             adapterObserverJobs.remove(normalized)?.cancel()
             runCatching { adapter.disconnect() }
             val fallback = registry.createFallbackGenericAdapter(normalized, saved.effectiveName)

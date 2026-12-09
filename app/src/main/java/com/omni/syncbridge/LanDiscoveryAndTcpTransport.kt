@@ -96,7 +96,9 @@ class LanDiscoveryAndTcpTransport(
     private val onPacketReceived: (peerId: String, packet: ControlPacket, transport: TransportType) -> Unit,
     private val onPeerDisconnected: (peerId: String, transport: TransportType) -> Unit,
     private val onSocketConnected: (peerId: String, remoteIp: String) -> Unit = { _, _ -> },
-    private val onSocketConnectFailed: (peerIdOrHost: String, reason: String) -> Unit = { _, _ -> }
+    private val onSocketConnectFailed: (peerIdOrHost: String, reason: String) -> Unit = { _, _ -> },
+    private val localDeviceNameProvider: (() -> String)? = null,
+    private val preferredNetworkProvider: ((host: String) -> Network?)? = null
 ) {
     private val nsdManager: NsdManager? =
         context.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -275,6 +277,7 @@ class LanDiscoveryAndTcpTransport(
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
             if (tcpAcceptJob?.isActive != true) startTcpServer()
+            if (tcpFallbackAcceptJob?.isActive != true) startFallbackTcpServer()
             if (udpListenJob?.isActive != true) startUdpListener()
             if (roleChanged || registrationListener == null) {
                 unregisterNsdService()
@@ -375,7 +378,15 @@ class LanDiscoveryAndTcpTransport(
                     onSocketConnectFailed(targetId, "LAN transport is not running")
                     return@launch
                 }
-                val socket = openClientSocketWithOptionalTls(host, port, 3_000)
+                val socket = withTimeoutOrNull(12_000L) {
+                    withContext(Dispatchers.IO) {
+                        openClientSocketWithOptionalTls(host, port, 3_000)
+                    }
+                }
+                if (socket == null) {
+                    onSocketConnectFailed(targetId, "Wi-Fi connection timed out")
+                    return@launch
+                }
                 rawSocket = socket
                 if (!isRunning) {
                     runCatching { socket.close() }
@@ -394,8 +405,16 @@ class LanDiscoveryAndTcpTransport(
         }
     }
 
+    private fun createOutboundRawSocket(host: String): Socket {
+        val preferred = preferredNetworkProvider?.invoke(host)
+        if (preferred != null) {
+            runCatching { return preferred.socketFactory.createSocket() }
+        }
+        return Socket()
+    }
+
     private fun openClientSocketWithOptionalTls(host: String, port: Int, timeoutMs: Int): Socket {
-        val baseSocket = Socket().apply {
+        val baseSocket = createOutboundRawSocket(host).apply {
             tcpNoDelay = true
             keepAlive = true
             connect(InetSocketAddress(host, port), timeoutMs)
@@ -415,7 +434,7 @@ class LanDiscoveryAndTcpTransport(
             Log.w(TAG, "TLS handshake to $host:$port failed (${tlsErr.message}); retrying XChaCha20 TCP on :$TCP_FALLBACK_CONTROL_PORT")
             // Fallback to application-layer XChaCha20-Poly1305 authenticated TCP channel when cross-SDK TLS fails (e.g. Android 8 <-> 15)
             try {
-                Socket().apply {
+                createOutboundRawSocket(host).apply {
                     tcpNoDelay = true
                     keepAlive = true
                     connect(InetSocketAddress(host, TCP_FALLBACK_CONTROL_PORT), timeoutMs)
@@ -918,7 +937,7 @@ class LanDiscoveryAndTcpTransport(
         runCatching {
             val beacon = UdpDiscoveryBeacon(
                 deviceId = localDeviceId,
-                deviceName = localDeviceName,
+                deviceName = localDeviceNameProvider?.invoke()?.ifBlank { localDeviceName } ?: localDeviceName,
                 tcpPort = TCP_CONTROL_PORT,
                 isHubRole = isHubRole,
                 topologyMode = localTopologyMode,
@@ -944,7 +963,7 @@ class LanDiscoveryAndTcpTransport(
             serviceType = NSD_SERVICE_TYPE
             port = TCP_CONTROL_PORT
             runCatching {
-                setAttribute("dn", localDeviceName.take(32))
+                setAttribute("dn", (localDeviceNameProvider?.invoke()?.ifBlank { localDeviceName } ?: localDeviceName).take(32))
                 setAttribute("id", localDeviceId)
                 setAttribute("role", localTopologyMode.name)
                 if (blindTag.isNotBlank()) setAttribute("bt", blindTag)

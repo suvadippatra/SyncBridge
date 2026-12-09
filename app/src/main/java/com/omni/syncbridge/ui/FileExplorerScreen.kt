@@ -50,7 +50,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -129,12 +128,17 @@ fun FileExplorerScreen(
     onCancelOrRemoveTransfer: (String) -> Unit = {},
     onClearCompletedTransfers: () -> Unit = {},
     onRequestHostStorageAccess: () -> Unit = onRefreshDirectory,
-    onSelectBucketFilter: (MediaBucketFilter) -> Unit = {}
+    onSelectBucketFilter: (MediaBucketFilter) -> Unit = {},
+    dismissedFilesStorageNotice: Boolean = false,
+    onDismissFilesStorageNotice: () -> Unit = {}
 ) {
     var selectedOtherFileForDownload by remember { mutableStateOf<RemoteFileEntry?>(null) }
     var isDraggingStreamSlider by remember { mutableStateOf(false) }
     var streamScrubProgress by remember { mutableFloatStateOf(0f) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var localDismissedStorageNotice by rememberSaveable { mutableStateOf(false) }
+    var dismissedSlowBtNotice by rememberSaveable { mutableStateOf(false) }
+    var dismissedElevationBanner by rememberSaveable { mutableStateOf(false) }
 
     val primaryPeer = peers.firstOrNull()
     val hasRemotePeer = peers.isNotEmpty() || fileState.selectedPeerHost != null
@@ -158,15 +162,13 @@ fun FileExplorerScreen(
                 .padding(24.dp),
             contentAlignment = Alignment.Center
         ) {
-            ElevatedCard(
+            Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 420.dp)
                     .testTag("files_not_connected_card"),
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.elevatedCardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                )
+                color = MaterialTheme.colorScheme.surfaceContainerLow
             ) {
                 Column(
                     modifier = Modifier
@@ -235,160 +237,156 @@ fun FileExplorerScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (hasStorageAccess) {
-            // 1. Clean Toolbar & Breadcrumbs
-            item {
-                CleanFilesToolbarAndBreadcrumbsCard(
-                    currentPath = fileState.currentPath,
-                    freeSpaceBytes = fileState.freeSpaceBytes,
-                    totalSpaceBytes = fileState.totalSpaceBytes,
-                    peerLabel = primaryPeer?.deviceName ?: "Saved Device",
-                    onOpenDirectory = onOpenDirectory,
-                    onNavigateUp = onNavigateUp,
-                    onRefreshDirectory = onRefreshDirectory,
-                    onRequestUploadFile = onRequestUploadFile
+        // 1. Clean Toolbar & Breadcrumbs (always visible when a device is connected)
+        item {
+            CleanFilesToolbarAndBreadcrumbsCard(
+                currentPath = fileState.currentPath,
+                freeSpaceBytes = fileState.freeSpaceBytes,
+                totalSpaceBytes = fileState.totalSpaceBytes,
+                peerLabel = primaryPeer?.deviceName ?: "Saved Device",
+                onOpenDirectory = onOpenDirectory,
+                onNavigateUp = onNavigateUp,
+                onRefreshDirectory = onRefreshDirectory,
+                onRequestUploadFile = onRequestUploadFile
+            )
+        }
+
+        // 1A. Universal Compact Search Bar for Files
+        item {
+            CompactSearchBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                placeholder = "Search files...",
+                testTag = "files_search_input"
+            )
+        }
+
+        // 1A-2. Indexed MediaStore Bucket Filter Row (All Files, Images, Videos, Audio, Documents)
+        item {
+            MediaBucketFilterRow(
+                selectedFilter = fileState.activeBucketFilter,
+                onSelectFilter = onSelectBucketFilter
+            )
+        }
+
+        // 1A-2B. Quick Folder Jumps & Sort Selector Row
+        item {
+            val quickFolders = remember {
+                listOf(
+                    "Root" to "",
+                    "Download" to "Download",
+                    "DCIM" to "DCIM",
+                    "Pictures" to "Pictures",
+                    "Documents" to "Documents",
+                    "Movies" to "Movies",
+                    "Music" to "Music"
                 )
             }
-
-            // 1A. Universal Compact Search Bar for Files
-            item {
-                CompactSearchBar(
-                    query = searchQuery,
-                    onQueryChange = { searchQuery = it },
-                    placeholder = "Search files...",
-                    testTag = "files_search_input"
-                )
-            }
-
-            // 1A-2. Indexed MediaStore Bucket Filter Row (All Files, Images, Videos, Audio, Documents)
-            item {
-                MediaBucketFilterRow(
-                    selectedFilter = fileState.activeBucketFilter,
-                    onSelectFilter = onSelectBucketFilter
-                )
-            }
-
-            // 1A-2B. Quick Folder Jumps & Sort Selector Row
-            item {
-                val quickFolders = remember {
-                    listOf(
-                        "Root" to "",
-                        "Download" to "Download",
-                        "DCIM" to "DCIM",
-                        "Pictures" to "Pictures",
-                        "Documents" to "Documents",
-                        "Movies" to "Movies",
-                        "Music" to "Music"
-                    )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    quickFolders.forEach { (label, folderPath) ->
+                        val isSelected = fileState.activeBucketFilter == MediaBucketFilter.ALL &&
+                            fileState.currentPath.equals(folderPath, ignoreCase = true)
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            modifier = Modifier
+                                .clickable {
+                                    if (fileState.activeBucketFilter != MediaBucketFilter.ALL) {
+                                        onSelectBucketFilter(MediaBucketFilter.ALL)
+                                    }
+                                    onOpenDirectory(folderPath)
+                                }
+                                .testTag("quick_folder_${label.lowercase()}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Folder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        quickFolders.forEach { (label, folderPath) ->
-                            val isSelected = fileState.activeBucketFilter == MediaBucketFilter.ALL &&
-                                fileState.currentPath.equals(folderPath, ignoreCase = true)
+                        Icon(
+                            imageVector = Icons.Default.SwapVert,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        listOf("NAME" to "Name", "NEWEST" to "Newest", "LARGEST" to "Largest").forEach { (mode, label) ->
+                            val active = fileSortMode == mode
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (isSelected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHigh
-                                },
+                                color = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
                                 modifier = Modifier
-                                    .clickable {
-                                        if (fileState.activeBucketFilter != MediaBucketFilter.ALL) {
-                                            onSelectBucketFilter(MediaBucketFilter.ALL)
-                                        }
-                                        onOpenDirectory(folderPath)
-                                    }
-                                    .testTag("quick_folder_${label.lowercase()}")
+                                    .clickable { fileSortMode = mode }
+                                    .testTag("files_sort_${mode.lowercase()}")
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Folder,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
                             }
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SwapVert,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            listOf("NAME" to "Name", "NEWEST" to "Newest", "LARGEST" to "Largest").forEach { (mode, label) ->
-                                val active = fileSortMode == mode
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                                    modifier = Modifier
-                                        .clickable { fileSortMode = mode }
-                                        .testTag("files_sort_${mode.lowercase()}")
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Text(
-                            text = "${filteredEntries.size} items",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+                    Text(
+                        text = "${filteredEntries.size} items",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
 
-        // 1A-3. Non-blocking Inline Host Storage Permission Banner (if host storage permission not yet reported)
-        if (!hasStorageAccess) {
+        // 1A-3. Non-blocking Inline Host Storage Permission Banner (dismissible, clean wrapping)
+        if (!hasStorageAccess && !dismissedFilesStorageNotice && !localDismissedStorageNotice) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer
-                    ),
-                    shape = RoundedCornerShape(14.dp),
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("files_storage_permission_card")
@@ -412,15 +410,15 @@ fun FileExplorerScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "Grant host storage permission for full folder access",
+                                text = "Grant host storage permission for non-media files",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         FilledTonalButton(
                             onClick = onRequestHostStorageAccess,
                             modifier = Modifier.testTag("request_host_storage_access_button"),
@@ -428,13 +426,29 @@ fun FileExplorerScreen(
                         ) {
                             Text("Grant on Host", maxLines = 1, softWrap = false)
                         }
+                        IconButton(
+                            onClick = {
+                                localDismissedStorageNotice = true
+                                onDismissFilesStorageNotice()
+                            },
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("dismiss_files_storage_notice_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss storage notice",
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
         // 1A-4. Slow Bluetooth Transfer Speed Watchdog Prompt ("Switch to Wi-Fi Direct?")
-        if (fileState.isBtTransferSlowPromptVisible) {
+        if (fileState.isBtTransferSlowPromptVisible && !dismissedSlowBtNotice) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(
@@ -472,13 +486,24 @@ fun FileExplorerScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Button(
                             onClick = onTriggerTransportElevation,
                             modifier = Modifier.testTag("switch_slow_bt_to_wifi_button"),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                         ) {
                             Text("Switch to Wi-Fi", maxLines = 1, softWrap = false)
+                        }
+                        IconButton(
+                            onClick = { dismissedSlowBtNotice = true },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss slow Bluetooth notice",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 }
@@ -502,7 +527,7 @@ fun FileExplorerScreen(
         }
 
         // 2. Single Sleek Animated Auto-Elevation Progress Banner when Connected via Bluetooth Only
-        if (fileState.isTransportElevating || fileState.isBluetoothFallbackActive) {
+        if ((fileState.isTransportElevating || fileState.isBluetoothFallbackActive) && !dismissedElevationBanner) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(
@@ -554,6 +579,17 @@ fun FileExplorerScreen(
                             ) {
                                 Text("Boost Now", maxLines = 1)
                             }
+                            IconButton(
+                                onClick = { dismissedElevationBanner = true },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss boost banner",
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                         if (fileState.isTransportElevating) {
                             LinearProgressIndicator(
@@ -574,14 +610,12 @@ fun FileExplorerScreen(
                 val streamTitle = fileState.activeStreamTitle ?: "Remote Media Stream"
                 val streamMime = fileState.activeStreamMimeType ?: "video/mp4"
                 val isVideo = streamMime.startsWith("video/")
-                ElevatedCard(
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("active_stream_player_card"),
                     shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer
-                    )
+                    color = MaterialTheme.colorScheme.primaryContainer
                 ) {
                     Column(
                         modifier = Modifier
@@ -822,7 +856,7 @@ fun FileExplorerScreen(
             item {
                 Card(
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                     ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -997,11 +1031,12 @@ private fun TransfersAndOfflineQueueCard(
     onClearCompleted: () -> Unit,
     onQueueNewFile: () -> Unit
 ) {
-    ElevatedCard(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("transfers_and_offline_queue_card"),
-        shape = RoundedCornerShape(18.dp)
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
@@ -1198,11 +1233,12 @@ private fun CleanFilesToolbarAndBreadcrumbsCard(
         else ((totalSpaceBytes - freeSpaceBytes).toFloat() / totalSpaceBytes.toFloat()).coerceIn(0.05f, 0.98f)
     }
 
-    ElevatedCard(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("file_explorer_toolbar_card"),
-        shape = RoundedCornerShape(18.dp)
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier

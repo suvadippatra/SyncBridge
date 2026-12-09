@@ -351,6 +351,10 @@ class TransportRouter(
             clearConnectingPeerIfMatches(peerIdOrHost)
             removePendingOutboundPairIntent(peerIdOrHost, null, peerIdOrHost)
             refreshHealthInternal("Wi-Fi connection failed ($reason)")
+        },
+        localDeviceNameProvider = { localDeviceName },
+        preferredNetworkProvider = { host ->
+            if (host.startsWith("192.168.49.")) qrPairingManager.activeWifiDirectNetwork else null
         }
     )
 
@@ -501,11 +505,15 @@ class TransportRouter(
                 val isBusy = audioEngine.state.value.isPlayingLocalMedia ||
                     audioEngine.state.value.isStreamingRemoteFile ||
                     fileAndStreamServer.state.value.activeTransfers.isNotEmpty()
+                val isScreenOn = runCatching {
+                    context.applicationContext.getSystemService(android.os.PowerManager::class.java)?.isInteractive ?: true
+                }.getOrDefault(true)
                 idlePowerController.evaluatePowerState(
                     batteryPct = base.batteryPct,
                     tempCelsius = base.tempCelsius,
                     isBackpackMode = _health.value.isBackpackMode,
-                    hasActiveTransfersOrStreams = isBusy
+                    hasActiveTransfersOrStreams = isBusy,
+                    isScreenInteractive = isScreenOn
                 )
                 base
             },
@@ -584,8 +592,9 @@ class TransportRouter(
                 )
             },
             onSendPacket = { pkt ->
-                val targetPeerId = personalDataSyncManager.state.value.activePeerId.takeIf { it.isNotBlank() }
-                sendPacket(pkt, targetDeviceId = targetPeerId)
+                val candidatePeerId = personalDataSyncManager.state.value.activePeerId.takeIf { it.isNotBlank() }
+                val liveTargetPeerId = candidatePeerId?.takeIf { peerMap.containsKey(it) }
+                sendPacket(pkt, targetDeviceId = liveTargetPeerId)
             }
         )
     }
@@ -741,7 +750,7 @@ class TransportRouter(
         personalDataSyncManager.setSmsSyncEnabled(true)
         personalDataSyncManager.setSelectedSimSlotIndex(settingsStore.preferredOutgoingSimSlot.value)
         CallNotificationListener.onNotificationCallback = { pkt ->
-            if (notificationFilterManager.shouldForwardNotification(pkt.packageName)) {
+            if (pkt.isRemoved || notificationFilterManager.shouldForwardNotification(pkt.packageName)) {
                 sendPacket(pkt.copy(sourceDeviceId = localDeviceId))
             }
         }
@@ -1726,6 +1735,14 @@ class TransportRouter(
         }
     }
 
+    private fun scheduleConnectingPeerWatchdog(targetKey: String) {
+        if (targetKey.isBlank()) return
+        scope.launch {
+            kotlinx.coroutines.delay(12_000L)
+            clearConnectingPeerIfMatches(targetKey)
+        }
+    }
+
     private fun removePendingOutboundPairIntent(peerId: String?, btMac: String?, ipAddress: String?) {
         pendingOutboundPairIntents.entries.removeIf { (key, intent) ->
             (!peerId.isNullOrBlank() && (key.equals(peerId, ignoreCase = true) || intent.peerDeviceId.equals(peerId, ignoreCase = true))) ||
@@ -1906,6 +1923,7 @@ class TransportRouter(
         val targetConnectKey = peerDeviceId.ifBlank { btMac.ifBlank { ipAddress.orEmpty() } }
         if (targetConnectKey.isNotBlank()) {
             _connectingPeerId.value = targetConnectKey
+            scheduleConnectingPeerWatchdog(targetConnectKey)
         }
         val sessionId = "pair-${System.currentTimeMillis()}"
         val initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8)
@@ -2320,6 +2338,7 @@ class TransportRouter(
         }
         if (_connectingPeerId.value == null && normalized.isNotBlank()) {
             _connectingPeerId.value = normalized
+            scheduleConnectingPeerWatchdog(normalized)
         }
         bluetoothTransport.connectToDevice(macAddress, l2capPsmOverride = l2capPsmOverride)
         refreshHealthInternal("Connecting Bluetooth -> $macAddress")
@@ -2353,6 +2372,7 @@ class TransportRouter(
         targetDeviceId: String? = null,
         actionLabel: String? = null
     ): Boolean {
+        val resolvedTarget = targetDeviceId?.takeIf { it.isNotBlank() && peerMap.containsKey(it) }
         val sent = sendPacket(
             ControlPacket.NotificationActionCommand(
                 notifKey = notifKey,
@@ -2360,9 +2380,12 @@ class TransportRouter(
                 replyText = replyText,
                 actionLabel = actionLabel
             ),
-            targetDeviceId = targetDeviceId
+            targetDeviceId = resolvedTarget
         )
-        if (dismiss && sent) notificationFilterManager.removeLocalNotification(notifKey)
+        if (dismiss) {
+            notificationFilterManager.removeLocalNotification(notifKey)
+            MirroredNotificationPoster.cancelMirroredNotification(context, notifKey)
+        }
         return sent
     }
 
@@ -2382,6 +2405,7 @@ class TransportRouter(
     fun initiateWifiDirectPairing(peer: WifiDirectPeerInfo) {
         val targetId = peer.peerDeviceId.ifBlank { peer.deviceAddress }
         _connectingPeerId.value = targetId
+        scheduleConnectingPeerWatchdog(targetId)
         val intent = if (_health.value.isHubRole) {
             WifiDirectTransport.HUB_GROUP_OWNER_INTENT
         } else {

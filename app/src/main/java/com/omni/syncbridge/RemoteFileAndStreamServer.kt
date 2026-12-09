@@ -1,6 +1,7 @@
 package com.omni.syncbridge
 
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
@@ -274,7 +275,9 @@ class RemoteFileAndStreamServer(
         onSendBtPacket: (ControlPacket) -> Boolean = { false }
     ) {
         scope.launch {
+            val cleanDestDir = if (destinationDir.startsWith("__BUCKET__:")) "" else destinationDir
             val effectivePort = if (peerPort > 0) peerPort else HTTP_PORT
+            var directHttpAttemptedAndFailed = false
             if (!peerIp.isNullOrBlank()) {
                 val (resolvedName, resolvedSize) = OfflineFileTransferQueue.resolveUriDisplayNameAndSize(context, sourceUri)
                 val safeName = OfflineFileTransferQueue.sanitizeFileName(resolvedName)
@@ -290,16 +293,16 @@ class RemoteFileAndStreamServer(
                         bytesTransferred = 0L,
                         direction = TransferDirection.OUTGOING_SEND,
                         status = QueuedTransferStatus.TRANSFERRING,
-                        remoteTargetDir = destinationDir,
+                        remoteTargetDir = cleanDestDir,
                         localStagedOrSavedPath = sourceUri.toString(),
                         timestampMs = System.currentTimeMillis()
                     )
                     transferQueue.upsertRecord(directRecord)
-                    val fastTimeoutMs = if (isBluetoothConnected && resolvedSize <= MAX_BT_SMALL_FILE_BYTES) 2_200 else 8_000
+                    val fastTimeoutMs = if (isBluetoothConnected && resolvedSize <= MAX_BT_SMALL_FILE_BYTES) 2_500 else 8_000
                     val directRes = streamUriDirectlyToPeer(
                         peerHost = peerIp,
                         peerPort = effectivePort,
-                        remoteTargetDir = destinationDir,
+                        remoteTargetDir = cleanDestDir,
                         sourceUri = sourceUri,
                         explicitFileName = safeName,
                         totalLen = resolvedSize,
@@ -321,6 +324,7 @@ class RemoteFileAndStreamServer(
                         activityLogger?.invoke("File sent to $peerName", "$safeName (${formatSizeMb(resolvedSize)})", false)
                         return@launch
                     } else {
+                        directHttpAttemptedAndFailed = true
                         transferQueue.removeRecord(directRecord.transferId)
                     }
                 }
@@ -330,7 +334,7 @@ class RemoteFileAndStreamServer(
                 peerId = peerId,
                 peerName = peerName,
                 sourceUri = sourceUri,
-                remoteTargetDir = destinationDir
+                remoteTargetDir = cleanDestDir
             )
             if (record == null) {
                 _state.value = _state.value.copy(
@@ -341,13 +345,24 @@ class RemoteFileAndStreamServer(
             }
             val stagedFile = File(record.localStagedOrSavedPath)
             when {
-                !peerIp.isNullOrBlank() -> {
+                !peerIp.isNullOrBlank() && !directHttpAttemptedAndFailed -> {
                     executeQueuedHttpUpload(record, peerIp, effectivePort)
                 }
                 isBluetoothConnected -> {
                     if (stagedFile.length() <= MAX_BT_SMALL_FILE_BYTES) {
                         transferQueue.updateTransferProgress(record.transferId, 0L, QueuedTransferStatus.TRANSFERRING)
-                        val res = sendSmallFileOverBluetooth(stagedFile, destinationDir, onSendBtPacket)
+                        val res = sendSmallFileOverBluetooth(
+                            localFile = stagedFile,
+                            remoteTargetDir = cleanDestDir,
+                            onSendPacket = onSendBtPacket,
+                            onProgressBytes = { sentBytes ->
+                                transferQueue.updateTransferProgress(
+                                    record.transferId,
+                                    sentBytes,
+                                    QueuedTransferStatus.TRANSFERRING
+                                )
+                            }
+                        )
                         if (res.isSuccess) {
                             transferQueue.updateTransferProgress(record.transferId, record.totalBytes, QueuedTransferStatus.COMPLETED)
                             activityLogger?.invoke("BT File sent to $peerName", "${record.fileName} (${formatSizeMb(record.totalBytes)})", false)
@@ -367,7 +382,7 @@ class RemoteFileAndStreamServer(
                             record.transferId,
                             0L,
                             QueuedTransferStatus.WAITING_FOR_WIFI_BOOST,
-                            "File > 5 MB — waking Wi-Fi Direct / Hotspot automatically..."
+                            "File > 4 MB — waking Wi-Fi Direct / Hotspot automatically..."
                         )
                         _state.value = _state.value.copy(
                             isTransportElevating = true,
@@ -376,6 +391,9 @@ class RemoteFileAndStreamServer(
                         activityLogger?.invoke("File queued for Wi-Fi wake", "${record.fileName} (${formatSizeMb(record.totalBytes)})", false)
                         onRequestHighBandwidthElevation()
                     }
+                }
+                !peerIp.isNullOrBlank() -> {
+                    executeQueuedHttpUpload(record, peerIp, effectivePort)
                 }
                 else -> {
                     _state.value = _state.value.copy(
@@ -498,7 +516,14 @@ class RemoteFileAndStreamServer(
                 } else if (peer.activeTransport == TransportType.BLUETOOTH_RFCOMM) {
                     if (stagedFile.length() <= MAX_BT_SMALL_FILE_BYTES) {
                         transferQueue.updateTransferProgress(record.transferId, 0L, QueuedTransferStatus.TRANSFERRING)
-                        val res = sendSmallFileOverBluetooth(stagedFile, record.remoteTargetDir, onSendBtPacket)
+                        val res = sendSmallFileOverBluetooth(
+                            localFile = stagedFile,
+                            remoteTargetDir = record.remoteTargetDir,
+                            onProgressBytes = { sentBytes ->
+                                transferQueue.updateTransferProgress(record.transferId, sentBytes, QueuedTransferStatus.TRANSFERRING)
+                            },
+                            onSendPacket = onSendBtPacket
+                        )
                         if (res.isSuccess) {
                             transferQueue.updateTransferProgress(record.transferId, record.totalBytes, QueuedTransferStatus.COMPLETED)
                             stagedFile.delete()
@@ -591,14 +616,22 @@ class RemoteFileAndStreamServer(
             onlyBt -> {
                 _state.value = _state.value.copy(
                     selectedPeerHost = null,
-                    entries = emptyList(),
                     isLoading = true,
                     isBluetoothFallbackActive = true,
                     isTransportElevating = false,
                     lastError = null,
                     statusNote = "Browsing over Bluetooth..."
                 )
-                onRequestBtFileList?.invoke(_state.value.currentPath)
+                val sent = onRequestBtFileList?.invoke(_state.value.currentPath) == true
+                if (!sent) {
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        lastError = "Bluetooth peer did not respond",
+                        statusNote = "Bluetooth link unavailable"
+                    )
+                } else {
+                    scheduleBtListingTimeoutGuard()
+                }
             }
             else -> _state.value = _state.value.copy(selectedPeerHost = null, currentPath = "", parentPath = null, entries = emptyList(), isLoading = false, isTransportElevating = false, lastError = null, statusNote = PeerOfflineException.DEFAULT_MESSAGE)
         }
@@ -831,29 +864,54 @@ class RemoteFileAndStreamServer(
         _state.value = _state.value.copy(activeStreamUrl = null, activeStreamTitle = null, activeStreamMimeType = null, activeVideoStreamUrl = null, activeVideoTitle = null)
     }
 
-    fun buildLocalDirectoryListing(rawPath: String?): RemoteDirectoryListing {
+    fun buildLocalDirectoryListing(
+        rawPath: String?,
+        compactForBluetooth: Boolean = false
+    ): RemoteDirectoryListing {
         val root = storageRootProvider().canonicalFile
         val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: "syncbridge-default-resource-secret"
         val statRoot = runCatching { StatFs(root.absolutePath) }.getOrNull()
         val rootFree = (statRoot?.availableBytes?.takeIf { it > 0L } ?: root.usableSpace).coerceAtLeast(1024L * 1024L)
         val rootTotal = (statRoot?.totalBytes?.takeIf { it > 0L } ?: root.totalSpace).coerceAtLeast(rootFree)
+        val maxEntries = if (compactForBluetooth) 200 else 1_500
 
         if (!rawPath.isNullOrBlank() && rawPath.startsWith("__BUCKET__:")) {
             val bucketName = rawPath.removePrefix("__BUCKET__:").trim()
+            if (bucketName.equals("DOWNLOADS", ignoreCase = true)) {
+                val downloadEntries = mediaStoreEngine.queryDirectoryFallbackEntries(
+                    directoryFile = File(root, "Download"),
+                    rootDir = root,
+                    sessionSecret = secret,
+                    compactForBluetooth = compactForBluetooth,
+                    limit = maxEntries
+                )
+                return RemoteDirectoryListing(
+                    currentPath = "Download",
+                    parentPath = "",
+                    freeSpaceBytes = rootFree,
+                    totalSpaceBytes = rootTotal,
+                    entries = downloadEntries,
+                    mediaRevision = mediaStoreEngine.getMediaStoreRevision()
+                )
+            }
             val filter = runCatching { MediaBucketFilter.valueOf(bucketName) }.getOrDefault(MediaBucketFilter.ALL)
             if (filter != MediaBucketFilter.ALL) {
                 val bucketEntries = mediaStoreEngine.queryMediaBucketEntries(
                     bucketFilter = filter,
                     sessionSecret = secret
-                ).map { entry ->
+                ).take(maxEntries).map { entry ->
                     val rel = runCatching {
                         File(entry.path).canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
                     }.getOrDefault(entry.path)
-                    entry.copy(path = rel)
+                    if (compactForBluetooth) {
+                        entry.copy(path = rel, sealedResourceToken = "", sealedThumbnailToken = "")
+                    } else {
+                        entry.copy(path = rel)
+                    }
                 }
                 return RemoteDirectoryListing(
-                    currentPath = "",
-                    parentPath = null,
+                    currentPath = rawPath,
+                    parentPath = "",
                     freeSpaceBytes = rootFree,
                     totalSpaceBytes = rootTotal,
                     entries = bucketEntries,
@@ -871,19 +929,22 @@ class RemoteFileAndStreamServer(
         val stat = runCatching { StatFs(targetDir.absolutePath) }.getOrNull()
         val freeBytes = (stat?.availableBytes?.takeIf { it > 0L } ?: targetDir.usableSpace).coerceAtLeast(1024L * 1024L)
         val totalBytes = (stat?.totalBytes?.takeIf { it > 0L } ?: targetDir.totalSpace).coerceAtLeast(freeBytes)
-        val children = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+        val rawFiles = targetDir.listFiles()
+        val directChildren = rawFiles
+            ?.sortedWith(compareBy<File>({ !it.isDirectory }, { if (it.isDirectory) 0L else -it.lastModified() }, { it.name.lowercase() }))
+            ?.take(maxEntries)
             ?.map { file ->
                 val rel = file.canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
                 val isDir = file.isDirectory
                 val mime = if (isDir) "inode/directory" else guessMimeType(file.name)
                 val childCount = if (isDir) runCatching { file.list()?.size ?: 0 }.getOrDefault(0) else 0
-                val sealedRes = ResourceTokenSealer.sealResource(
+                val sealedRes = if (compactForBluetooth) "" else ResourceTokenSealer.sealResource(
                     sessionSecret = secret,
                     kind = ResourceKind.FILE,
                     targetPathOrUri = rel,
                     mimeType = mime
                 )
-                val sealedThumb = if (!isDir && (mime.startsWith("image/") || mime.startsWith("video/"))) {
+                val sealedThumb = if (!compactForBluetooth && !isDir && (mime.startsWith("image/") || mime.startsWith("video/"))) {
                     ResourceTokenSealer.sealResource(
                         sessionSecret = secret,
                         kind = ResourceKind.THUMBNAIL,
@@ -904,9 +965,63 @@ class RemoteFileAndStreamServer(
                     sealedThumbnailToken = sealedThumb
                 )
             }.orEmpty()
+
+        val mediaFallback = mediaStoreEngine.queryDirectoryFallbackEntries(
+            directoryFile = targetDir,
+            rootDir = root,
+            sessionSecret = secret,
+            compactForBluetooth = compactForBluetooth,
+            limit = maxEntries
+        )
+
+        val mergedMap = LinkedHashMap<String, RemoteFileEntry>()
+        directChildren.forEach { entry ->
+            mergedMap[entry.path] = entry
+        }
+        mediaFallback.forEach { fallbackEntry ->
+            val existing = mergedMap[fallbackEntry.path]
+            if (existing == null) {
+                mergedMap[fallbackEntry.path] = fallbackEntry
+            } else if (existing.isDirectory && existing.childCount == 0 && fallbackEntry.childCount > 0) {
+                mergedMap[fallbackEntry.path] = existing.copy(childCount = fallbackEntry.childCount)
+            }
+        }
+        val children = mergedMap.values
+            .sortedWith(compareBy<RemoteFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
+            .take(maxEntries)
+
+        // Scoped-storage fallback on Android 11-15 / restricted Android 8 when root listFiles() returns null or empty:
+        // expose virtual MediaStore category folders so File Explorer remains browsable even without All Files Access.
+        val effectiveChildren = if (children.isEmpty() && targetDir == root) {
+            listOf(
+                RemoteFileEntry(name = "Images", path = "__BUCKET__:IMAGES", isDirectory = true, sizeBytes = 0L, lastModified = 0L, mimeType = "inode/directory", bucketName = "MediaStore"),
+                RemoteFileEntry(name = "Videos", path = "__BUCKET__:VIDEOS", isDirectory = true, sizeBytes = 0L, lastModified = 0L, mimeType = "inode/directory", bucketName = "MediaStore"),
+                RemoteFileEntry(name = "Audio", path = "__BUCKET__:AUDIO", isDirectory = true, sizeBytes = 0L, lastModified = 0L, mimeType = "inode/directory", bucketName = "MediaStore"),
+                RemoteFileEntry(name = "Documents", path = "__BUCKET__:DOCUMENTS", isDirectory = true, sizeBytes = 0L, lastModified = 0L, mimeType = "inode/directory", bucketName = "MediaStore"),
+                RemoteFileEntry(name = "Downloads", path = "__BUCKET__:DOWNLOADS", isDirectory = true, sizeBytes = 0L, lastModified = 0L, mimeType = "inode/directory", bucketName = "MediaStore")
+            )
+        } else {
+            children
+        }
+
         val curRel = targetDir.relativeToOrSelf(root).path.replace('\\', '/').let { if (it == ".") "" else it }
         val parRel = if (targetDir == root) null else targetDir.parentFile?.canonicalFile?.relativeToOrSelf(root)?.path?.replace('\\', '/')?.let { if (it == ".") "" else it }
-        return RemoteDirectoryListing(curRel, parRel, freeBytes, totalBytes, children, mediaStoreEngine.getMediaStoreRevision())
+        return RemoteDirectoryListing(curRel, parRel, freeBytes, totalBytes, effectiveChildren, mediaStoreEngine.getMediaStoreRevision())
+    }
+
+    private fun scheduleBtListingTimeoutGuard() {
+        val startedToken = System.currentTimeMillis()
+        scope.launch {
+            kotlinx.coroutines.delay(9_000L)
+            val snap = _state.value
+            if (snap.isLoading && snap.isBluetoothFallbackActive && snap.entries.isEmpty()) {
+                _state.value = snap.copy(
+                    isLoading = false,
+                    lastError = "Timed out waiting for remote folder list over Bluetooth. Tap Reload to retry.",
+                    statusNote = "Bluetooth browse timed out (${startedToken % 1000})"
+                )
+            }
+        }
     }
 
     fun onBtDirectoryListingReceived(listing: RemoteDirectoryListing) {
@@ -915,7 +1030,7 @@ class RemoteFileAndStreamServer(
 
     fun requestBtFileDownload(entry: RemoteFileEntry, onSendPacket: (ControlPacket) -> Boolean): Result<Unit> {
         if (entry.sizeBytes > MAX_BT_SMALL_FILE_BYTES) {
-            val msg = "${entry.name} exceeds 5 MB Bluetooth limit — waking Wi-Fi..."
+            val msg = "${entry.name} exceeds 4 MB Bluetooth limit — waking Wi-Fi..."
             _state.value = _state.value.copy(isDownloading = false, isTransportElevating = true, lastError = msg, statusNote = msg)
             onRequestHighBandwidthElevation()
             return Result.failure(IOException(msg))
@@ -925,16 +1040,14 @@ class RemoteFileAndStreamServer(
         return if (onSendPacket(req)) Result.success(Unit) else Result.failure(IOException("Bluetooth unavailable"))
     }
 
-    private fun sealBtChunk(transferId: String, chunkIndex: Int, rawSlice: ByteArray): ByteArray {
-        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: return rawSlice
-        val key32 = XChaCha20Poly1305Engine.deriveKey32(secret.toByteArray(Charsets.UTF_8), "syncbridge-bt-file-v1")
-        return XChaCha20Poly1305Engine.sealChunk(key32, transferId, chunkIndex, rawSlice)
-    }
+    /**
+     * Transfers clean raw chunks over the paired Bluetooth RFCOMM link so two separate devices
+     * (each holding its own local HTTP session token) always reconstruct byte-for-byte identical files.
+     */
+    private fun sealBtChunk(transferId: String, chunkIndex: Int, rawSlice: ByteArray): ByteArray = rawSlice
 
     private fun openBtChunk(transferId: String, chunkIndex: Int, rawOrSealed: ByteArray): ByteArray {
-        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: return rawOrSealed
-        val key32 = XChaCha20Poly1305Engine.deriveKey32(secret.toByteArray(Charsets.UTF_8), "syncbridge-bt-file-v1")
-        return XChaCha20Poly1305Engine.openChunk(key32, transferId, chunkIndex, rawOrSealed) ?: rawOrSealed
+        return rawOrSealed
     }
 
     fun dismissBtSlowTransferPrompt() {
@@ -951,12 +1064,17 @@ class RemoteFileAndStreamServer(
     }
 
     /**
-     * Fixes FILE-4 + Smart < 4 MB Bluetooth Policy:
-     * - Files under 4 MB transfer immediately over Bluetooth RFCOMM when Bluetooth-only, sealed with XChaCha20-Poly1305.
+     * Smart <= 4 MB Bluetooth Policy:
+     * - Files up to 4 MB transfer immediately over Bluetooth RFCOMM when Bluetooth-only.
      * - Monitors transfer elapsed time; if elapsed > 5.5 seconds and progress < 70%, shows a non-intrusive
      *   1-tap prompt asking the user if they want to switch to high-speed Wi-Fi Direct.
      */
-    fun sendSmallFileOverBluetooth(localFile: File, remoteTargetDir: String, onSendPacket: (ControlPacket) -> Boolean): Result<Unit> {
+    fun sendSmallFileOverBluetooth(
+        localFile: File,
+        remoteTargetDir: String,
+        onProgressBytes: (Long) -> Unit = {},
+        onSendPacket: (ControlPacket) -> Boolean
+    ): Result<Unit> {
         val len = localFile.length()
         if (len > MAX_BT_SMALL_FILE_BYTES) {
             val msg = "${localFile.name} exceeds 4 MB Bluetooth threshold — switching to high-speed Wi-Fi..."
@@ -970,6 +1088,7 @@ class RemoteFileAndStreamServer(
             val mime = guessMimeType(localFile.name)
             val startMs = System.currentTimeMillis()
             var slowPromptShown = false
+            var sentBytes = 0L
             _state.value = _state.value.copy(
                 isUploading = true,
                 isBtTransferSlowPromptVisible = false,
@@ -981,10 +1100,12 @@ class RemoteFileAndStreamServer(
                 for (idx in 0 until totalChunks) {
                     val read = raf.read(chunkBuf)
                     val slice = if (read <= 0) ByteArray(0) else if (read == chunkBuf.size) chunkBuf else chunkBuf.copyOf(read)
-                    val sealedSlice = sealBtChunk(tid, idx, slice)
-                    val b64 = Base64.encodeToString(sealedSlice, Base64.NO_WRAP)
+                    val payloadSlice = sealBtChunk(tid, idx, slice)
+                    val b64 = Base64.encodeToString(payloadSlice, Base64.NO_WRAP)
                     val pkt = ControlPacket.BtSmallFileTransferPacket(tid, localFile.name, remoteTargetDir, mime, len, idx, totalChunks, b64, false)
                     if (!onSendPacket(pkt)) throw IOException("Bluetooth send interrupted at chunk ${idx + 1}/$totalChunks")
+                    sentBytes += slice.size.toLong()
+                    onProgressBytes(sentBytes)
                     val progress = (idx + 1).toFloat() / totalChunks.toFloat()
                     val elapsedMs = System.currentTimeMillis() - startMs
                     val showSlowPrompt = !slowPromptShown && elapsedMs >= BT_SLOW_WATCHDOG_MS && progress < 0.72f
@@ -1011,7 +1132,7 @@ class RemoteFileAndStreamServer(
                 isBtTransferSlowPromptVisible = false,
                 transferProgress = null,
                 transferLabel = null,
-                statusNote = "Sent ${localFile.name} via Bluetooth (XChaCha20-Poly1305)"
+                statusNote = "Sent ${localFile.name} via Bluetooth"
             )
         }
     }
@@ -1050,9 +1171,26 @@ class RemoteFileAndStreamServer(
         if (packet.isDownloadRequest) {
             scope.launch {
                 val root = storageRootProvider().canonicalFile
+                val extRoot = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
+                val downloadsRoot = runCatching { defaultDownloadsDirectory(context).canonicalFile }.getOrNull()
+                val allowedRoots = listOfNotNull(root, extRoot, downloadsRoot).distinctBy { it.canonicalPath }
                 val targetFile = runCatching {
-                    val c = File(packet.remotePath).let { if (it.isAbsolute) it else File(root, packet.remotePath) }.canonicalFile
-                    if (c.canonicalPath.startsWith(root.canonicalPath)) c else null
+                    val raw = packet.remotePath.trim()
+                    val candidates = buildList {
+                        val direct = File(raw)
+                        if (direct.isAbsolute) add(direct)
+                        add(File(root, raw))
+                        if (extRoot != null) add(File(extRoot, raw))
+                        if (downloadsRoot != null) add(File(downloadsRoot, raw))
+                    }
+                    candidates.mapNotNull { cand ->
+                        runCatching { cand.canonicalFile }.getOrNull()
+                    }.firstOrNull { c ->
+                        c.isFile && c.canRead() && allowedRoots.any { allowed ->
+                            c.canonicalPath == allowed.canonicalPath ||
+                                c.canonicalPath.startsWith(allowed.canonicalPath + File.separator)
+                        }
+                    }
                 }.getOrNull()
                 if (targetFile == null || !targetFile.isFile) {
                     onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File not found")); return@launch
@@ -1067,8 +1205,8 @@ class RemoteFileAndStreamServer(
                     for (idx in 0 until totalChunks) {
                         val n = raf.read(buf)
                         val slice = if (n <= 0) ByteArray(0) else if (n == buf.size) buf else buf.copyOf(n)
-                        val sealedSlice = sealBtChunk(packet.transferId, idx, slice)
-                        onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), len, idx, totalChunks, Base64.encodeToString(sealedSlice, Base64.NO_WRAP), false))
+                        val payloadSlice = sealBtChunk(packet.transferId, idx, slice)
+                        onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), len, idx, totalChunks, Base64.encodeToString(payloadSlice, Base64.NO_WRAP), false))
                         delay(12L) // Smooth RFCOMM pacing so receiver buffer never overflows
                     }
                 }
@@ -1120,6 +1258,16 @@ class RemoteFileAndStreamServer(
                     val safeName = packet.fileName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "bt_transfer.bin" }
                     val outFile = File(destDir, safeName)
                     FileOutputStream(outFile).use { out -> for (i in 0 until totalChunks) out.write(chunkMap[i] ?: ByteArray(0)); out.flush() }
+                    if (!needsApproval) {
+                        runCatching {
+                            MediaScannerConnection.scanFile(
+                                context,
+                                arrayOf(outFile.absolutePath),
+                                arrayOf(packet.mimeType.ifBlank { guessMimeType(outFile.name) }),
+                                null
+                            )
+                        }
+                    }
                     transferQueue.recordIncomingFile(
                         peerId = "",
                         peerName = "Connected Device",

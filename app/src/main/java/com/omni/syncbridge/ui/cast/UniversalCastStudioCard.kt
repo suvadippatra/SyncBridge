@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -92,8 +91,7 @@ fun UniversalCastStudioCard(
     onStartAudioCast: () -> Unit = {},
     onStartCameraMicCast: (targetIp: String) -> Unit = {},
     onStopCastSender: () -> Unit,
-    onOpenRemoteScreenDialog: () -> Unit = {},
-    onOpenPxsDesktopStudio: () -> Unit = {}
+    onOpenRemoteScreenDialog: () -> Unit = {}
 ) {
     val defaultPeerIp = remember(connectedPeers, castState.discoveredSinks) {
         connectedPeers.firstOrNull { !it.ipAddress.isNullOrBlank() }?.ipAddress
@@ -107,11 +105,12 @@ fun UniversalCastStudioCard(
         castState.mode == CastOperatingMode.SENDER_MIRACAST ||
         castState.mode == CastOperatingMode.SENDER_VIRTUAL_DESKTOP
 
-    ElevatedCard(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("universal_cast_studio_card"),
-        shape = RoundedCornerShape(22.dp)
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
@@ -321,15 +320,6 @@ fun UniversalCastStudioCard(
                                 badgeText = null,
                                 onClick = onOpenRemoteScreenDialog,
                                 testTag = "cast_option_remote_screen_anyscreen"
-                            )
-
-                            // 5. PXS 4-Modality Desktop & Virtual Trackpad
-                            CastOptionRowCard(
-                                title = "PXS Desktop Studio",
-                                icon = Icons.Default.DesktopWindows,
-                                badgeText = null,
-                                onClick = onOpenPxsDesktopStudio,
-                                testTag = "cast_option_pxs_desktop"
                             )
 
                             // Prominent Full-Screen Cast Receiver Launch Button

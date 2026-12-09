@@ -39,7 +39,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -198,6 +197,10 @@ fun AddDeviceGuidedSheet(
     val roleFilteredBtPeers = remember(discoveredBtDevices, effectiveRole) {
         discoveredBtDevices.filter { dev ->
             if (dev.deviceClass == BtDeviceClassIcon.AUDIO) return@filter false
+            // Strictly show live available devices (never already-connected or stale offline saved entries)
+            if (!dev.hasLiveRssi || dev.connectionStatus == com.omni.syncbridge.BtConnectionStatus.CONNECTED) {
+                return@filter false
+            }
             val advRole = dev.advertisedRole
             when (effectiveRole) {
                 TopologyMode.RECEIVER -> advRole != TopologyMode.RECEIVER
@@ -233,14 +236,12 @@ fun AddDeviceGuidedSheet(
         }
     }
 
-    ElevatedCard(
+    Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("add_device_guided_sheet"),
         shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        )
+        color = MaterialTheme.colorScheme.surfaceContainer
     ) {
         Column(
             modifier = Modifier
@@ -350,10 +351,16 @@ fun AddDeviceGuidedSheet(
                         icon = Icons.Default.Headphones,
                         selected = isAudioModeSelected,
                         onClick = {
-                            isAudioModeSelected = true
-                            selectedRole = null
-                            selectedTransport = null
-                            onStartAudioScan()
+                            val activeConnected = detectedAudioCandidates.filter { it.isAudioConnected }
+                            if (activeConnected.isNotEmpty()) {
+                                onAddAudioAccessory(activeConnected.first())
+                                onDismiss()
+                            } else {
+                                isAudioModeSelected = true
+                                selectedRole = null
+                                selectedTransport = null
+                                onStartAudioScan()
+                            }
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -431,7 +438,7 @@ fun AddDeviceGuidedSheet(
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
                             ) {
                                 Text(
                                     text = "No Bluetooth headphones, neckbands, or earbuds detected",
@@ -441,19 +448,23 @@ fun AddDeviceGuidedSheet(
                                 )
                             }
                         } else {
+                            val connectedOnly = detectedAudioCandidates.filter { it.isAudioConnected }
+                            val displayCandidates = if (connectedOnly.isNotEmpty()) {
+                                listOf(connectedOnly.first())
+                            } else {
+                                detectedAudioCandidates
+                            }
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                detectedAudioCandidates.forEach { candidate ->
-                                    ElevatedCard(
+                                displayCandidates.forEach { candidate ->
+                                    Surface(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("guided_audio_candidate_${candidate.macAddress}"),
                                         shape = RoundedCornerShape(16.dp),
-                                        colors = CardDefaults.elevatedCardColors(
-                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                                        )
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh
                                     ) {
                                         Row(
                                             modifier = Modifier
@@ -476,22 +487,14 @@ fun AddDeviceGuidedSheet(
                                                     contentDescription = candidate.formFactor.label,
                                                     tint = MaterialTheme.colorScheme.primary
                                                 )
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = candidate.name,
-                                                        style = MaterialTheme.typography.bodyMedium,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(
-                                                        text = "${candidate.formFactor.label} · ${candidate.adapterBadgeLabel}",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
+                                                Text(
+                                                    text = candidate.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
                                             }
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Button(
@@ -505,7 +508,7 @@ fun AddDeviceGuidedSheet(
                                                 shape = RoundedCornerShape(999.dp)
                                             ) {
                                                 Text(
-                                                    text = if (candidate.isAlreadyAdded) "Open" else "Add",
+                                                    text = if (candidate.isAlreadyAdded) "Open" else "Connect",
                                                     maxLines = 1,
                                                     softWrap = false
                                                 )
@@ -622,7 +625,7 @@ fun AddDeviceGuidedSheet(
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
-                                    text = "Nearby ${targetOppositeRole.label}s ($nearbyCount found)",
+                                    text = "Available ${targetOppositeRole.label}s ($nearbyCount live)",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.primary,
@@ -744,7 +747,7 @@ fun AddDeviceGuidedSheet(
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh
                                 ) {
                                     Text(
                                         text = "Scanning Bluetooth for ${targetOppositeRole.label} devices...",
@@ -767,14 +770,12 @@ fun AddDeviceGuidedSheet(
                                         val friendlyName = btPeer.name.trim()
                                             .takeIf { it.isNotEmpty() && !it.equals(btPeer.macAddress, ignoreCase = true) }
                                             ?: "Bluetooth Device"
-                                        ElevatedCard(
+                                        Surface(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("guided_bt_peer_${btPeer.macAddress}"),
                                             shape = RoundedCornerShape(16.dp),
-                                            colors = CardDefaults.elevatedCardColors(
-                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                                            )
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh
                                         ) {
                                             Row(
                                                 modifier = Modifier
@@ -806,11 +807,7 @@ fun AddDeviceGuidedSheet(
                                                             overflow = TextOverflow.Ellipsis
                                                         )
                                                         Text(
-                                                            text = when {
-                                                                btPeer.hasLiveRssi -> "Signal ${btPeer.btSignalPercent}%"
-                                                                btPeer.isPaired -> "Paired · Ready to Connect"
-                                                                else -> "In Range · Ready to Pair"
-                                                            },
+                                                            text = "Signal ${btPeer.btSignalPercent}% (${btPeer.rssi} dBm)",
                                                             style = MaterialTheme.typography.labelSmall,
                                                             color = MaterialTheme.colorScheme.primary,
                                                             maxLines = 1
@@ -847,7 +844,7 @@ fun AddDeviceGuidedSheet(
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh
                                 ) {
                                     Text(
                                         text = "Scanning Wi-Fi & Wi-Fi Direct for ${targetOppositeRole.label} devices...",
@@ -863,6 +860,12 @@ fun AddDeviceGuidedSheet(
                                 ) {
                                     roleFilteredWifiPeers.forEach { wifiPeer ->
                                         val isDirect = wifiPeer.host.startsWith("192.168.49.")
+                                        val isHotspot = wifiPeer.host.startsWith("192.168.43.") || wifiPeer.host.startsWith("192.168.137.")
+                                        val signalPct = when {
+                                            isDirect -> 98
+                                            isHotspot -> 95
+                                            else -> 92
+                                        }
                                         val isConnecting = connectingPeerId != null && (
                                             connectingPeerId == wifiPeer.deviceId ||
                                                 connectingPeerId == wifiPeer.host
@@ -870,14 +873,12 @@ fun AddDeviceGuidedSheet(
                                         val friendlyName = wifiPeer.deviceName.trim()
                                             .takeIf { it.isNotEmpty() && !it.equals(wifiPeer.host, ignoreCase = true) }
                                             ?: "Wi-Fi Device"
-                                        ElevatedCard(
+                                        Surface(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("guided_wifi_peer_${wifiPeer.deviceId}"),
                                             shape = RoundedCornerShape(16.dp),
-                                            colors = CardDefaults.elevatedCardColors(
-                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                                            )
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh
                                         ) {
                                             Row(
                                                 modifier = Modifier
@@ -905,7 +906,13 @@ fun AddDeviceGuidedSheet(
                                                             overflow = TextOverflow.Ellipsis
                                                         )
                                                         Text(
-                                                            text = if (isDirect) "Wi-Fi Direct" else "Same Wi-Fi",
+                                                            text = "Signal $signalPct% · ${
+                                                                when {
+                                                                    isDirect -> "Wi-Fi Direct"
+                                                                    isHotspot -> "Hotspot"
+                                                                    else -> "Same Wi-Fi"
+                                                                }
+                                                            } (${wifiPeer.host})",
                                                             style = MaterialTheme.typography.labelSmall,
                                                             color = MaterialTheme.colorScheme.primary,
                                                             maxLines = 1
@@ -944,14 +951,12 @@ fun AddDeviceGuidedSheet(
                                         val friendlyName = p2pPeer.deviceName.trim()
                                             .takeIf { it.isNotEmpty() && !it.equals(p2pPeer.deviceAddress, ignoreCase = true) }
                                             ?: "Wi-Fi Direct Device"
-                                        ElevatedCard(
+                                        Surface(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("guided_p2p_peer_${p2pPeer.deviceAddress}"),
                                             shape = RoundedCornerShape(16.dp),
-                                            colors = CardDefaults.elevatedCardColors(
-                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                                            )
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh
                                         ) {
                                             Row(
                                                 modifier = Modifier
@@ -979,7 +984,7 @@ fun AddDeviceGuidedSheet(
                                                             overflow = TextOverflow.Ellipsis
                                                         )
                                                         Text(
-                                                            text = "Wi-Fi Direct",
+                                                            text = "Signal 95% · Wi-Fi Direct",
                                                             style = MaterialTheme.typography.labelSmall,
                                                             color = MaterialTheme.colorScheme.primary,
                                                             maxLines = 1

@@ -99,11 +99,12 @@ fun ReadinessScreen(
         }
 
         // Compact 1-line Hotspot Idle Setting Row
-        OutlinedCard(
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("hotspot_auto_off_warning_card"),
-            shape = RoundedCornerShape(18.dp)
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Row(
                 modifier = Modifier
@@ -112,18 +113,14 @@ fun ReadinessScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Keep Hotspot Active When Idle",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Prevents hotspot auto-off in backpack",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "Keep Hotspot Active When Idle",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 FilledTonalButton(
                     onClick = {
                         runCatching { context.startActivity(hotspotSettingsIntent) }
@@ -133,18 +130,19 @@ fun ReadinessScreen(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("open_hotspot_settings_button")
                 ) {
-                    Text("Hotspot", style = MaterialTheme.typography.labelMedium)
+                    Text("Hotspot", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
                 }
             }
         }
 
-        // Compact 1-line Optional Default Phone Role Row (replaces 6-line paragraph from Screenshot 5)
+        // Compact 1-line Optional Default Phone Role Row
         val isDefaultDialerGranted = capabilities.firstOrNull { it.id == "default_dialer" }?.isGranted == true
-        OutlinedCard(
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("default_dialer_sms_info_card"),
-            shape = RoundedCornerShape(18.dp)
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Row(
                 modifier = Modifier
@@ -153,18 +151,14 @@ fun ReadinessScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (isDefaultDialerGranted) "Default Phone Role Active" else "Optional Call Audio Role",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Calls & SMS work without changing default apps",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = if (isDefaultDialerGranted) "Default Phone Role Active" else "Optional Call Audio Role",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 FilledTonalButton(
                     onClick = {
                         runCatching {
@@ -180,7 +174,7 @@ fun ReadinessScreen(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("optional_grant_default_role_button")
                 ) {
-                    Text("Set Role", style = MaterialTheme.typography.labelMedium)
+                    Text("Set Role", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -248,43 +242,54 @@ private fun CapabilityChecklistItem(
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = modifier.testTag("capability_card_${cap.id}")
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 54.dp)
+                .heightIn(min = 52.dp)
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = cap.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = cap.detail,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Text(
+                text = cap.title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
 
             if (cap.isGranted) {
-                Icon(
-                    imageVector = Icons.Filled.CheckCircle,
-                    contentDescription = "${cap.title} granted",
-                    tint = MaterialTheme.colorScheme.tertiary,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .testTag("capability_granted_icon_${cap.id}")
-                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.testTag("capability_granted_icon_${cap.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = "${cap.title} granted",
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Ready",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             } else if (cap.isSystemSetting) {
                 FilledTonalButton(
                     onClick = {
@@ -311,7 +316,7 @@ private fun CapabilityChecklistItem(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     modifier = Modifier.testTag("configure_${cap.id}_button")
                 ) {
-                    Text(if (cap.id == "default_dialer") "Role" else "Grant")
+                    Text(if (cap.id == "default_dialer") "Role" else "Fix", maxLines = 1, softWrap = false)
                 }
             } else {
                 FilledTonalButton(
@@ -320,7 +325,7 @@ private fun CapabilityChecklistItem(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     modifier = Modifier.testTag("grant_${cap.id}_button")
                 ) {
-                    Text("Grant")
+                    Text("Grant", maxLines = 1, softWrap = false)
                 }
             }
         }

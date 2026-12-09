@@ -59,7 +59,7 @@ data class CastSessionTelemetry(
     val launchedDesktopPackage: String? = null
 )
 
-enum class PxsProjectionModality(val label: String) {
+enum class DesktopProjectionModality(val label: String) {
     CABLE_DP_ALT("Cable DP Alt"),
     ANYSCREEN_WEB("AnyScreen Web"),
     DIRECT_SCREEN("DirectScreen"),
@@ -100,7 +100,7 @@ data class UniversalCastUiState(
     val mode: CastOperatingMode = CastOperatingMode.IDLE,
     val selectedProtocol: CastProtocolType = CastProtocolType.GOOGLE_CAST,
     val selectedContentMode: CastContentMode = CastContentMode.SCREEN_CAST,
-    val selectedModality: PxsProjectionModality = PxsProjectionModality.ANYSCREEN_WEB,
+    val selectedModality: DesktopProjectionModality = DesktopProjectionModality.ANYSCREEN_WEB,
     val receiverEnabled: Boolean = false,
     val receiverDeviceName: String = "SyncBridge Cast Display",
     val discoveredSinks: List<DiscoveredCastSink> = emptyList(),

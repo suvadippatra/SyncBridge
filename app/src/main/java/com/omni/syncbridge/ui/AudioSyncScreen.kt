@@ -45,9 +45,11 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayCircleFilled
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.SpeakerGroup
 import androidx.compose.material.icons.filled.SurroundSound
 import androidx.compose.material.icons.filled.TabletMac
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.foundation.layout.heightIn
@@ -57,7 +59,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -177,6 +178,10 @@ fun AudioSyncScreen(
     onSetLocalSpeakerMonitor: (Boolean) -> Unit = {},
     onSetAudioQualityPreset: (AudioQualityPreset) -> Unit = {},
     onSetAudioEqPreset: (AudioEqPreset) -> Unit = {},
+    onSetCustomEqBandDb: (Int, Float) -> Unit = { _, _ -> },
+    onResetCustomEqBands: () -> Unit = {},
+    onSetPlaybackSpeed: (Float) -> Unit = {},
+    onSetPlaybackPitch: (Float) -> Unit = {},
     onSetMicGainBoostDb: (Float) -> Unit = {},
     onSetAllowReceiverBroadcast: (Boolean) -> Unit = {},
     onSetAutoPlayOpenGroupAudio: (Boolean) -> Unit = {},
@@ -192,7 +197,6 @@ fun AudioSyncScreen(
     onStartCameraMicCast: (String) -> Unit = {},
     onStopCastSender: () -> Unit = {},
     onOpenRemoteScreenDialog: () -> Unit = {},
-    onOpenPxsDesktopStudio: () -> Unit = {},
     onShowOfflineToast: (String) -> Unit = {}
 ) {
     var dismissedStatusMessage by remember(audioState.statusMessage) { mutableStateOf(false) }
@@ -345,8 +349,9 @@ fun AudioSyncScreen(
 
     val deckAlpha = if (isOffline) 0.45f else 1f
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (isExpanded) {
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useInnerTwoColumns = isExpanded && maxWidth >= 820.dp
+        if (useInnerTwoColumns) {
             Row(
                 modifier = Modifier
                     .fillMaxSize()
@@ -468,6 +473,9 @@ fun AudioSyncScreen(
                                 onToggleSpeaker = onToggleSpeakerMember,
                                 onSetSpeakerVolume = onSetSpeakerVolume,
                                 onSetSpeakerPosition = onSetSpeakerPosition,
+                                onSetLocalDelayMs = onSetSpeakerDelayMs,
+                                onSetPeerDelayMs = onSetPeerSpeakerDelayMs,
+                                onRunNtpClockSync = { guardOnline { onRunNtpClockSync() } },
                                 onApplyAutoSurround = onApplyAutoSurround,
                                 onUpdateSpatialStagePosition = onUpdateSpatialStagePosition,
                                 onToggle8dOrbit = onToggle8dOrbit
@@ -488,8 +496,7 @@ fun AudioSyncScreen(
                             onStartAudioCast = { guardOnline { onStartAudioCast() } },
                             onStartCameraMicCast = { ip -> guardOnline { onStartCameraMicCast(ip) } },
                             onStopCastSender = onStopCastSender,
-                            onOpenRemoteScreenDialog = onOpenRemoteScreenDialog,
-                            onOpenPxsDesktopStudio = onOpenPxsDesktopStudio
+                            onOpenRemoteScreenDialog = onOpenRemoteScreenDialog
                         )
                     }
                     item {
@@ -501,6 +508,10 @@ fun AudioSyncScreen(
                             onSetLocalSpeakerMonitor = { guardOnline { onSetLocalSpeakerMonitor(it) } },
                             onSetAudioQualityPreset = { guardOnline { onSetAudioQualityPreset(it) } },
                             onSetAudioEqPreset = { guardOnline { onSetAudioEqPreset(it) } },
+                            onSetCustomEqBandDb = { idx, db -> guardOnline { onSetCustomEqBandDb(idx, db) } },
+                            onResetCustomEqBands = { guardOnline { onResetCustomEqBands() } },
+                            onSetPlaybackSpeed = { guardOnline { onSetPlaybackSpeed(it) } },
+                            onSetPlaybackPitch = { guardOnline { onSetPlaybackPitch(it) } },
                             onSetMicGainBoostDb = { guardOnline { onSetMicGainBoostDb(it) } },
                             onSetAllowReceiverBroadcast = { guardOnline { onSetAllowReceiverBroadcast(it) } },
                             onRunNtpClockSync = { guardOnline { onRunNtpClockSync() } }
@@ -742,6 +753,9 @@ fun AudioSyncScreen(
                         onToggleSpeaker = onToggleSpeakerMember,
                         onSetSpeakerVolume = onSetSpeakerVolume,
                         onSetSpeakerPosition = onSetSpeakerPosition,
+                        onSetLocalDelayMs = onSetSpeakerDelayMs,
+                        onSetPeerDelayMs = onSetPeerSpeakerDelayMs,
+                        onRunNtpClockSync = onRunNtpClockSync,
                         onApplyAutoSurround = onApplyAutoSurround,
                         onUpdateSpatialStagePosition = onUpdateSpatialStagePosition,
                         onToggle8dOrbit = onToggle8dOrbit
@@ -811,10 +825,6 @@ fun AudioSyncScreen(
                         onOpenRemoteScreenDialog = {
                             showCastBottomSheet = false
                             onOpenRemoteScreenDialog()
-                        },
-                        onOpenPxsDesktopStudio = {
-                            showCastBottomSheet = false
-                            onOpenPxsDesktopStudio()
                         }
                     )
                 }
@@ -871,6 +881,10 @@ fun AudioSyncScreen(
                         onSetLocalSpeakerMonitor = onSetLocalSpeakerMonitor,
                         onSetAudioQualityPreset = onSetAudioQualityPreset,
                         onSetAudioEqPreset = onSetAudioEqPreset,
+                        onSetCustomEqBandDb = onSetCustomEqBandDb,
+                        onResetCustomEqBands = onResetCustomEqBands,
+                        onSetPlaybackSpeed = onSetPlaybackSpeed,
+                        onSetPlaybackPitch = onSetPlaybackPitch,
                         onSetMicGainBoostDb = onSetMicGainBoostDb,
                         onSetAllowReceiverBroadcast = onSetAllowReceiverBroadcast,
                         onRunNtpClockSync = onRunNtpClockSync
@@ -1260,14 +1274,12 @@ private fun ReceiverListenerModeCard(
     onToggleAutoPlayOpenAudio: (Boolean) -> Unit,
     onRunClockSync: () -> Unit
 ) {
-    ElevatedCard(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("receiver_listener_mode_card"),
         shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-        )
+        color = MaterialTheme.colorScheme.secondaryContainer
     ) {
         Row(
             modifier = Modifier
@@ -1410,18 +1422,16 @@ private fun StudioGridTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    ElevatedCard(
+    Surface(
         modifier = modifier
             .clip(RoundedCornerShape(22.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = if (isActive) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHigh
-            }
-        )
+        color = if (isActive) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        }
     ) {
         Row(
             modifier = Modifier
@@ -1557,18 +1567,16 @@ private fun OngoingGroupsSearchResultsSection(
                 val isHostedByMe = group.hostDeviceId == localDeviceId || group.hostDeviceId == "local"
                 val streamLabel = MultiSpeakerAudioEngine.formatStreamTypeLabel(group.streamType)
 
-                ElevatedCard(
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("ongoing_group_card_${group.groupId}"),
                     shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = if (isJoined) {
-                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        }
-                    )
+                    color = if (isJoined) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    }
                 ) {
                     Row(
                         modifier = Modifier
@@ -1666,6 +1674,7 @@ private fun OngoingGroupsSearchResultsSection(
  * - Mic Gain Boost slider (+0 dB to +12 dB)
  * - Allow Receivers to Broadcast switch (shown when device is Host)
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StudioParametersControlCard(
     audioState: AudioEngineState,
@@ -1675,10 +1684,20 @@ private fun StudioParametersControlCard(
     onSetLocalSpeakerMonitor: (Boolean) -> Unit,
     onSetAudioQualityPreset: (AudioQualityPreset) -> Unit,
     onSetAudioEqPreset: (AudioEqPreset) -> Unit,
+    onSetCustomEqBandDb: (Int, Float) -> Unit,
+    onResetCustomEqBands: () -> Unit,
+    onSetPlaybackSpeed: (Float) -> Unit,
+    onSetPlaybackPitch: (Float) -> Unit,
     onSetMicGainBoostDb: (Float) -> Unit,
     onSetAllowReceiverBroadcast: (Boolean) -> Unit,
     onRunNtpClockSync: () -> Unit
 ) {
+    var showCustomEqSliders by remember {
+        mutableStateOf(audioState.customEqBandsDb.any { kotlin.math.abs(it) >= 0.25f })
+    }
+    val eqBandLabels = remember { listOf("60Hz", "230Hz", "910Hz", "3.6kHz", "14kHz") }
+    val speedOptions = remember { listOf(0.75f, 1.0f, 1.25f, 1.5f) }
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -1688,7 +1707,7 @@ private fun StudioParametersControlCard(
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1697,7 +1716,8 @@ private fun StudioParametersControlCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Tune,
@@ -1706,21 +1726,31 @@ private fun StudioParametersControlCard(
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
-                        text = "Studio Audio & Sync Controls",
+                        text = "Audio Tuning & Sync",
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+
+                Spacer(modifier = Modifier.width(8.dp))
 
                 FilledTonalButton(
                     onClick = onRunNtpClockSync,
                     shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("studio_resync_clock_button")
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Sync Clocks", style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        text = "Sync Clocks",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
 
@@ -1743,34 +1773,214 @@ private fun StudioParametersControlCard(
                 )
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // 2. Stream Quality Preset Popup Menu
-            SettingsPopupMenuRow(
-                title = "Stream Quality & Latency",
-                selectedValue = audioState.audioQualityPreset,
-                selectedLabel = audioState.audioQualityPreset.label,
-                options = AudioQualityPreset.entries.map { it to it.label },
-                onOptionSelected = onSetAudioQualityPreset,
-                rowTestTag = "studio_popup_quality_preset",
-                optionTagPrefix = "audio_quality"
-            )
+            // 2. Stream Quality & Latency Direct Selector (No nested popup, zero truncation)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("studio_popup_quality_preset"),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Stream Quality & Latency",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AudioQualityPreset.entries.forEach { preset ->
+                        val shortLabel = when (preset) {
+                            AudioQualityPreset.LOSSLESS_48KHZ -> "48 kHz Lossless"
+                            AudioQualityPreset.BALANCED_24KHZ -> "24 kHz Balanced"
+                            AudioQualityPreset.VOICE_BT_16KHZ -> "16 kHz Voice"
+                        }
+                        FilterChip(
+                            selected = audioState.audioQualityPreset == preset,
+                            onClick = { onSetAudioQualityPreset(preset) },
+                            label = {
+                                Text(
+                                    text = shortLabel,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("audio_quality_${preset.name.lowercase()}")
+                        )
+                    }
+                }
+            }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // 3. Acoustic EQ Preset Popup Menu
-            SettingsPopupMenuRow(
-                title = "Acoustic Equalizer (EQ)",
-                selectedValue = audioState.audioEqPreset,
-                selectedLabel = audioState.audioEqPreset.label,
-                options = AudioEqPreset.entries.map { it to it.label },
-                onOptionSelected = onSetAudioEqPreset,
-                rowTestTag = "studio_popup_eq_preset",
-                optionTagPrefix = "audio_eq"
-            )
+            // 3. Acoustic Equalizer (EQ) Direct Selector + 5-Band Custom EQ Sliders
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("studio_popup_eq_preset"),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Acoustic Equalizer (EQ)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FilledTonalButton(
+                        onClick = { showCustomEqSliders = !showCustomEqSliders },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("studio_toggle_5band_eq")
+                    ) {
+                        Text(
+                            text = if (showCustomEqSliders) "Hide 5-Band" else "5-Band EQ",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AudioEqPreset.entries.forEach { eq ->
+                        FilterChip(
+                            selected = audioState.audioEqPreset == eq,
+                            onClick = { onSetAudioEqPreset(eq) },
+                            label = {
+                                Text(
+                                    text = eq.label,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("audio_eq_${eq.name.lowercase()}")
+                        )
+                    }
+                }
 
-            // 4. Live Mic Gain Boost Slider
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                if (showCustomEqSliders) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .testTag("studio_custom_5band_eq_section")
+                    ) {
+                        eqBandLabels.forEachIndexed { idx, freqLabel ->
+                            val gain = audioState.customEqBandsDb.getOrElse(idx) { 0f }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = freqLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.width(46.dp)
+                                )
+                                Slider(
+                                    value = gain,
+                                    onValueChange = { onSetCustomEqBandDb(idx, it.roundToInt().toFloat()) },
+                                    valueRange = -6f..6f,
+                                    steps = 11,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("studio_eq_band_$idx")
+                                )
+                                val rounded = gain.roundToInt()
+                                Text(
+                                    text = if (rounded > 0) "+${rounded}dB" else "${rounded}dB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.width(42.dp)
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onResetCustomEqBands,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .testTag("studio_eq_reset_bands")
+                        ) {
+                            Text("Reset Bands", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+
+            // 4. Playback Speed & Pitch Controls
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("studio_speed_pitch_section"),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Playback Speed & Pitch",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    speedOptions.forEach { spd ->
+                        val isSelected = kotlin.math.abs(audioState.playbackSpeed - spd) < 0.03f
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSetPlaybackSpeed(spd) },
+                            label = { Text("${spd}x", maxLines = 1, softWrap = false) },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("studio_speed_${(spd * 100).roundToInt()}")
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Pitch",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.2fx", audioState.playbackPitch),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Slider(
+                    value = audioState.playbackPitch,
+                    onValueChange = { raw ->
+                        val snapped = (raw * 20f).roundToInt() / 20f
+                        onSetPlaybackPitch(snapped)
+                    },
+                    valueRange = 0.75f..1.25f,
+                    steps = 9,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("studio_pitch_slider")
+                )
+            }
+
+            // 5. Live Mic Gain Boost Slider
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1799,9 +2009,9 @@ private fun StudioParametersControlCard(
                 )
             }
 
-            // 5. Host Permission: Allow Receivers to Start Broadcasts (Zero Subtitles)
+            // 6. Host Permission: Allow Receivers to Start Broadcasts (Zero Subtitles)
             if (topologyMode == TopologyMode.HOST) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1841,6 +2051,9 @@ private fun StudioSpeakerAndSpatialAudioCard(
     onToggleSpeaker: (String, Boolean) -> Unit,
     onSetSpeakerVolume: (String, Float) -> Unit,
     onSetSpeakerPosition: (String, SpeakerPosition) -> Unit,
+    onSetLocalDelayMs: (Long) -> Unit,
+    onSetPeerDelayMs: (String, Long) -> Unit,
+    onRunNtpClockSync: () -> Unit,
     onApplyAutoSurround: () -> Unit,
     onUpdateSpatialStagePosition: (Float, Float) -> Unit,
     onToggle8dOrbit: (Boolean) -> Unit
@@ -1854,11 +2067,12 @@ private fun StudioSpeakerAndSpatialAudioCard(
         !audioState.mutedGroupMemberIds.contains("local") &&
         !localCfg.isMuted
 
-    ElevatedCard(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("connected_speakers_group_card"),
-        shape = RoundedCornerShape(24.dp)
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
             modifier = Modifier
@@ -1868,25 +2082,22 @@ private fun StudioSpeakerAndSpatialAudioCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Icon(
+                    imageVector = Icons.Default.SurroundSound,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Speakers & 8D Mixer",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SurroundSound,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "Studio Speaker & Spatial Audio",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+                )
 
                 FilledTonalButton(
                     onClick = onApplyAutoSurround,
@@ -1896,24 +2107,56 @@ private fun StudioSpeakerAndSpatialAudioCard(
                 ) {
                     Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Auto Surround", style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        text = "Auto Surround",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
 
-            // BeatSync 2D Spatial Stage & 8D Orbit Toggle Row
-            Row(
+            // Single-line FlowRow Mixer Action Pills: Sync Clocks, Calibrate, 8D Auto-Pan, 2D Stage, Reset
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FilterChip(
-                    selected = showSpatialStagePad,
-                    onClick = { showSpatialStagePad = !showSpatialStagePad },
+                    selected = audioState.isClockSyncing,
+                    onClick = onRunNtpClockSync,
                     leadingIcon = {
-                        Icon(Icons.Default.Radar, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
-                    label = { Text("2D Spatial Stage") },
-                    shape = RoundedCornerShape(999.dp)
+                    label = {
+                        Text(
+                            text = if (audioState.isClockSyncing) "Syncing..." else "Sync Clocks",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.testTag("mixer_sync_clocks_chip")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        onRunNtpClockSync()
+                        onSetLocalDelayMs(45L)
+                        peers.forEach { peer -> onSetPeerDelayMs(peer.deviceId, 0L) }
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = {
+                        Text(
+                            text = "Calibrate",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.testTag("mixer_calibrate_chip")
                 )
                 FilterChip(
                     selected = audioState.is8dOrbitEnabled,
@@ -1921,9 +2164,60 @@ private fun StudioSpeakerAndSpatialAudioCard(
                     leadingIcon = {
                         Icon(Icons.Default.SurroundSound, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
-                    label = { Text(if (audioState.is8dOrbitEnabled) "8D Orbit ON" else "8D Orbit") },
+                    label = {
+                        Text(
+                            text = if (audioState.is8dOrbitEnabled) "8D Auto-Pan ON" else "8D Auto-Pan",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.testTag("toggle_8d_orbit_chip")
+                )
+                FilterChip(
+                    selected = showSpatialStagePad,
+                    onClick = { showSpatialStagePad = !showSpatialStagePad },
+                    leadingIcon = {
+                        Icon(Icons.Default.Radar, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = {
+                        Text(
+                            text = "2D Stage",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.testTag("mixer_2d_stage_chip")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = {
+                        onToggle8dOrbit(false)
+                        onUpdateSpatialStagePosition(0f, 0f)
+                        onToggleSpeaker("local", true)
+                        onSetSpeakerVolume("local", 1.0f)
+                        onSetSpeakerPosition("local", SpeakerPosition.STEREO)
+                        onSetLocalDelayMs(45L)
+                        peers.forEach { peer ->
+                            onToggleSpeaker(peer.deviceId, true)
+                            onSetSpeakerVolume(peer.deviceId, 1.0f)
+                            onSetSpeakerPosition(peer.deviceId, SpeakerPosition.STEREO)
+                            onSetPeerDelayMs(peer.deviceId, 0L)
+                        }
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = {
+                        Text(
+                            text = "Reset",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.testTag("mixer_reset_chip")
                 )
             }
 
@@ -1937,7 +2231,7 @@ private fun StudioSpeakerAndSpatialAudioCard(
                 )
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             // Host Speaker Row
             SpatialSpeakerControlRow(
@@ -1947,16 +2241,20 @@ private fun StudioSpeakerAndSpatialAudioCard(
                 enabled = isLocalEnabled,
                 volume = localCfg.volume,
                 position = localCfg.position,
+                delayOffsetMs = audioState.masterSpeakerDelayMs,
+                delayRangeMs = 0f..250f,
                 onToggle = { onToggleSpeaker("local", it) },
                 onVolumeChange = { onSetSpeakerVolume("local", it) },
-                onPositionSelect = { onSetSpeakerPosition("local", it) }
+                onPositionSelect = { onSetSpeakerPosition("local", it) },
+                onDelayOffsetChange = onSetLocalDelayMs
             )
 
             // Connected Secondary Speaker Rows
             peers.forEach { peer ->
                 val peerCfg = audioState.speakerConfigs[peer.deviceId] ?: SpeakerConfig(deviceId = peer.deviceId)
                 val isPeerMuted = audioState.mutedGroupMemberIds.contains(peer.deviceId) || peerCfg.isMuted
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                val peerDelayMs = audioState.perDeviceOffsetsMs[peer.deviceId] ?: 0L
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SpatialSpeakerControlRow(
                     speakerId = peer.deviceId,
                     title = peer.customAliasName ?: peer.deviceName,
@@ -1964,9 +2262,12 @@ private fun StudioSpeakerAndSpatialAudioCard(
                     enabled = !isPeerMuted,
                     volume = peerCfg.volume,
                     position = peerCfg.position,
+                    delayOffsetMs = peerDelayMs,
+                    delayRangeMs = -120f..120f,
                     onToggle = { onToggleSpeaker(peer.deviceId, it) },
                     onVolumeChange = { onSetSpeakerVolume(peer.deviceId, it) },
-                    onPositionSelect = { onSetSpeakerPosition(peer.deviceId, it) }
+                    onPositionSelect = { onSetSpeakerPosition(peer.deviceId, it) },
+                    onDelayOffsetChange = { onSetPeerDelayMs(peer.deviceId, it) }
                 )
             }
         }
@@ -1981,10 +2282,14 @@ private fun SpatialSpeakerControlRow(
     enabled: Boolean,
     volume: Float,
     position: SpeakerPosition,
+    delayOffsetMs: Long,
+    delayRangeMs: ClosedFloatingPointRange<Float>,
     onToggle: (Boolean) -> Unit,
     onVolumeChange: (Float) -> Unit,
-    onPositionSelect: (SpeakerPosition) -> Unit
+    onPositionSelect: (SpeakerPosition) -> Unit,
+    onDelayOffsetChange: (Long) -> Unit
 ) {
+    val delayLabel = if (delayRangeMs.start < 0f && delayOffsetMs > 0L) "+${delayOffsetMs}ms" else "${delayOffsetMs}ms"
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -2001,7 +2306,7 @@ private fun SpatialSpeakerControlRow(
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = if (enabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    color = if (enabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.size(36.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -2022,10 +2327,12 @@ private fun SpatialSpeakerControlRow(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${position.fullLabel} · ${(volume * 100).roundToInt()}%",
+                        text = "${position.fullLabel} · ${(volume * 100).roundToInt()}% · $delayLabel",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -2076,7 +2383,7 @@ private fun SpatialSpeakerControlRow(
         ) {
             Icon(
                 imageVector = if (enabled && volume > 0.01f) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                contentDescription = null,
+                contentDescription = "Speaker Volume",
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(18.dp)
             )
@@ -2087,6 +2394,37 @@ private fun SpatialSpeakerControlRow(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("speaker_volume_slider_$speakerId")
+            )
+        }
+
+        // Per-Device Acoustic Delay Offset Slider (ms)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Timer,
+                contentDescription = "Delay Offset",
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(18.dp)
+            )
+            Slider(
+                value = delayOffsetMs.toFloat().coerceIn(delayRangeMs.start, delayRangeMs.endInclusive),
+                onValueChange = { onDelayOffsetChange(it.roundToInt().toLong()) },
+                valueRange = delayRangeMs,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("speaker_delay_slider_$speakerId")
+            )
+            Text(
+                text = delayLabel,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -2167,10 +2505,5 @@ private fun BeatSyncSpatialRoomPad(
                 )
             }
         }
-        Text(
-            text = "Drag the audio source across the room stage (or enable 8D Orbit) to pan sound across devices",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.automirrored.outlined.Message
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandMore
@@ -527,40 +528,43 @@ fun PowerModulesCategoryCard(
                 }
             }
 
-            // Low-Battery Power Task Gate (<= 20% or System Battery Saver)
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = if (powerTaskGate.isLowBatteryGated) {
-                    MaterialTheme.colorScheme.tertiaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHigh
-                },
+            // Low-Battery Power Task Gate (<= 20% or System Battery Saver) — flat row without nested box
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("low_battery_task_gate_card")
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onToggleLowBatteryGate(!powerTaskGate.autoGateEnabled) }
+                    .padding(vertical = 2.dp)
+                    .testTag("low_battery_task_gate_card"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Low-Battery Sync Gate (≤20%)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Switch(
-                        checked = powerTaskGate.autoGateEnabled,
-                        onCheckedChange = onToggleLowBatteryGate,
-                        modifier = Modifier.testTag("low_battery_gate_switch")
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Default.BatterySaver,
+                    contentDescription = "Low-Battery Sync Gate",
+                    tint = if (powerTaskGate.autoGateEnabled) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+                Text(
+                    text = "Low-Battery Sync Gate (≤20%)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = powerTaskGate.autoGateEnabled,
+                    onCheckedChange = onToggleLowBatteryGate,
+                    modifier = Modifier.testTag("low_battery_gate_switch")
+                )
             }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
 
             PowerModuleItems.forEachIndexed { index, item ->
                 val enabled = moduleStateForKey(modules, item.key)

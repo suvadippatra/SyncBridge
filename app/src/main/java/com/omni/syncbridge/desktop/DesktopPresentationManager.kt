@@ -95,11 +95,11 @@ class DesktopPresentationManager(
         activePresentation?.renderWorkspace(next)
     }
 
-    fun moveCursor(dx: Float, dy: Float): PxsPoint {
+    fun moveCursor(dx: Float, dy: Float): DesktopPoint {
         val current = _workspaceState.value
         val nextX = (current.cursorPosition.x + dx).coerceIn(0f, current.canvasWidth)
         val nextY = (current.cursorPosition.y + dy).coerceIn(0f, current.canvasHeight)
-        val nextCursor = PxsPoint(nextX, nextY)
+        val nextCursor = DesktopPoint(nextX, nextY)
         updateWorkspace(current.copy(cursorPosition = nextCursor))
         return nextCursor
     }
@@ -158,7 +158,7 @@ class DesktopPresentationManager(
                 it.copy(
                     isPresentationActive = true,
                     activeDisplayName = target.name.orEmpty().ifBlank { "Display #${target.displayId}" },
-                    statusMessage = "Projecting PXS Desktop on ${target.name}"
+                    statusMessage = "Projecting on ${target.name}"
                 )
             }
             true
@@ -207,14 +207,14 @@ class DesktopPresentationManager(
         initialWorkspace: DesktopWorkspaceState
     ) : Presentation(outerContext, display) {
 
-        private var desktopView: PxsExternalDesktopCanvasView? = null
+        private var desktopView: ExternalDesktopCanvasView? = null
         private var currentWorkspace: DesktopWorkspaceState = initialWorkspace
 
         override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
             val mode = display.mode
             val subtitle = "${display.name} · ${mode.physicalWidth}x${mode.physicalHeight} @ ${mode.refreshRate.toInt()}Hz"
-            val view = PxsExternalDesktopCanvasView(context, subtitle, currentWorkspace)
+            val view = ExternalDesktopCanvasView(context, subtitle, currentWorkspace)
             desktopView = view
             setContentView(view)
         }
@@ -225,7 +225,7 @@ class DesktopPresentationManager(
         }
     }
 
-    private class PxsExternalDesktopCanvasView(
+    private class ExternalDesktopCanvasView(
         context: Context,
         private val displaySubtitle: String,
         initialWorkspace: DesktopWorkspaceState
@@ -286,7 +286,7 @@ class DesktopPresentationManager(
 
             val topBarH = 52f
             canvas.drawRect(0f, 0f, w, topBarH, headerPaint)
-            canvas.drawText("SyncBridge PXS Desktop", 24f, 34f, textPrimaryPaint)
+            canvas.drawText("SyncBridge External Display", 24f, 34f, textPrimaryPaint)
             val subWidth = textSecondaryPaint.measureText(displaySubtitle)
             canvas.drawText(displaySubtitle, (w - subWidth - 24f).coerceAtLeast(320f), 34f, textSecondaryPaint)
 
@@ -297,7 +297,7 @@ class DesktopPresentationManager(
 
             // Snap preview overlay if dragging toward screen edge
             if (ws.activeSnapPreview != WindowSnapZone.NONE) {
-                PxsDesktopWindowManager.snapBounds(
+                DesktopWindowManager.snapBounds(
                     ws.activeSnapPreview,
                     ws.canvasWidth,
                     ws.canvasHeight,

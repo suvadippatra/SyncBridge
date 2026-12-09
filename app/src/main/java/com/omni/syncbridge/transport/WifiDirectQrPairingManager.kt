@@ -92,6 +92,10 @@ class WifiDirectQrPairingManager(
     private var clientWifiDirectCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
+    var activeWifiDirectNetwork: Network? = null
+        private set
+
+    @Volatile
     private var lastPreviewRenderMs: Long = 0L
 
     private val qrPrefs by lazy {
@@ -213,6 +217,7 @@ class WifiDirectQrPairingManager(
             val notified = java.util.concurrent.atomic.AtomicBoolean(false)
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    activeWifiDirectNetwork = network
                     runCatching { cm.bindProcessToNetwork(network) }
                     if (notified.compareAndSet(false, true)) {
                         // Allow 450ms for local route + DHCP address assignment on Android 13-15 before dialing TCP
@@ -220,9 +225,11 @@ class WifiDirectQrPairingManager(
                     }
                 }
                 override fun onLost(network: Network) {
+                    if (activeWifiDirectNetwork == network) activeWifiDirectNetwork = null
                     runCatching { cm.bindProcessToNetwork(null) }
                 }
                 override fun onUnavailable() {
+                    activeWifiDirectNetwork = null
                     runCatching { cm.bindProcessToNetwork(null) }
                     if (notified.compareAndSet(false, true)) {
                         joinViaWifiP2pConfigFallback(ssid, passphrase, targetIp, targetPort, onGroupJoined)
@@ -768,6 +775,7 @@ class WifiDirectQrPairingManager(
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
             clientWifiDirectCallback = null
         }
+        activeWifiDirectNetwork = null
         runCatching { connectivityManager?.bindProcessToNetwork(null) }
     }
 

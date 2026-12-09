@@ -7,30 +7,31 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -80,52 +81,29 @@ fun ActivityLogSubPage(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 680.dp)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    IconButton(
-                        onClick = onBack,
+            com.omni.syncbridge.ui.components.PixelSafeSubpageHeader(
+                title = "Activity Log",
+                onBack = onBack,
+                actions = {
+                    TextButton(
+                        onClick = onClearAll,
+                        enabled = entries.isNotEmpty(),
                         modifier = Modifier
-                            .size(48.dp)
-                            .testTag("activity_log_back_button")
+                            .heightIn(min = 48.dp)
+                            .testTag("activity_log_clear_button")
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back to Devices"
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
                         )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Clear")
                     }
-                    Text(
-                        text = "Activity Log",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
                 }
-
-                TextButton(
-                    onClick = onClearAll,
-                    enabled = entries.isNotEmpty(),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("activity_log_clear_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DeleteOutline,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Clear")
-                }
-            }
+            )
 
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -200,7 +178,7 @@ private fun ActivityLogEntryCard(entry: ActivityLogEntry) {
         ActivityLogCategory.ALL -> Icons.Default.History
     }
     val containerColor = if (entry.isError) {
-        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+        MaterialTheme.colorScheme.errorContainer
     } else {
         MaterialTheme.colorScheme.surfaceContainerLow
     }
@@ -215,12 +193,12 @@ private fun ActivityLogEntryCard(entry: ActivityLogEntry) {
         MaterialTheme.colorScheme.onPrimaryContainer
     }
 
-    ElevatedCard(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("activity_log_item_${entry.id}"),
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.elevatedCardColors(containerColor = containerColor)
+        color = containerColor
     ) {
         Row(
             modifier = Modifier

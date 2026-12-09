@@ -275,12 +275,41 @@ class BluetoothAudioDetector(
     }
 
     private fun publishSortedCandidates() {
-        _candidates.value = discoveredMap.values.sortedWith(
+        val sorted = discoveredMap.values.sortedWith(
             compareByDescending<BluetoothAudioCandidate> { it.isAudioConnected }
-                .thenByDescending { it.matchedAdapterId != AdapterIds.GENERIC_BT }
                 .thenByDescending { it.isBonded }
+                .thenByDescending { it.isAlreadyAdded }
+                .thenByDescending { !it.name.startsWith("LE-", ignoreCase = true) && !it.name.startsWith("BLE-", ignoreCase = true) }
+                .thenByDescending { it.matchedAdapterId != AdapterIds.GENERIC_BT }
                 .thenBy { it.name.lowercase() }
         )
+        // Deduplicate dual-mode (Classic BR/EDR + BLE GATT) entries for the same headset
+        val seenNormalizedNames = HashSet<String>()
+        val deduped = ArrayList<BluetoothAudioCandidate>(sorted.size)
+        for (candidate in sorted) {
+            val normName = normalizeAudioAccessoryName(candidate.name)
+            val isMacLike = normName.matches(Regex("^([0-9a-f]{2}[:\\-]){5}[0-9a-f]{2}$"))
+            if (normName.isBlank() || isMacLike || seenNormalizedNames.add(normName)) {
+                deduped.add(candidate)
+            }
+        }
+        val activeConnected = deduped.filter { it.isAudioConnected }
+        _candidates.value = if (activeConnected.isNotEmpty()) {
+            listOf(activeConnected.first()) + deduped.filterNot { it.isAudioConnected }
+        } else {
+            deduped
+        }
+    }
+
+    private fun normalizeAudioAccessoryName(raw: String): String {
+        return raw.trim()
+            .removePrefix("LE-").removePrefix("le-")
+            .removePrefix("BLE-").removePrefix("ble-")
+            .removePrefix("LE_").removePrefix("le_")
+            .replace(Regex("\\s*\\((ble|le|audio)\\)\\s*$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*[\\-_ ]+(ble|le|audio|gatt)\\s*$", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .lowercase()
     }
 
     private fun registerReceiverIfNeeded() {

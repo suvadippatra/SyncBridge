@@ -69,6 +69,9 @@ data class AudioEngineState(
     val localSpeakerMonitorEnabled: Boolean = true,
     val audioQualityPreset: AudioQualityPreset = AudioQualityPreset.LOSSLESS_48KHZ,
     val audioEqPreset: AudioEqPreset = AudioEqPreset.FLAT,
+    val customEqBandsDb: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
+    val playbackSpeed: Float = 1.0f,
+    val playbackPitch: Float = 1.0f,
     val micGainBoostDb: Float = 0f,
     val incomingGroupInvite: ControlPacket.StudioGroupInvitePacket? = null,
     val activeTransportMode: AudioTransportMode = AudioTransportMode.IDLE,
@@ -312,6 +315,45 @@ class MultiSpeakerAudioEngine(
             copy(
                 audioEqPreset = preset,
                 statusMessage = "Acoustic EQ: ${preset.label}"
+            )
+        }
+    }
+
+    fun setCustomEqBandDb(bandIndex: Int, gainDb: Float) {
+        if (bandIndex !in 0..4) return
+        val clamped = gainDb.coerceIn(-6f, 6f)
+        transport.mixerRuntimeState.customEqBandsDb[bandIndex] = clamped
+        updateState {
+            val updated = customEqBandsDb.toMutableList()
+            while (updated.size < 5) updated.add(0f)
+            updated[bandIndex] = clamped
+            copy(customEqBandsDb = updated)
+        }
+    }
+
+    fun resetCustomEqBands() {
+        transport.mixerRuntimeState.customEqBandsDb.fill(0f)
+        updateState { copy(customEqBandsDb = listOf(0f, 0f, 0f, 0f, 0f)) }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        playerController.applyPlaybackSpeedAndPitch(clamped, _state.value.playbackPitch)
+        updateState {
+            copy(
+                playbackSpeed = clamped,
+                statusMessage = "Playback Speed: ${String.format("%.2fx", clamped)}"
+            )
+        }
+    }
+
+    fun setPlaybackPitch(pitch: Float) {
+        val clamped = pitch.coerceIn(0.75f, 1.25f)
+        playerController.applyPlaybackSpeedAndPitch(_state.value.playbackSpeed, clamped)
+        updateState {
+            copy(
+                playbackPitch = clamped,
+                statusMessage = "Playback Pitch: ${String.format("%.2fx", clamped)}"
             )
         }
     }

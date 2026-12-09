@@ -31,6 +31,7 @@ import com.omni.syncbridge.telephony.OmniSmsMmsEngine
 import com.omni.syncbridge.telephony.SmsProviderObserver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -152,6 +153,9 @@ class PersonalDataSyncManager(
 
     @Volatile
     private var smsSyncEnabled: Boolean = true
+
+    @Volatile
+    private var lastNotifiedRemoteSmsKey: String = ""
 
     init {
         loadSentSmsCacheFromDisk()
@@ -378,16 +382,33 @@ class PersonalDataSyncManager(
     fun loadOrRequestThreadMessages(
         threadId: Long,
         address: String? = null,
-        isHubRole: Boolean = true
+        isHubRole: Boolean = true,
+        requestRemoteIfNeeded: Boolean = true
     ): List<SmsMessageEntry> {
         val cached = _state.value.threadMessagesByThreadId[threadId]
             ?: _state.value.smsThreads.firstOrNull { it.threadId == threadId }?.recentMessages
             ?: emptyList()
 
-        val localMessages = if (isHubRole && hasPermission(Manifest.permission.READ_SMS)) {
-            querySmsThreadMessages(threadId = threadId, limit = MAX_MESSAGES_PER_THREAD_DRILLDOWN)
+        val isBtOnly = isBluetoothOnlyProvider()
+        val messageLimit = if (isBtOnly) 35 else MAX_MESSAGES_PER_THREAD_DRILLDOWN
+        var effectiveThreadId = threadId
+        var localMessages = if (isHubRole && hasPermission(Manifest.permission.READ_SMS)) {
+            querySmsThreadMessages(threadId = threadId, limit = messageLimit)
         } else {
             emptyList()
+        }
+
+        // Fallback: if remote peer's threadId didn't match local Telephony DB, resolve by normalized phone address
+        if (localMessages.isEmpty() && isHubRole && !address.isNullOrBlank() && hasPermission(Manifest.permission.READ_SMS)) {
+            val normAddr = normalizePhone(address).takeLast(10)
+            if (normAddr.isNotEmpty()) {
+                val matchedThread = querySmsConversations(maxThreads = 100, maxMessagesPerThread = 5)
+                    .firstOrNull { normalizePhone(it.address).takeLast(10) == normAddr }
+                if (matchedThread != null) {
+                    effectiveThreadId = matchedThread.threadId
+                    localMessages = querySmsThreadMessages(threadId = matchedThread.threadId, limit = messageLimit)
+                }
+            }
         }
 
         val resolvedMessages = if (localMessages.isNotEmpty()) localMessages else cached
@@ -402,20 +423,24 @@ class PersonalDataSyncManager(
             threadMessagesByThreadId = updatedMap
         )
 
-        // Always request the remote SIM Host's messages for this thread as well so SIMULTANEOUS / Receiver peers get live thread messages
-        requestDataSyncFromHost(
-            requestContacts = false,
-            requestCallLogs = false,
-            requestSms = true,
-            threadId = threadId,
-            address = address
-        )
+        // Only ask remote SIM Host when triggered locally by user UI (NEVER when replying to an inbound DataSyncRequest!)
+        if (requestRemoteIfNeeded) {
+            requestDataSyncFromHost(
+                requestContacts = false,
+                requestCallLogs = false,
+                requestSms = true,
+                threadId = threadId,
+                address = address
+            )
+        }
 
         if (localMessages.isNotEmpty()) {
-            val threads = querySmsConversations()
+            // Send ONLY the requested thread's messages (never dump the entire phone's SMS DB inside a single-thread reply!)
+            val singleThreadSummary = _state.value.smsThreads.firstOrNull { it.threadId == effectiveThreadId || it.threadId == threadId }
+                ?.copy(recentMessages = localMessages.takeLast(5))
             onSendPacket(
                 ControlPacket.SmsSyncPacket(
-                    threads = threads,
+                    threads = listOfNotNull(singleThreadSummary),
                     incomingOtp = null,
                     threadId = threadId,
                     threadMessages = localMessages,
@@ -437,7 +462,7 @@ class PersonalDataSyncManager(
     ): List<SyncedContactEntry> {
         if (!hasPermission(Manifest.permission.READ_CONTACTS)) return emptyList()
         val rich = omniContactsAndCallsEngine.loadRichContacts(
-            maxContacts = maxContacts.coerceAtMost(800),
+            maxContacts = maxContacts.coerceAtMost(2_000),
             includeThumbnails = includeThumbnails
         )
         if (rich.isNotEmpty()) return rich
@@ -568,14 +593,39 @@ class PersonalDataSyncManager(
         return ok
     }
 
+    @Volatile
+    private var contactsAutoStreamJob: Job? = null
+
+    private fun dedupeAndSortContacts(items: List<SyncedContactEntry>): List<SyncedContactEntry> {
+        return items
+            .distinctBy { entry ->
+                val cleanId = entry.contactId.trim()
+                val normPhone = normalizePhone(entry.phoneNumber)
+                if (cleanId.isNotEmpty() && normPhone.isNotEmpty()) "${cleanId}_$normPhone"
+                else if (cleanId.isNotEmpty()) cleanId
+                else "${entry.displayName.lowercase()}_$normPhone"
+            }
+            .sortedWith(
+                compareByDescending<SyncedContactEntry> { it.isStarred }
+                    .thenBy { it.displayName.lowercase() }
+            )
+    }
+
     fun syncContactsToPeers(
         pageOffset: Int = 0,
-        pageSize: Int = adaptivePageSize()
+        pageSize: Int = adaptivePageSize(),
+        autoStreamRemainingPages: Boolean = (pageOffset == 0)
     ): List<SyncedContactEntry> {
-        val includeThumbs = !isBluetoothOnlyProvider()
-        val allContacts = queryLocalContacts(maxContacts = Int.MAX_VALUE, includeThumbnails = includeThumbs)
+        val isBtOnly = isBluetoothOnlyProvider()
+        val includeThumbs = !isBtOnly
+        val allContacts = queryLocalContacts(maxContacts = 2_000, includeThumbnails = includeThumbs)
         val safeOffset = pageOffset.coerceAtLeast(0)
-        val page = allContacts.drop(safeOffset).take(pageSize.coerceAtLeast(1))
+        val effectivePageSize = if (pageOffset == 0) {
+            if (isBtOnly) pageSize.coerceAtLeast(80) else pageSize.coerceAtLeast(150)
+        } else {
+            pageSize.coerceAtLeast(1)
+        }
+        val page = allContacts.drop(safeOffset).take(effectivePageSize)
         val hasMore = (safeOffset + page.size) < allContacts.size
         val now = System.currentTimeMillis()
         val packet = ControlPacket.ContactsSyncPacket(
@@ -587,21 +637,58 @@ class PersonalDataSyncManager(
         )
         val sent = onSendPacket(packet)
         val merged = if (safeOffset > 0) {
-            (_state.value.contacts + page).distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
+            dedupeAndSortContacts(_state.value.contacts + page)
         } else {
-            page
+            dedupeAndSortContacts(allContacts)
         }
         _state.value = _state.value.copy(
             contacts = merged,
             hasMoreContacts = hasMore,
             lastContactsSyncMs = now,
             lastStatusNote = if (sent) {
-                "Synced ${page.size} contacts to peer(s)"
+                if (hasMore) "Syncing ${page.size}/${allContacts.size} contacts..."
+                else "Synced ${allContacts.size} contacts to peer(s)"
             } else {
                 "Loaded ${merged.size} local contacts"
             }
         )
         persistCurrentPeerSnapshot()
+
+        // Automatically stream remaining contact pages in compact paced batches so ALL contacts
+        // sync reliably without overflowing RFCOMM frames or stopping at page 0.
+        if (autoStreamRemainingPages && sent && hasMore) {
+            contactsAutoStreamJob?.cancel()
+            val streamChunkSize = if (isBtOnly) 80 else 150
+            val pacingMs = if (isBtOnly) 85L else 20L
+            contactsAutoStreamJob = scope.launch {
+                var nextOffset = safeOffset + page.size
+                while (nextOffset < allContacts.size) {
+                    delay(pacingMs)
+                    val nextSlice = allContacts.drop(nextOffset).take(streamChunkSize)
+                    if (nextSlice.isEmpty()) break
+                    val moreRemaining = (nextOffset + nextSlice.size) < allContacts.size
+                    val sentPage = onSendPacket(
+                        ControlPacket.ContactsSyncPacket(
+                            contacts = nextSlice,
+                            syncedAtMs = System.currentTimeMillis(),
+                            pageOffset = nextOffset,
+                            hasMore = moreRemaining,
+                            sourceDeviceId = localDeviceIdProvider()
+                        )
+                    )
+                    if (!sentPage) break
+                    nextOffset += nextSlice.size
+                    _state.value = _state.value.copy(
+                        hasMoreContacts = moreRemaining,
+                        lastStatusNote = if (moreRemaining) {
+                            "Syncing $nextOffset/${allContacts.size} contacts..."
+                        } else {
+                            "Synced all ${allContacts.size} contacts"
+                        }
+                    )
+                }
+            }
+        }
         return merged
     }
 
@@ -612,14 +699,10 @@ class PersonalDataSyncManager(
         } else {
             _state.value.contacts
         }
-        val merged = if (packet.pageOffset > 0) {
-            (baseContacts + packet.contacts)
-                .distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
-        } else if (packet.contacts.isNotEmpty()) {
-            (packet.contacts + baseContacts)
-                .distinctBy { "${it.contactId}_${normalizePhone(it.phoneNumber)}" }
-        } else {
-            baseContacts
+        val merged = when {
+            packet.pageOffset > 0 -> dedupeAndSortContacts(baseContacts + packet.contacts)
+            packet.contacts.isNotEmpty() -> dedupeAndSortContacts(packet.contacts + baseContacts)
+            else -> baseContacts
         }
         val now = if (packet.syncedAtMs > 0L) packet.syncedAtMs else System.currentTimeMillis()
         if (sourceId.isNotEmpty()) {
@@ -633,7 +716,11 @@ class PersonalDataSyncManager(
             contacts = merged,
             hasMoreContacts = packet.hasMore,
             lastContactsSyncMs = now,
-            lastStatusNote = "Received ${packet.contacts.size} contacts from SIM Host"
+            lastStatusNote = if (packet.hasMore) {
+                "Synced ${merged.size} contacts (loading more...)"
+            } else {
+                "Synced ${merged.size} contacts"
+            }
         )
         persistCurrentPeerSnapshot()
     }
@@ -802,15 +889,30 @@ class PersonalDataSyncManager(
         pageOffset: Int = 0,
         pageSize: Int = adaptivePageSize()
     ): List<SmsThreadSummary> {
-        val allThreads = querySmsConversations()
+        val isBtOnly = isBluetoothOnlyProvider()
+        val effectivePageSize = if (isBtOnly) pageSize.coerceIn(1, 20) else pageSize.coerceAtLeast(1)
+        val inlineMessagesCap = if (isBtOnly) 4 else MAX_MESSAGES_PER_THREAD
+        val allThreads = querySmsConversations(maxMessagesPerThread = inlineMessagesCap)
             .filter { sinceTimestampMs <= 0L || it.lastTimestampMs > sinceTimestampMs }
         val safeOffset = pageOffset.coerceAtLeast(0)
-        val page = allThreads.drop(safeOffset).take(pageSize.coerceAtLeast(1))
+        val page = allThreads.drop(safeOffset).take(effectivePageSize).map { thread ->
+            if (isBtOnly) {
+                thread.copy(
+                    snippet = thread.snippet.take(240),
+                    recentMessages = thread.recentMessages.takeLast(inlineMessagesCap).map { m ->
+                        m.copy(body = m.body.take(600))
+                    }
+                )
+            } else {
+                thread
+            }
+        }
         val hasMore = (safeOffset + page.size) < allThreads.size
         val now = System.currentTimeMillis()
         val activeTid = _state.value.activeThreadId ?: page.firstOrNull()?.threadId
+        val activeLimit = if (isBtOnly) 25 else MAX_MESSAGES_PER_THREAD_DRILLDOWN
         val activeMessages = if (activeTid != null) {
-            querySmsThreadMessages(activeTid, MAX_MESSAGES_PER_THREAD_DRILLDOWN).ifEmpty {
+            querySmsThreadMessages(activeTid, activeLimit).ifEmpty {
                 page.firstOrNull { it.threadId == activeTid }?.recentMessages ?: emptyList()
             }
         } else {
@@ -913,8 +1015,12 @@ class PersonalDataSyncManager(
             )
         }
 
+        val isBtOnly = isBluetoothOnlyProvider()
+        val wireThreads = currentThreads.take(if (isBtOnly) 15 else 30).map { t ->
+            if (isBtOnly) t.copy(recentMessages = t.recentMessages.takeLast(4)) else t
+        }
         val packet = ControlPacket.SmsSyncPacket(
-            threads = currentThreads,
+            threads = wireThreads,
             incomingOtp = otpPayload,
             sourceDeviceId = localDeviceIdProvider()
         )
@@ -1027,12 +1133,22 @@ class PersonalDataSyncManager(
             postHighPriorityOtpNotification(otp)
         }
 
-        // Trigger optional SMS voice announcement if a brand-new incoming message arrived in the latest thread
+        // Trigger SMS heads-up notification + optional voice announcement if a brand-new incoming message arrived
         if (packet.pageOffset == 0 && packet.threadId == null) {
             val newestThread = packet.threads.maxByOrNull { it.lastTimestampMs }
             val newestIncoming = newestThread?.recentMessages?.lastOrNull { !it.isOutgoing }
             if (newestThread != null && newestIncoming != null && (now - newestIncoming.timestampMs) <= 45_000L) {
                 val senderLabel = newestThread.contactName?.takeIf { it.isNotBlank() } ?: newestThread.address
+                val smsDedupeKey = "${newestThread.address}_${newestIncoming.timestampMs}_${newestIncoming.body.hashCode()}"
+                if (otp == null && smsDedupeKey != lastNotifiedRemoteSmsKey) {
+                    lastNotifiedRemoteSmsKey = smsDedupeKey
+                    postIncomingRemoteSmsNotification(
+                        senderDisplayName = senderLabel,
+                        senderNumber = newestThread.address,
+                        body = newestIncoming.body,
+                        timestampMs = newestIncoming.timestampMs
+                    )
+                }
                 onIncomingSmsForVoiceAnnouncement(senderLabel, newestIncoming.body, newestIncoming.timestampMs)
             }
         }
@@ -1348,12 +1464,13 @@ class PersonalDataSyncManager(
     fun handleDataSyncRequest(request: ControlPacket.DataSyncRequest) {
         scope.launch {
             if (request.scope == DataSyncScope.GET_THREAD_MESSAGES || request.threadId != null) {
-                val targetTid = request.threadId ?: querySmsConversations().firstOrNull()?.threadId
+                val targetTid = request.threadId ?: querySmsConversations(maxThreads = 5, maxMessagesPerThread = 2).firstOrNull()?.threadId
                 if (targetTid != null) {
                     loadOrRequestThreadMessages(
                         threadId = targetTid,
                         address = request.address,
-                        isHubRole = true
+                        isHubRole = true,
+                        requestRemoteIfNeeded = false
                     )
                 } else {
                     syncSmsThreadsToPeers()
@@ -1399,9 +1516,13 @@ class PersonalDataSyncManager(
                 DataSyncScope.GET_THREAD_MESSAGES -> {
                     val targetTid = request.threadId
                         ?: _state.value.activeThreadId
-                        ?: querySmsConversations().firstOrNull()?.threadId
+                        ?: querySmsConversations(maxThreads = 5, maxMessagesPerThread = 2).firstOrNull()?.threadId
                     if (targetTid != null) {
-                        loadOrRequestThreadMessages(threadId = targetTid, isHubRole = true)
+                        loadOrRequestThreadMessages(
+                            threadId = targetTid,
+                            isHubRole = true,
+                            requestRemoteIfNeeded = false
+                        )
                     }
                 }
                 DataSyncScope.ALL -> {
@@ -1681,10 +1802,56 @@ class PersonalDataSyncManager(
         val localOnlyExtras = android.os.Bundle().apply {
             putBoolean("syncbridge_mirrored_local_only", true)
         }
+        val replyRemoteInput = androidx.core.app.RemoteInput.Builder(OtpActionReceiver.KEY_SMS_REPLY_TEXT)
+            .setLabel("Reply SMS to ${otp.sender}")
+            .build()
+        val replyIntent = Intent(context, OtpActionReceiver::class.java).apply {
+            action = OtpActionReceiver.ACTION_REPLY_SMS
+            putExtra(OtpActionReceiver.EXTRA_SMS_SENDER, otp.sender)
+            putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val replyPendingIntent = PendingIntent.getBroadcast(
+            context,
+            notifId + 500,
+            replyIntent,
+            replyFlags
+        )
+        val replyAction = NotificationCompat.Action.Builder(
+            0,
+            "Reply",
+            replyPendingIntent
+        )
+            .addRemoteInput(replyRemoteInput)
+            .setAllowGeneratedReplies(true)
+            .build()
+
+        val dismissIntent = Intent(context, OtpActionReceiver::class.java).apply {
+            action = OtpActionReceiver.ACTION_DISMISS_NOTIFICATION
+            putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val dismissPendingIntent = PendingIntent.getBroadcast(
+            context,
+            notifId + 700,
+            dismissIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val smsPeerName = HybridTransportService.activeRouter?.peers?.value
+            ?.firstOrNull { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+            ?.let { (it.customAliasName ?: it.deviceName).takeIf(String::isNotBlank) }
+        val smsSubText = if (!smsPeerName.isNullOrBlank()) "SMS • $smsPeerName" else "SMS"
+
         val notification = NotificationCompat.Builder(context, OTP_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
-            .setContentTitle("OTP ${otp.code} • ${otp.sender}")
+            .setSmallIcon(R.drawable.ic_notification_syncbridge)
+            .setColor(0xFF4F46E5.toInt())
+            .setContentTitle("Code ${otp.code} · ${otp.sender}")
             .setContentText(otp.rawMessage)
+            .setSubText(smsSubText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(otp.rawMessage))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -1693,10 +1860,119 @@ class PersonalDataSyncManager(
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
             .addAction(
-                android.R.drawable.ic_menu_save,
-                "Copy OTP (${otp.code})",
+                0,
+                "Copy ${otp.code}",
                 copyPendingIntent
             )
+            .addAction(replyAction)
+            .addAction(0, "Dismiss", dismissPendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notifId, notification)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun postIncomingRemoteSmsNotification(
+        senderDisplayName: String,
+        senderNumber: String,
+        body: String,
+        timestampMs: Long
+    ) {
+        if (body.isBlank()) return
+        ensureOtpNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            return
+        }
+
+        val notifId = REMOTE_SMS_NOTIFICATION_BASE_ID + (abs(senderNumber.hashCode()) % 500)
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val replyRemoteInput = androidx.core.app.RemoteInput.Builder(OtpActionReceiver.KEY_SMS_REPLY_TEXT)
+            .setLabel("Reply to $senderDisplayName")
+            .build()
+        val replyIntent = Intent(context, OtpActionReceiver::class.java).apply {
+            action = OtpActionReceiver.ACTION_REPLY_SMS
+            putExtra(OtpActionReceiver.EXTRA_SMS_SENDER, senderNumber)
+            putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val replyPi = PendingIntent.getBroadcast(context, notifId + 1000, replyIntent, replyFlags)
+        val replyAction = NotificationCompat.Action.Builder(0, "Reply", replyPi)
+            .addRemoteInput(replyRemoteInput)
+            .setAllowGeneratedReplies(true)
+            .build()
+
+        val callIntent = Intent(context, OtpActionReceiver::class.java).apply {
+            action = OtpActionReceiver.ACTION_CALL_SMS_SENDER
+            putExtra(OtpActionReceiver.EXTRA_SMS_SENDER, senderNumber)
+            putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val callPi = PendingIntent.getBroadcast(
+            context,
+            notifId + 2000,
+            callIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val dismissIntent = Intent(context, OtpActionReceiver::class.java).apply {
+            action = OtpActionReceiver.ACTION_DISMISS_NOTIFICATION
+            putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val dismissPi = PendingIntent.getBroadcast(
+            context,
+            notifId + 3000,
+            dismissIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val senderPerson = androidx.core.app.Person.Builder()
+            .setName(senderDisplayName.ifBlank { senderNumber })
+            .build()
+        val style = NotificationCompat.MessagingStyle(
+            androidx.core.app.Person.Builder().setName("You").build()
+        ).addMessage(body, timestampMs.takeIf { it > 0L } ?: System.currentTimeMillis(), senderPerson)
+
+        val localOnlyExtras = android.os.Bundle().apply {
+            putBoolean("syncbridge_mirrored_local_only", true)
+        }
+
+        val smsPeerName = HybridTransportService.activeRouter?.peers?.value
+            ?.firstOrNull { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+            ?.let { (it.customAliasName ?: it.deviceName).takeIf(String::isNotBlank) }
+        val smsSubText = if (!smsPeerName.isNullOrBlank()) "SMS • $smsPeerName" else "SMS"
+
+        val notification = NotificationCompat.Builder(context, OTP_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_syncbridge)
+            .setColor(0xFF4F46E5.toInt())
+            .setContentTitle(senderDisplayName.ifBlank { senderNumber })
+            .setContentText(body)
+            .setSubText(smsSubText)
+            .setStyle(style)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setLocalOnly(true)
+            .addExtras(localOnlyExtras)
+            .setAutoCancel(true)
+            .setContentIntent(contentPi)
+            .addAction(replyAction)
+            .addAction(0, "Call", callPi)
+            .addAction(0, "Dismiss", dismissPi)
             .build()
 
         runCatching {
@@ -1787,6 +2063,7 @@ class PersonalDataSyncManager(
     companion object {
         const val OTP_CHANNEL_ID = "syncbridge_otp_high_channel"
         const val OTP_NOTIFICATION_ID = 7100
+        const val REMOTE_SMS_NOTIFICATION_BASE_ID = 7500
         private const val PREFS_PERSONAL_DATA_CACHE = "syncbridge_personal_data_cache"
         private const val KEY_SENT_SMS_CACHE = "sent_via_syncbridge_cache"
         private const val KEY_PER_PEER_SNAPSHOTS = "per_peer_snapshots"

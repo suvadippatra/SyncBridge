@@ -27,19 +27,40 @@ object SpatialMixer {
         var currentGain: Float = 1.0f
         var spatialStageMultiplier: Float = 1.0f
         var eqPreset: AudioEqPreset = AudioEqPreset.FLAT
+        val customEqBandsDb = FloatArray(5)
         val haasRingBuffer = ShortArray(HAAS_DELAY_SAMPLES)
         var haasWriteIdx: Int = 0
         var lowPassLeft: Float = 0f
         var lowPassRight: Float = 0f
+        var midLowPassLeft: Float = 0f
+        var midLowPassRight: Float = 0f
+        var midHighPassLeft: Float = 0f
+        var midHighPassRight: Float = 0f
+        var highShelfLeft: Float = 0f
+        var highShelfRight: Float = 0f
+
+        fun hasCustomEqAdjustment(): Boolean {
+            for (b in customEqBandsDb) {
+                if (kotlin.math.abs(b) >= 0.25f) return true
+            }
+            return false
+        }
 
         fun reset() {
             currentGain = 1.0f
             spatialStageMultiplier = 1.0f
             eqPreset = AudioEqPreset.FLAT
+            customEqBandsDb.fill(0f)
             haasRingBuffer.fill(0)
             haasWriteIdx = 0
             lowPassLeft = 0f
             lowPassRight = 0f
+            midLowPassLeft = 0f
+            midLowPassRight = 0f
+            midHighPassLeft = 0f
+            midHighPassRight = 0f
+            highShelfLeft = 0f
+            highShelfRight = 0f
         }
     }
 
@@ -112,9 +133,10 @@ object SpatialMixer {
             (config.volume.coerceIn(0f, 1f) * runtimeState.spatialStageMultiplier.coerceIn(0.1f, 1.2f)).coerceIn(0f, 1f)
         }
 
-        // Fast path: unmuted full stereo at 100% volume and Flat EQ
+        // Fast path: unmuted full stereo at 100% volume and Flat EQ with no custom band gains
         if (config.position == SpeakerPosition.STEREO &&
             runtimeState.eqPreset == AudioEqPreset.FLAT &&
+            !runtimeState.hasCustomEqAdjustment() &&
             kotlin.math.abs(targetGain - 1.0f) < 0.01f &&
             kotlin.math.abs(runtimeState.currentGain - 1.0f) < 0.01f
         ) {
@@ -195,38 +217,100 @@ object SpatialMixer {
         return outBytes
     }
 
+    private fun dbToLinearDelta(db: Float): Float = (db / 12f).coerceIn(-0.55f, 0.75f)
+
     private fun applySingleChannelEq(sample: Int, state: MixerRuntimeState): Int {
-        if (state.eqPreset == AudioEqPreset.FLAT) return sample
+        val hasCustom = state.hasCustomEqAdjustment()
+        if (state.eqPreset == AudioEqPreset.FLAT && !hasCustom) return sample
         state.lowPassLeft += 0.018f * (sample - state.lowPassLeft)
         val low = state.lowPassLeft
         val high = sample - low
-        return when (state.eqPreset) {
-            AudioEqPreset.BASS_BOOST -> (sample + (low * 0.55f)).toInt()
-            AudioEqPreset.CINEMA_DIALOGUE -> ((low * 0.85f) + (high * 1.25f)).toInt()
-            AudioEqPreset.VOCAL_CLARITY -> ((low * 0.65f) + (high * 1.35f)).toInt()
-            AudioEqPreset.FLAT -> sample
+        var out = when (state.eqPreset) {
+            AudioEqPreset.BASS_BOOST -> sample + (low * 0.55f)
+            AudioEqPreset.CINEMA_DIALOGUE -> (low * 0.85f) + (high * 1.25f)
+            AudioEqPreset.VOCAL_CLARITY -> (low * 0.65f) + (high * 1.35f)
+            AudioEqPreset.GAMING -> (low * 1.22f) + (high * 1.30f)
+            AudioEqPreset.FLAT -> sample.toFloat()
         }
+        if (hasCustom) {
+            state.midLowPassLeft += 0.055f * (out - state.midLowPassLeft)
+            state.midHighPassLeft += 0.16f * (out - state.midHighPassLeft)
+            state.highShelfLeft += 0.38f * (out - state.highShelfLeft)
+            val b0 = low
+            val b1 = state.midLowPassLeft - low
+            val b2 = state.midHighPassLeft - state.midLowPassLeft
+            val b3 = state.highShelfLeft - state.midHighPassLeft
+            val b4 = out - state.highShelfLeft
+            val bands = state.customEqBandsDb
+            out += b0 * dbToLinearDelta(bands[0]) +
+                b1 * dbToLinearDelta(bands[1]) +
+                b2 * dbToLinearDelta(bands[2]) +
+                b3 * dbToLinearDelta(bands[3]) +
+                b4 * dbToLinearDelta(bands[4])
+        }
+        return out.toInt()
     }
 
     private fun applyStereoEq(left: Int, right: Int, state: MixerRuntimeState): Pair<Int, Int> {
-        if (state.eqPreset == AudioEqPreset.FLAT) return left to right
+        val hasCustom = state.hasCustomEqAdjustment()
+        if (state.eqPreset == AudioEqPreset.FLAT && !hasCustom) return left to right
         state.lowPassLeft += 0.018f * (left - state.lowPassLeft)
         state.lowPassRight += 0.018f * (right - state.lowPassRight)
         val lowL = state.lowPassLeft
         val lowR = state.lowPassRight
         val highL = left - lowL
         val highR = right - lowR
-        return when (state.eqPreset) {
-            AudioEqPreset.BASS_BOOST ->
-                (left + (lowL * 0.55f)).toInt() to (right + (lowR * 0.55f)).toInt()
+        var outL: Float
+        var outR: Float
+        when (state.eqPreset) {
+            AudioEqPreset.BASS_BOOST -> {
+                outL = left + (lowL * 0.55f)
+                outR = right + (lowR * 0.55f)
+            }
             AudioEqPreset.CINEMA_DIALOGUE -> {
                 val mid = (highL + highR) * 0.2f
-                ((lowL * 0.85f) + highL + mid).toInt() to ((lowR * 0.85f) + highR + mid).toInt()
+                outL = (lowL * 0.85f) + highL + mid
+                outR = (lowR * 0.85f) + highR + mid
             }
-            AudioEqPreset.VOCAL_CLARITY ->
-                ((lowL * 0.65f) + (highL * 1.35f)).toInt() to ((lowR * 0.65f) + (highR * 1.35f)).toInt()
-            AudioEqPreset.FLAT -> left to right
+            AudioEqPreset.VOCAL_CLARITY -> {
+                outL = (lowL * 0.65f) + (highL * 1.35f)
+                outR = (lowR * 0.65f) + (highR * 1.35f)
+            }
+            AudioEqPreset.GAMING -> {
+                val sideBoost = (highL - highR) * 0.14f
+                outL = (lowL * 1.22f) + (highL * 1.28f) + sideBoost
+                outR = (lowR * 1.22f) + (highR * 1.28f) - sideBoost
+            }
+            AudioEqPreset.FLAT -> {
+                outL = left.toFloat()
+                outR = right.toFloat()
+            }
         }
+        if (hasCustom) {
+            state.midLowPassLeft += 0.055f * (outL - state.midLowPassLeft)
+            state.midLowPassRight += 0.055f * (outR - state.midLowPassRight)
+            state.midHighPassLeft += 0.16f * (outL - state.midHighPassLeft)
+            state.midHighPassRight += 0.16f * (outR - state.midHighPassRight)
+            state.highShelfLeft += 0.38f * (outL - state.highShelfLeft)
+            state.highShelfRight += 0.38f * (outR - state.highShelfRight)
+            val bands = state.customEqBandsDb
+            val g0 = dbToLinearDelta(bands[0])
+            val g1 = dbToLinearDelta(bands[1])
+            val g2 = dbToLinearDelta(bands[2])
+            val g3 = dbToLinearDelta(bands[3])
+            val g4 = dbToLinearDelta(bands[4])
+            outL += lowL * g0 +
+                (state.midLowPassLeft - lowL) * g1 +
+                (state.midHighPassLeft - state.midLowPassLeft) * g2 +
+                (state.highShelfLeft - state.midHighPassLeft) * g3 +
+                (outL - state.highShelfLeft) * g4
+            outR += lowR * g0 +
+                (state.midLowPassRight - lowR) * g1 +
+                (state.midHighPassRight - state.midLowPassRight) * g2 +
+                (state.highShelfRight - state.midHighPassRight) * g3 +
+                (outR - state.highShelfRight) * g4
+        }
+        return outL.toInt() to outR.toInt()
     }
 
     /**

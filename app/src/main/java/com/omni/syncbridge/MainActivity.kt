@@ -29,6 +29,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
     private val pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())
+    private val pendingSharedText = MutableStateFlow<String>("")
+    private val pendingOpenQuickShare = MutableStateFlow(false)
+    private val pendingOpenStudioVideo = MutableStateFlow(false)
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,6 +46,9 @@ class MainActivity : ComponentActivity() {
             val bridgeViewModel: SyncBridgeViewModel = viewModel()
             val uiState by bridgeViewModel.uiState.collectAsStateWithLifecycle()
             val sharedUris by pendingSharedUris.collectAsStateWithLifecycle()
+            val sharedText by pendingSharedText.collectAsStateWithLifecycle()
+            val openQuickShareNow by pendingOpenQuickShare.collectAsStateWithLifecycle()
+            val openStudioVideoNow by pendingOpenStudioVideo.collectAsStateWithLifecycle()
             val lifecycleOwner = LocalLifecycleOwner.current
             val useDarkTheme = resolveUseDarkTheme(uiState.themeMode)
 
@@ -55,10 +61,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(sharedUris) {
-                if (sharedUris.isNotEmpty()) {
-                    bridgeViewModel.onExternalShareUrisReceived(sharedUris)
+            LaunchedEffect(sharedUris, sharedText) {
+                if (sharedUris.isNotEmpty() || sharedText.isNotBlank()) {
+                    bridgeViewModel.onExternalShareReceived(sharedUris, sharedText)
                     pendingSharedUris.value = emptyList()
+                    pendingSharedText.value = ""
+                }
+            }
+
+            LaunchedEffect(openQuickShareNow) {
+                if (openQuickShareNow) {
+                    bridgeViewModel.openQuickShareSheet()
+                    pendingOpenQuickShare.value = false
+                }
+            }
+
+            LaunchedEffect(openStudioVideoNow) {
+                if (openStudioVideoNow) {
+                    bridgeViewModel.requestOpenStudioVideoTab()
+                    pendingOpenStudioVideo.value = false
                 }
             }
 
@@ -101,6 +122,32 @@ class MainActivity : ComponentActivity() {
 
     private fun extractSharedUris(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_STUDIO_VIDEO, false)) {
+            pendingOpenStudioVideo.value = true
+            intent.removeExtra(EXTRA_OPEN_STUDIO_VIDEO)
+        }
+        val forwardFilePath = intent.getStringExtra(EXTRA_FORWARD_FILE_PATH)?.takeIf { it.isNotBlank() }
+        if (forwardFilePath != null) {
+            intent.removeExtra(EXTRA_FORWARD_FILE_PATH)
+            intent.removeExtra(EXTRA_FORWARD_FILE_NAME)
+            val file = java.io.File(forwardFilePath)
+            if (file.exists() && file.isFile) {
+                val shareUri = runCatching {
+                    androidx.core.content.FileProvider.getUriForFile(
+                        this,
+                        "$packageName.fileprovider",
+                        file
+                    )
+                }.getOrElse { Uri.fromFile(file) }
+                pendingSharedUris.value = listOf(shareUri)
+            } else {
+                pendingOpenQuickShare.value = true
+            }
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_QUICK_SHARE, false)) {
+            pendingOpenQuickShare.value = true
+            intent.removeExtra(EXTRA_OPEN_QUICK_SHARE)
+        }
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -109,8 +156,12 @@ class MainActivity : ComponentActivity() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
+                val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
                 if (single != null) {
                     pendingSharedUris.value = listOf(single)
+                }
+                if (text.isNotBlank()) {
+                    pendingSharedText.value = text
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -125,5 +176,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_QUICK_SHARE = "com.omni.syncbridge.extra.OPEN_QUICK_SHARE"
+        const val EXTRA_FORWARD_FILE_PATH = "com.omni.syncbridge.extra.FORWARD_FILE_PATH"
+        const val EXTRA_FORWARD_FILE_NAME = "com.omni.syncbridge.extra.FORWARD_FILE_NAME"
+        const val EXTRA_OPEN_STUDIO_VIDEO = "com.omni.syncbridge.extra.OPEN_STUDIO_VIDEO"
     }
 }

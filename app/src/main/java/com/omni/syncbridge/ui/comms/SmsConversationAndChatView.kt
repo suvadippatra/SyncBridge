@@ -12,9 +12,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -56,6 +55,24 @@ fun resolveThreadMessages(
         (threadId != null && it.threadId == threadId) || it.address == address
     }
     return summary?.recentMessages?.sortedBy { it.timestampMs } ?: emptyList()
+}
+
+/**
+ * Strips raw carrier RCS/MMS MIME tags (such as `[MMS: application/vnd.gsma.botmessage.v1.0+json]`
+ * or `application/vnd.wap.multipart.related`) and extracts human-readable text or a clean badge.
+ */
+fun formatCleanSmsOrRcsSnippet(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val withoutMmsMimeTag = trimmed
+        .replace(Regex("""\[MMS:\s*application/[^\]]+\]""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""application/vnd\.gsma\.[a-zA-Z0-9._+-]+""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""application/vnd\.wap\.[a-zA-Z0-9._+-]+""", RegexOption.IGNORE_CASE), "")
+        .trim()
+    if (withoutMmsMimeTag.isNotEmpty()) {
+        return withoutMmsMimeTag
+    }
+    return "📎 Rich Media / RCS Attachment"
 }
 
 @Composable
@@ -125,40 +142,65 @@ fun SmsThreadsListView(
                     val displayName = if (!thread.contactName.isNullOrBlank()) thread.contactName else thread.address
                     val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
                     val isSelected = activeChatAddress == thread.address
+                    val cleanSnippet = remember(thread.snippet) { formatCleanSmsOrRcsSnippet(thread.snippet) }
 
-                    Card(
-                        modifier = Modifier.fillMaxWidth().clickable { onSelectThread(thread) }.testTag("sms_item_${thread.threadId}"),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
-                        )
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectThread(thread) }
+                            .testTag("sms_item_${thread.threadId}"),
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(44.dp)
+                            ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Text(text = initial, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                    Text(
+                                        text = initial,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
                                 }
                             }
 
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         modifier = Modifier.weight(1f, fill = false)
                                     ) {
-                                        Text(text = displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        Text(
+                                            text = displayName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
                                         if (thread.hasMms) {
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
                                                 color = MaterialTheme.colorScheme.tertiaryContainer
                                             ) {
                                                 Text(
-                                                    text = "MMS",
+                                                    text = "RCS/MMS",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.Bold,
                                                     color = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -169,16 +211,37 @@ fun SmsThreadsListView(
                                             }
                                         }
                                     }
-                                    Text(text = formatShortTimestamp(thread.lastTimestampMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false)
+                                    Text(
+                                        text = formatShortTimestamp(thread.lastTimestampMs),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
                                 }
                                 Spacer(modifier = Modifier.height(2.dp))
-                                Text(text = thread.snippet, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = cleanSnippet,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
 
                             if (thread.unreadCount > 0) {
-                                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp)) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Text(text = "${thread.unreadCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+                                        Text(
+                                            text = "${thread.unreadCount}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
                             }
@@ -190,8 +253,13 @@ fun SmsThreadsListView(
                     item {
                         OutlinedButton(
                             onClick = onLoadOlder,
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("load_older_sms_button")
-                        ) { Text("Load Older Conversations", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp)
+                                .testTag("load_older_sms_button")
+                        ) {
+                            Text("Load Older Conversations", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -229,27 +297,59 @@ fun DrillDownSmsChatThreadView(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().imePadding().testTag("sms_chat_thread_view")
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .testTag("sms_chat_thread_view")
     ) {
         // Chat Thread Top Bar
-        Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
                     if (showBackButton) {
-                        IconButton(onClick = onBack, modifier = Modifier.testTag("sms_chat_back_button")) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("sms_chat_back_button")
+                        ) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                         }
                     } else {
                         Spacer(modifier = Modifier.width(8.dp))
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = resolvedSenderLabel, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            text = resolvedSenderLabel,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         if (!senderName.isNullOrBlank() && senderName != address) {
-                            Text(text = address, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = address,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -266,11 +366,13 @@ fun DrillDownSmsChatThreadView(
                                     onSpeakMessage(
                                         latestIncomingMessage.messageId,
                                         speakerLabel,
-                                        latestIncomingMessage.body
+                                        formatCleanSmsOrRcsSnippet(latestIncomingMessage.body)
                                     )
                                 }
                             },
-                            modifier = Modifier.testTag("sms_chat_speak_latest_button")
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("sms_chat_speak_latest_button")
                         ) {
                             Icon(
                                 imageVector = if (isThreadSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
@@ -279,61 +381,118 @@ fun DrillDownSmsChatThreadView(
                             )
                         }
                     }
-                    IconButton(onClick = onCallSender, modifier = Modifier.testTag("sms_chat_call_button")) {
-                        Icon(Icons.Default.Call, contentDescription = "Call $address", tint = MaterialTheme.colorScheme.primary)
+                    IconButton(
+                        onClick = onCallSender,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("sms_chat_call_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Call,
+                            contentDescription = "Call $address",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }
         }
 
-        // Verified Real OTP Banner
-        if (!latestVerifiedOtp.isNullOrBlank()) {
+        // Verified Real OTP Banner (dismissible)
+        var dismissedThreadOtp by remember(latestVerifiedOtp) { mutableStateOf(false) }
+        if (!latestVerifiedOtp.isNullOrBlank() && !dismissedThreadOtp) {
             Surface(
                 color = MaterialTheme.colorScheme.tertiaryContainer,
-                modifier = Modifier.fillMaxWidth().clickable {
-                    copyToClipboard(context, "OTP", latestVerifiedOtp)
-                    onCopyOtp(latestVerifiedOtp)
-                }
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Default.Key, contentDescription = null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(16.dp))
-                        Text(text = "Verified OTP: $latestVerifiedOtp", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onTertiaryContainer, maxLines = 1, softWrap = false)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable {
+                                copyToClipboard(context, "OTP", latestVerifiedOtp)
+                                onCopyOtp(latestVerifiedOtp)
+                            }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Verified OTP: $latestVerifiedOtp",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Text(
+                            text = "· Tap to Copy",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
-                    Text(text = "Tap to Copy", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f), maxLines = 1, softWrap = false)
+                    IconButton(
+                        onClick = { dismissedThreadOtp = true },
+                        modifier = Modifier
+                            .size(28.dp)
+                            .testTag("dismiss_thread_otp_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Dismiss OTP banner",
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
 
-        HorizontalDivider()
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-        // 80%+ Viewport Scrollable Message Bubble History
+        // Scrollable Message Bubble History
         LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
             contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(messages, key = { it.messageId }) { msg ->
                 val isOutgoing = msg.isOutgoing
+                val cleanBody = remember(msg.body) { formatCleanSmsOrRcsSnippet(msg.body) }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
                 ) {
                     Surface(
                         shape = RoundedCornerShape(
-                            topStart = 18.dp,
-                            topEnd = 18.dp,
-                            bottomStart = if (isOutgoing) 18.dp else 4.dp,
-                            bottomEnd = if (isOutgoing) 4.dp else 18.dp
+                            topStart = 20.dp,
+                            topEnd = 20.dp,
+                            bottomStart = if (isOutgoing) 20.dp else 6.dp,
+                            bottomEnd = if (isOutgoing) 6.dp else 20.dp
                         ),
-                        color = if (isOutgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        color = if (isOutgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier.widthIn(max = 310.dp)
                     ) {
-                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             if (msg.isMms && !msg.mmsSubject.isNullOrBlank()) {
                                 Text(
                                     text = msg.mmsSubject,
@@ -345,11 +504,11 @@ fun DrillDownSmsChatThreadView(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            if (msg.body.isNotBlank()) {
+                            if (cleanBody.isNotBlank()) {
                                 Text(
-                                    text = msg.body,
+                                    text = cleanBody,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                                 )
                             }
                             if (msg.mmsAttachments.isNotEmpty()) {
@@ -357,7 +516,7 @@ fun DrillDownSmsChatThreadView(
                                     msg.mmsAttachments.forEach { part ->
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
-                                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+                                            color = MaterialTheme.colorScheme.surfaceContainerLow
                                         ) {
                                             Text(
                                                 text = "📎 ${part.fileName ?: part.contentType}",
@@ -379,19 +538,19 @@ fun DrillDownSmsChatThreadView(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (msg.body.isNotBlank()) {
+                                if (cleanBody.isNotBlank()) {
                                     Surface(
                                         shape = CircleShape,
                                         color = if (isMsgSpeaking) {
                                             MaterialTheme.colorScheme.errorContainer
                                         } else {
-                                            MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
+                                            MaterialTheme.colorScheme.surface
                                         },
                                         modifier = Modifier
                                             .size(28.dp)
                                             .clickable {
                                                 val speakerLabel = if (isOutgoing) "You" else resolvedSenderLabel
-                                                onSpeakMessage(msg.messageId, speakerLabel, msg.body)
+                                                onSpeakMessage(msg.messageId, speakerLabel, cleanBody)
                                             }
                                             .testTag("sms_msg_speak_button_${msg.messageId}")
                                     ) {
@@ -411,12 +570,12 @@ fun DrillDownSmsChatThreadView(
                                 }
                                 if (msg.isMms) {
                                     Text(
-                                        text = "MMS",
+                                        text = "RCS",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         softWrap = false,
-                                        color = (if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = 0.85f)
+                                        color = if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 Text(
@@ -428,7 +587,7 @@ fun DrillDownSmsChatThreadView(
                                     color = if (msg.deliveryState == "FAILED") {
                                         MaterialTheme.colorScheme.error
                                     } else {
-                                        (if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = 0.72f)
+                                        if (isOutgoing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                                     }
                                 )
                             }
@@ -439,9 +598,14 @@ fun DrillDownSmsChatThreadView(
         }
 
         // Bottom Persistent Chat Input Bar
-        Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -451,14 +615,18 @@ fun DrillDownSmsChatThreadView(
                     placeholder = { Text("Text message via SIM Host...") },
                     shape = RoundedCornerShape(24.dp),
                     maxLines = 4,
-                    modifier = Modifier.weight(1f).testTag("sms_body_input")
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("sms_body_input")
                 )
                 FloatingActionButton(
                     onClick = onSend,
                     shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(48.dp).testTag("send_sms_button")
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("send_sms_button")
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send SMS", modifier = Modifier.size(20.dp))
                 }

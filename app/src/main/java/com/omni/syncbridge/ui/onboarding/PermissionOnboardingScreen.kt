@@ -58,7 +58,6 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -420,12 +419,9 @@ private fun OnboardingStepCard(
     isActivePage: Boolean,
     pageOffset: Float = 0f
 ) {
-    ElevatedCard(
+    Surface(
         shape = RoundedCornerShape(30.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        ),
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 6.dp)
@@ -540,10 +536,10 @@ private fun OnboardingStepCard(
                     step.badgeLabels.forEach { badge ->
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
                             border = BorderStroke(
                                 width = 1.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                color = MaterialTheme.colorScheme.outlineVariant
                             )
                         ) {
                             Text(

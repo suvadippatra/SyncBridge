@@ -14,9 +14,9 @@ import com.omni.syncbridge.audioaccessory.SavedAudioAccessory
 import com.omni.syncbridge.desktop.ArGlassesImuTracker
 import com.omni.syncbridge.desktop.DesktopWorkspaceState
 import com.omni.syncbridge.desktop.ImuQuaternionFilter
-import com.omni.syncbridge.desktop.PxsDesktopWindowManager
-import com.omni.syncbridge.desktop.PxsPoint
-import com.omni.syncbridge.desktop.PxsRect
+import com.omni.syncbridge.desktop.DesktopWindowManager
+import com.omni.syncbridge.desktop.DesktopPoint
+import com.omni.syncbridge.desktop.DesktopRect
 import com.omni.syncbridge.desktop.ResizeZone
 import com.omni.syncbridge.desktop.SmartWebcamFaceBox
 import com.omni.syncbridge.desktop.SmartWebcamTracker
@@ -159,25 +159,25 @@ class Plan11CoreEnginesUnitTest {
     }
 
     // -------------------------------------------------------------------------
-    // Milestone 2: PXS Desktop WM, Virtual Trackpad, AR IMU, Smart Webcam
+    // Milestone 2: Desktop WM, Virtual Trackpad, AR IMU, Smart Webcam
     // -------------------------------------------------------------------------
 
     @Test
-    fun pxsWindowManagerHandlesHitTestingSnapBoundsAndMaximizeToggle() {
+    fun desktopWindowManagerHandlesHitTestingSnapBoundsAndMaximizeToggle() {
         val state = DesktopWorkspaceState(canvasWidth = 1280f, canvasHeight = 720f, dockHeight = 56f)
-        val rect = PxsRect(100f, 100f, 400f, 300f)
-        assertEquals(ResizeZone.BOTTOM_RIGHT, PxsDesktopWindowManager.hitTestResizeZone(rect, PxsPoint(500f, 400f)))
-        assertEquals(ResizeZone.LEFT, PxsDesktopWindowManager.hitTestResizeZone(rect, PxsPoint(100f, 220f)))
-        assertEquals(WindowSnapZone.LEFT_HALF, PxsDesktopWindowManager.detectSnapZone(PxsPoint(10f, 300f), 1280f, 720f))
-        assertEquals(WindowSnapZone.MAXIMIZE, PxsDesktopWindowManager.detectSnapZone(PxsPoint(640f, 8f), 1280f, 720f))
+        val rect = DesktopRect(100f, 100f, 400f, 300f)
+        assertEquals(ResizeZone.BOTTOM_RIGHT, DesktopWindowManager.hitTestResizeZone(rect, DesktopPoint(500f, 400f)))
+        assertEquals(ResizeZone.LEFT, DesktopWindowManager.hitTestResizeZone(rect, DesktopPoint(100f, 220f)))
+        assertEquals(WindowSnapZone.LEFT_HALF, DesktopWindowManager.detectSnapZone(DesktopPoint(10f, 300f), 1280f, 720f))
+        assertEquals(WindowSnapZone.MAXIMIZE, DesktopWindowManager.detectSnapZone(DesktopPoint(640f, 8f), 1280f, 720f))
 
-        val maximized = PxsDesktopWindowManager.toggleMaximize(state, "win_files")
+        val maximized = DesktopWindowManager.toggleMaximize(state, "win_files")
         val winMax = maximized.windows.first { it.id == "win_files" }
         assertTrue(winMax.isMaximized)
         assertEquals(1280f, winMax.bounds.width, 0.1f)
         assertEquals(664f, winMax.bounds.height, 0.1f)
 
-        val restored = PxsDesktopWindowManager.toggleMaximize(maximized, "win_files")
+        val restored = DesktopWindowManager.toggleMaximize(maximized, "win_files")
         assertFalse(restored.windows.first { it.id == "win_files" }.isMaximized)
     }
 
@@ -577,27 +577,27 @@ class Plan11CoreEnginesUnitTest {
     }
 
     @Test
-    fun pxsWindowManagerResizeClampsMinimumBoundsAndSnapZonesComputeExpectedRects() {
+    fun desktopWindowManagerResizeClampsMinimumBoundsAndSnapZonesComputeExpectedRects() {
         val state = DesktopWorkspaceState(canvasWidth = 1280f, canvasHeight = 720f, dockHeight = 56f)
-        val enlarged = PxsDesktopWindowManager.resizeWindow(state, "win_files", ResizeZone.BOTTOM_RIGHT, 120f, 80f)
+        val enlarged = DesktopWindowManager.resizeWindow(state, "win_files", ResizeZone.BOTTOM_RIGHT, 120f, 80f)
         val winEnlarged = enlarged.windows.first { it.id == "win_files" }
         assertEquals(560f, winEnlarged.bounds.width, 0.1f)
         assertEquals(400f, winEnlarged.bounds.height, 0.1f)
 
-        val clamped = PxsDesktopWindowManager.resizeWindow(state, "win_files", ResizeZone.BOTTOM_RIGHT, -900f, -900f)
+        val clamped = DesktopWindowManager.resizeWindow(state, "win_files", ResizeZone.BOTTOM_RIGHT, -900f, -900f)
         val winClamped = clamped.windows.first { it.id == "win_files" }
         assertEquals(240f, winClamped.bounds.width, 0.1f)
         assertEquals(180f, winClamped.bounds.height, 0.1f)
 
-        val leftSnap = PxsDesktopWindowManager.snapBounds(WindowSnapZone.LEFT_HALF, 1280f, 720f, 56f)
-        val rightSnap = PxsDesktopWindowManager.snapBounds(WindowSnapZone.RIGHT_HALF, 1280f, 720f, 56f)
+        val leftSnap = DesktopWindowManager.snapBounds(WindowSnapZone.LEFT_HALF, 1280f, 720f, 56f)
+        val rightSnap = DesktopWindowManager.snapBounds(WindowSnapZone.RIGHT_HALF, 1280f, 720f, 56f)
         assertNotNull(leftSnap)
         assertNotNull(rightSnap)
         assertEquals(0f, leftSnap!!.left, 0.1f)
         assertEquals(640f, leftSnap.width, 0.1f)
         assertEquals(640f, rightSnap!!.left, 0.1f)
         assertEquals(664f, rightSnap.height, 0.1f)
-        assertNull(PxsDesktopWindowManager.snapBounds(WindowSnapZone.NONE, 1280f, 720f, 56f))
+        assertNull(DesktopWindowManager.snapBounds(WindowSnapZone.NONE, 1280f, 720f, 56f))
     }
 
     @Test
@@ -844,11 +844,11 @@ class Plan11CoreEnginesUnitTest {
     }
 
     @Test
-    fun pxsTopBottomSnapZonesPlan11TrackpadCurveAndWebcam35PercentTarget() {
-        assertEquals(WindowSnapZone.TOP_HALF, PxsDesktopWindowManager.detectSnapZone(PxsPoint(120f, 10f), 1280f, 720f))
-        assertEquals(WindowSnapZone.BOTTOM_HALF, PxsDesktopWindowManager.detectSnapZone(PxsPoint(640f, 708f), 1280f, 720f))
-        val topSnap = PxsDesktopWindowManager.snapBounds(WindowSnapZone.TOP_HALF, 1280f, 720f, 56f)
-        val bottomSnap = PxsDesktopWindowManager.snapBounds(WindowSnapZone.BOTTOM_HALF, 1280f, 720f, 56f)
+    fun desktopTopBottomSnapZonesPlan11TrackpadCurveAndWebcam35PercentTarget() {
+        assertEquals(WindowSnapZone.TOP_HALF, DesktopWindowManager.detectSnapZone(DesktopPoint(120f, 10f), 1280f, 720f))
+        assertEquals(WindowSnapZone.BOTTOM_HALF, DesktopWindowManager.detectSnapZone(DesktopPoint(640f, 708f), 1280f, 720f))
+        val topSnap = DesktopWindowManager.snapBounds(WindowSnapZone.TOP_HALF, 1280f, 720f, 56f)
+        val bottomSnap = DesktopWindowManager.snapBounds(WindowSnapZone.BOTTOM_HALF, 1280f, 720f, 56f)
         assertNotNull(topSnap)
         assertNotNull(bottomSnap)
         assertEquals(332f, topSnap!!.height, 0.1f)

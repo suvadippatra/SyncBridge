@@ -5,6 +5,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,12 +18,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.CallMerge
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -32,18 +37,21 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SimCard
+import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.SwapCalls
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -65,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.omni.syncbridge.AudioRouteTarget
 import com.omni.syncbridge.CallBridgeState
 import com.omni.syncbridge.CallSyncState
+import com.omni.syncbridge.SmsThreadSummary
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -76,8 +85,10 @@ private val DtmfGridRows = listOf(
 )
 
 /**
- * Floating Top Call Banner with Answer, Decline/Hangup, Mute, Speaker, live MM:SS duration timer,
- * and an expandable Full In-Call Keypad & Controls Sheet (live DTMF 0-9, *, #, Hold, Audio Route).
+ * Floating Top Call Popup Banner with Answer, Decline/Hangup, Hold, Swap, Conference Merge,
+ * Mute, Speaker, live MM:SS duration timer, and an expandable In-Call Keypad & Controls Sheet.
+ * Used as the primary compact call popup on secondary devices (never full-screen) and as the
+ * minimized floating call bar on Host devices.
  */
 @Composable
 fun FloatingCallBannerAndSheet(
@@ -86,6 +97,8 @@ fun FloatingCallBannerAndSheet(
     onRejectOrHangup: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleHold: () -> Unit,
+    onSwapCalls: () -> Unit = {},
+    onMergeConference: () -> Unit = {},
     onSelectAudioRoute: (AudioRouteTarget) -> Unit,
     onSendDtmf: (Char) -> Unit,
     onOpenFullOverlay: (() -> Unit)? = null,
@@ -115,12 +128,13 @@ fun FloatingCallBannerAndSheet(
         }
     }
 
-    val durationText = remember(elapsedSeconds, activeCall.state, callState.isOnHold) {
+    val durationText = remember(elapsedSeconds, activeCall.state, callState.isOnHold, callState.isConference) {
+        val confPrefix = if (callState.isConference || activeCall.isConference) "Conference · " else ""
         when {
-            callState.isOnHold -> "On Hold · ${formatCallTimer(elapsedSeconds)}"
+            callState.isOnHold || activeCall.isOnHold -> "${confPrefix}On Hold · ${formatCallTimer(elapsedSeconds)}"
             activeCall.state == CallSyncState.RINGING -> "Incoming Call"
             activeCall.state == CallSyncState.DIALING -> "Dialing..."
-            activeCall.state == CallSyncState.ACTIVE -> formatCallTimer(elapsedSeconds)
+            activeCall.state == CallSyncState.ACTIVE -> "$confPrefix${formatCallTimer(elapsedSeconds)}"
             else -> activeCall.state.name
         }
     }
@@ -132,6 +146,10 @@ fun FloatingCallBannerAndSheet(
     val secondaryNumber = activeCall.phoneNumber.takeIf {
         it.isNotBlank() && it != displayName
     }
+    val heldPeerLabel = callState.secondaryCallName?.takeIf { it.isNotBlank() }
+        ?: callState.secondaryCallNumber?.takeIf { it.isNotBlank() }
+        ?: activeCall.secondaryCallName?.takeIf { it.isNotBlank() }
+        ?: activeCall.secondaryCallNumber?.takeIf { it.isNotBlank() }
 
     Box(
         modifier = modifier
@@ -139,20 +157,19 @@ fun FloatingCallBannerAndSheet(
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.TopCenter
     ) {
-        ElevatedCard(
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 760.dp)
                 .testTag("floating_top_call_banner"),
-            shape = RoundedCornerShape(22.dp),
-            elevation = CardDefaults.elevatedCardElevation(defaultElevation = 8.dp),
-            colors = CardDefaults.elevatedCardColors(
-                containerColor = if (activeCall.state == CallSyncState.RINGING) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHighest
-                }
-            )
+            shape = RoundedCornerShape(24.dp),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            color = if (activeCall.state == CallSyncState.RINGING) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHighest
+            }
         ) {
             Column(
                 modifier = Modifier
@@ -204,7 +221,8 @@ fun FloatingCallBannerAndSheet(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
-                                if (callState.selectedSimSlotIndex >= 0) {
+                                if (callState.selectedSimSlotIndex >= 0 || activeCall.simSlotIndex >= 0) {
+                                    val simIdx = if (activeCall.simSlotIndex >= 0) activeCall.simSlotIndex else callState.selectedSimSlotIndex
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = MaterialTheme.colorScheme.secondaryContainer
@@ -221,7 +239,7 @@ fun FloatingCallBannerAndSheet(
                                                 tint = MaterialTheme.colorScheme.onSecondaryContainer
                                             )
                                             Text(
-                                                text = "SIM ${callState.selectedSimSlotIndex + 1}",
+                                                text = "SIM ${simIdx + 1}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -257,10 +275,21 @@ fun FloatingCallBannerAndSheet(
                                     )
                                 }
                             }
+
+                            if (!heldPeerLabel.isNullOrBlank()) {
+                                Text(
+                                    text = "On Hold: $heldPeerLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
-                    // Action Buttons: Answer (when ringing), Mute, Speaker, Keypad toggle, Decline/End
+                    // Action Buttons: Answer (when ringing), Hold, Mute, Speaker, Keypad toggle, Decline/End
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -285,6 +314,28 @@ fun FloatingCallBannerAndSheet(
                                 Text("Answer", maxLines = 1, softWrap = false, fontWeight = FontWeight.Bold)
                             }
                         } else {
+                            // Hold / Resume toggle button directly on banner
+                            val isHeld = callState.isOnHold || activeCall.isOnHold
+                            FilledIconButton(
+                                onClick = onToggleHold,
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = if (isHeld) {
+                                        MaterialTheme.colorScheme.tertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .testTag("floating_call_hold_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isHeld) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    contentDescription = if (isHeld) "Resume Call" else "Hold Call",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+
                             // Mute toggle
                             FilledIconButton(
                                 onClick = onToggleMute,
@@ -349,7 +400,7 @@ fun FloatingCallBannerAndSheet(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Dialpad,
-                                    contentDescription = "In-Call Keypad",
+                                    contentDescription = "In-Call Keypad & Controls",
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
@@ -388,7 +439,7 @@ fun FloatingCallBannerAndSheet(
                     }
                 }
 
-                // Expandable Full In-Call Keypad & Audio Route Controls Sheet
+                // Expandable Full In-Call Keypad, Hold/Swap/Conference & Audio Route Controls Sheet
                 AnimatedVisibility(
                     visible = isKeypadSheetExpanded,
                     enter = expandVertically() + fadeIn(),
@@ -403,25 +454,27 @@ fun FloatingCallBannerAndSheet(
                     ) {
                         HorizontalDivider()
 
-                        // Audio Route & Hold Quick Row
+                        // Call Hold, Swap (Switch), Conference (Merge) & Audio Route Quick Row
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             FilterChip(
-                                selected = callState.isOnHold,
+                                selected = callState.isOnHold || activeCall.isOnHold,
                                 onClick = onToggleHold,
                                 label = {
                                     Text(
-                                        text = if (callState.isOnHold) "Resume" else "Hold",
+                                        text = if (callState.isOnHold || activeCall.isOnHold) "Resume" else "Hold",
                                         maxLines = 1,
                                         softWrap = false
                                     )
                                 },
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = if (callState.isOnHold) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                        imageVector = if (callState.isOnHold || activeCall.isOnHold) Icons.Default.PlayArrow else Icons.Default.Pause,
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp)
                                     )
@@ -430,7 +483,41 @@ fun FloatingCallBannerAndSheet(
                             )
 
                             FilterChip(
-                                selected = callState.activeAudioRoute == AudioRouteTarget.EARPIECE,
+                                selected = false,
+                                onClick = onSwapCalls,
+                                label = { Text("Swap Call", maxLines = 1, softWrap = false) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.SwapCalls,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("in_call_swap_chip")
+                            )
+
+                            FilterChip(
+                                selected = callState.isConference || activeCall.isConference,
+                                onClick = onMergeConference,
+                                label = {
+                                    Text(
+                                        text = if (callState.isConference || activeCall.isConference) "In Conference" else "Conference Merge",
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.CallMerge,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("in_call_merge_chip")
+                            )
+
+                            FilterChip(
+                                selected = callState.activeAudioRoute == AudioRouteTarget.EARPIECE && !callState.isSpeakerphoneOn && !callState.isBluetoothScoOn,
                                 onClick = { onSelectAudioRoute(AudioRouteTarget.EARPIECE) },
                                 label = { Text("Earpiece", maxLines = 1, softWrap = false) },
                                 leadingIcon = {
@@ -456,7 +543,7 @@ fun FloatingCallBannerAndSheet(
                             )
 
                             FilterChip(
-                                selected = callState.activeAudioRoute == AudioRouteTarget.BLUETOOTH_HEADSET,
+                                selected = callState.isBluetoothScoOn || callState.activeAudioRoute == AudioRouteTarget.BLUETOOTH_HEADSET,
                                 onClick = { onSelectAudioRoute(AudioRouteTarget.BLUETOOTH_HEADSET) },
                                 label = { Text("Bluetooth", maxLines = 1, softWrap = false) },
                                 leadingIcon = {
@@ -549,6 +636,154 @@ fun FloatingCallBannerAndSheet(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact floating top popup banner for incoming mirrored SMS messages on secondary devices.
+ * Never opens full-screen; provides instant inline Quick Reply and Dismiss controls.
+ */
+@Composable
+fun FloatingIncomingSmsPopupBanner(
+    thread: SmsThreadSummary,
+    onQuickReply: (recipientAddress: String, messageBody: String, threadId: Long) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var replyDraft by rememberSaveable(thread.threadId, thread.lastTimestampMs) { mutableStateOf("") }
+    var showReplyField by rememberSaveable(thread.threadId, thread.lastTimestampMs) { mutableStateOf(false) }
+
+    val senderTitle = thread.contactName?.takeIf { it.isNotBlank() } ?: thread.address.ifBlank { "New SMS" }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 760.dp)
+                .testTag("floating_incoming_sms_popup_banner"),
+            shape = RoundedCornerShape(22.dp),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            color = MaterialTheme.colorScheme.secondaryContainer
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Sms,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "SMS · $senderTitle",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = thread.snippet,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { showReplyField = !showReplyField },
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("floating_sms_popup_reply_toggle")
+                        ) {
+                            Text("Reply", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("floating_sms_popup_dismiss_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss SMS Popup",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = showReplyField) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = replyDraft,
+                            onValueChange = { replyDraft = it },
+                            placeholder = { Text("Reply to $senderTitle...") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("floating_sms_popup_reply_input")
+                        )
+                        FilledIconButton(
+                            onClick = {
+                                val clean = replyDraft.trim()
+                                if (clean.isNotEmpty()) {
+                                    onQuickReply(thread.address, clean, thread.threadId)
+                                    replyDraft = ""
+                                    showReplyField = false
+                                    onDismiss()
+                                }
+                            },
+                            enabled = replyDraft.isNotBlank(),
+                            modifier = Modifier.testTag("floating_sms_popup_send_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send SMS Reply"
+                            )
                         }
                     }
                 }

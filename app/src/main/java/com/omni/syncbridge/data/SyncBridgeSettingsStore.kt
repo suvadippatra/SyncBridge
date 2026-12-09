@@ -30,8 +30,9 @@ enum class ConnectionPriority(val label: String) {
 }
 
 enum class NotificationFilterMode(val label: String) {
-    CHOOSE_APPS("Choose Apps"),
-    EXCLUDE_FROM_CHOSEN("Exclude Apps"),
+    ALL_APPS("All Apps"),
+    CHOOSE_APPS("Selected Only"),
+    EXCLUDE_FROM_CHOSEN("Hide Selected"),
     DISABLED("Paused")
 }
 
@@ -100,7 +101,7 @@ class SyncBridgeSettingsStore(context: Context) {
     val mirrorAllNotifications: StateFlow<Boolean> = _mirrorAllNotifications.asStateFlow()
 
     private val _notificationFilterMode = MutableStateFlow(
-        readEnum(KEY_NOTIFICATION_FILTER_MODE, NotificationFilterMode.CHOOSE_APPS)
+        readEnum(KEY_NOTIFICATION_FILTER_MODE, NotificationFilterMode.EXCLUDE_FROM_CHOSEN)
     )
     val notificationFilterMode: StateFlow<NotificationFilterMode> = _notificationFilterMode.asStateFlow()
 
@@ -145,6 +146,30 @@ class SyncBridgeSettingsStore(context: Context) {
     )
     val dismissedCommsCapabilityNotice: StateFlow<Boolean> =
         _dismissedCommsCapabilityNotice.asStateFlow()
+
+    private val _dismissedFilesStorageNotice = MutableStateFlow(
+        prefs.getBoolean(KEY_DISMISSED_FILES_STORAGE_NOTICE, false)
+    )
+    val dismissedFilesStorageNotice: StateFlow<Boolean> =
+        _dismissedFilesStorageNotice.asStateFlow()
+
+    private val _dismissedDialerInfoNotice = MutableStateFlow(
+        prefs.getBoolean(KEY_DISMISSED_DIALER_INFO_NOTICE, false)
+    )
+    val dismissedDialerInfoNotice: StateFlow<Boolean> =
+        _dismissedDialerInfoNotice.asStateFlow()
+
+    private val _dismissedNotificationsInfoNotice = MutableStateFlow(
+        prefs.getBoolean(KEY_DISMISSED_NOTIFICATIONS_INFO_NOTICE, false)
+    )
+    val dismissedNotificationsInfoNotice: StateFlow<Boolean> =
+        _dismissedNotificationsInfoNotice.asStateFlow()
+
+    private val _dismissedAudioInfoNotice = MutableStateFlow(
+        prefs.getBoolean(KEY_DISMISSED_AUDIO_INFO_NOTICE, false)
+    )
+    val dismissedAudioInfoNotice: StateFlow<Boolean> =
+        _dismissedAudioInfoNotice.asStateFlow()
 
     private val _developerDiagnosticsEnabled = MutableStateFlow(
         prefs.getBoolean(KEY_DEVELOPER_DIAGNOSTICS_ENABLED, false)
@@ -229,6 +254,26 @@ class SyncBridgeSettingsStore(context: Context) {
     )
     val twoWayNotificationDismissSync: StateFlow<Boolean> =
         _twoWayNotificationDismissSync.asStateFlow()
+
+    private val notificationPrefsListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, changedKey ->
+            when (changedKey) {
+                KEY_MIRROR_ALL_NOTIFICATIONS ->
+                    _mirrorAllNotifications.value = prefs.getBoolean(KEY_MIRROR_ALL_NOTIFICATIONS, false)
+                KEY_NOTIFICATION_FILTER_MODE ->
+                    _notificationFilterMode.value = readEnum(KEY_NOTIFICATION_FILTER_MODE, NotificationFilterMode.EXCLUDE_FROM_CHOSEN)
+                KEY_ALLOWED_NOTIFICATION_PACKAGES ->
+                    _allowedNotificationPackages.value = prefs.getStringSet(KEY_ALLOWED_NOTIFICATION_PACKAGES, emptySet())?.toSet() ?: emptySet()
+                KEY_HIDDEN_NOTIFICATION_PACKAGES ->
+                    _hiddenNotificationPackages.value = prefs.getStringSet(KEY_HIDDEN_NOTIFICATION_PACKAGES, emptySet())?.toSet() ?: emptySet()
+                KEY_TWO_WAY_NOTIF_DISMISS_SYNC ->
+                    _twoWayNotificationDismissSync.value = prefs.getBoolean(KEY_TWO_WAY_NOTIF_DISMISS_SYNC, true)
+            }
+        }
+
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(notificationPrefsListener)
+    }
 
     // 5. Dual-SIM outgoing preference (-1 = Ask every time when dual SIM, 0 = SIM 1, 1 = SIM 2)
     private val _preferredOutgoingSimSlot = MutableStateFlow(
@@ -546,6 +591,7 @@ class SyncBridgeSettingsStore(context: Context) {
         if (_hiddenNotificationPackages.value.contains(packageName)) return false
         if (_mirrorAllNotifications.value) return true
         return when (mode) {
+            NotificationFilterMode.ALL_APPS -> true
             NotificationFilterMode.CHOOSE_APPS ->
                 _allowedNotificationPackages.value.contains(packageName)
             NotificationFilterMode.EXCLUDE_FROM_CHOSEN ->
@@ -681,6 +727,26 @@ class SyncBridgeSettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_DISMISSED_COMMS_CAPABILITY_NOTICE, dismissed).apply()
     }
 
+    fun setDismissedFilesStorageNotice(dismissed: Boolean) {
+        _dismissedFilesStorageNotice.value = dismissed
+        prefs.edit().putBoolean(KEY_DISMISSED_FILES_STORAGE_NOTICE, dismissed).apply()
+    }
+
+    fun setDismissedDialerInfoNotice(dismissed: Boolean) {
+        _dismissedDialerInfoNotice.value = dismissed
+        prefs.edit().putBoolean(KEY_DISMISSED_DIALER_INFO_NOTICE, dismissed).apply()
+    }
+
+    fun setDismissedNotificationsInfoNotice(dismissed: Boolean) {
+        _dismissedNotificationsInfoNotice.value = dismissed
+        prefs.edit().putBoolean(KEY_DISMISSED_NOTIFICATIONS_INFO_NOTICE, dismissed).apply()
+    }
+
+    fun setDismissedAudioInfoNotice(dismissed: Boolean) {
+        _dismissedAudioInfoNotice.value = dismissed
+        prefs.edit().putBoolean(KEY_DISMISSED_AUDIO_INFO_NOTICE, dismissed).apply()
+    }
+
     fun setDeveloperDiagnosticsEnabled(enabled: Boolean) {
         _developerDiagnosticsEnabled.value = enabled
         prefs.edit().putBoolean(KEY_DEVELOPER_DIAGNOSTICS_ENABLED, enabled).apply()
@@ -764,6 +830,10 @@ class SyncBridgeSettingsStore(context: Context) {
         private const val KEY_PER_DEVICE_OFFSET_MAP = "audio_per_device_offset_map"
         private const val KEY_DISMISSED_PREFLIGHT_BANNER = "dismissed_preflight_banner"
         private const val KEY_DISMISSED_COMMS_CAPABILITY_NOTICE = "dismissed_comms_capability_notice"
+        private const val KEY_DISMISSED_FILES_STORAGE_NOTICE = "dismissed_files_storage_notice"
+        private const val KEY_DISMISSED_DIALER_INFO_NOTICE = "dismissed_dialer_info_notice"
+        private const val KEY_DISMISSED_NOTIFICATIONS_INFO_NOTICE = "dismissed_notifications_info_notice"
+        private const val KEY_DISMISSED_AUDIO_INFO_NOTICE = "dismissed_audio_info_notice"
         private const val KEY_DEVELOPER_DIAGNOSTICS_ENABLED = "developer_diagnostics_enabled"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_FONT_PRESET = "font_preset"

@@ -1,11 +1,10 @@
 package com.omni.syncbridge.desktop
 
 import kotlin.math.hypot
-import kotlin.math.pow
 
-data class PxsPoint(val x: Float, val y: Float)
+data class DesktopPoint(val x: Float, val y: Float)
 
-data class PxsRect(
+data class DesktopRect(
     val left: Float,
     val top: Float,
     val width: Float,
@@ -51,11 +50,11 @@ data class DesktopWindowState(
     val id: String,
     val title: String,
     val appTag: String,
-    val bounds: PxsRect,
+    val bounds: DesktopRect,
     val zIndex: Int,
     val isMinimized: Boolean = false,
     val isMaximized: Boolean = false,
-    val preMaximizeBounds: PxsRect? = null
+    val preMaximizeBounds: DesktopRect? = null
 )
 
 data class DesktopWorkspaceState(
@@ -65,7 +64,7 @@ data class DesktopWorkspaceState(
     val windows: List<DesktopWindowState> = defaultStarterWindows(),
     val activeWindowId: String? = "win_files",
     val activeSnapPreview: WindowSnapZone = WindowSnapZone.NONE,
-    val cursorPosition: PxsPoint = PxsPoint(640f, 360f),
+    val cursorPosition: DesktopPoint = DesktopPoint(640f, 360f),
     val pointerShape: PointerShape = PointerShape.ARROW
 ) {
     companion object {
@@ -74,21 +73,21 @@ data class DesktopWorkspaceState(
                 id = "win_files",
                 title = "Files",
                 appTag = "files",
-                bounds = PxsRect(48f, 44f, 440f, 320f),
+                bounds = DesktopRect(48f, 44f, 440f, 320f),
                 zIndex = 2
             ),
             DesktopWindowState(
                 id = "win_comms",
                 title = "Comms & Clipboard",
                 appTag = "comms",
-                bounds = PxsRect(520f, 76f, 420f, 300f),
+                bounds = DesktopRect(520f, 76f, 420f, 300f),
                 zIndex = 1
             ),
             DesktopWindowState(
                 id = "win_audio",
                 title = "Bluetooth Audio",
                 appTag = "audio",
-                bounds = PxsRect(260f, 210f, 390f, 260f),
+                bounds = DesktopRect(260f, 210f, 390f, 260f),
                 zIndex = 0
             )
         )
@@ -96,16 +95,16 @@ data class DesktopWorkspaceState(
 }
 
 /**
- * Pure-Kotlin PXS Desktop Floating Window Manager:
+ * Pure-Kotlin Floating Window Manager:
  * handles hit-testing, edge snapping, minimum bounds clamping, Z-ordering, minimize/maximize, and resize zones.
  */
-object PxsDesktopWindowManager {
+object DesktopWindowManager {
     private const val MIN_WIDTH = 240f
     private const val MIN_HEIGHT = 180f
     private const val EDGE_HIT_SLOP = 16f
     private const val SNAP_THRESHOLD = 28f
 
-    fun hitTestResizeZone(bounds: PxsRect, point: PxsPoint): ResizeZone {
+    fun hitTestResizeZone(bounds: DesktopRect, point: DesktopPoint): ResizeZone {
         val nearLeft = point.x in (bounds.left - EDGE_HIT_SLOP)..(bounds.left + EDGE_HIT_SLOP)
         val nearRight = point.x in (bounds.right - EDGE_HIT_SLOP)..(bounds.right + EDGE_HIT_SLOP)
         val nearTop = point.y in (bounds.top - EDGE_HIT_SLOP)..(bounds.top + EDGE_HIT_SLOP)
@@ -131,7 +130,7 @@ object PxsDesktopWindowManager {
         ResizeZone.NONE -> PointerShape.ARROW
     }
 
-    fun detectSnapZone(cursor: PxsPoint, canvasWidth: Float, canvasHeight: Float): WindowSnapZone {
+    fun detectSnapZone(cursor: DesktopPoint, canvasWidth: Float, canvasHeight: Float): WindowSnapZone {
         val quarterW = canvasWidth * 0.25f
         val threeQuarterW = canvasWidth * 0.75f
         return when {
@@ -144,15 +143,15 @@ object PxsDesktopWindowManager {
         }
     }
 
-    fun snapBounds(zone: WindowSnapZone, canvasWidth: Float, canvasHeight: Float, dockHeight: Float): PxsRect? {
+    fun snapBounds(zone: WindowSnapZone, canvasWidth: Float, canvasHeight: Float, dockHeight: Float): DesktopRect? {
         val usableH = (canvasHeight - dockHeight).coerceAtLeast(MIN_HEIGHT)
         val halfH = (usableH / 2f).coerceAtLeast(MIN_HEIGHT)
         return when (zone) {
-            WindowSnapZone.LEFT_HALF -> PxsRect(0f, 0f, canvasWidth / 2f, usableH)
-            WindowSnapZone.RIGHT_HALF -> PxsRect(canvasWidth / 2f, 0f, canvasWidth / 2f, usableH)
-            WindowSnapZone.TOP_HALF -> PxsRect(0f, 0f, canvasWidth, halfH)
-            WindowSnapZone.BOTTOM_HALF -> PxsRect(0f, usableH - halfH, canvasWidth, halfH)
-            WindowSnapZone.MAXIMIZE -> PxsRect(0f, 0f, canvasWidth, usableH)
+            WindowSnapZone.LEFT_HALF -> DesktopRect(0f, 0f, canvasWidth / 2f, usableH)
+            WindowSnapZone.RIGHT_HALF -> DesktopRect(canvasWidth / 2f, 0f, canvasWidth / 2f, usableH)
+            WindowSnapZone.TOP_HALF -> DesktopRect(0f, 0f, canvasWidth, halfH)
+            WindowSnapZone.BOTTOM_HALF -> DesktopRect(0f, usableH - halfH, canvasWidth, halfH)
+            WindowSnapZone.MAXIMIZE -> DesktopRect(0f, 0f, canvasWidth, usableH)
             WindowSnapZone.NONE -> null
         }
     }
@@ -236,7 +235,7 @@ object PxsDesktopWindowManager {
                         }
                         ResizeZone.NONE -> Unit
                     }
-                    win.copy(bounds = PxsRect(l, t.coerceAtLeast(0f), w, h), isMaximized = false)
+                    win.copy(bounds = DesktopRect(l, t.coerceAtLeast(0f), w, h), isMaximized = false)
                 }
             }
         )
@@ -248,14 +247,14 @@ object PxsDesktopWindowManager {
             windows = state.windows.map { win ->
                 if (win.id != windowId) win else if (win.isMaximized) {
                     win.copy(
-                        bounds = win.preMaximizeBounds ?: PxsRect(64f, 64f, 440f, 320f),
+                        bounds = win.preMaximizeBounds ?: DesktopRect(64f, 64f, 440f, 320f),
                         isMaximized = false,
                         preMaximizeBounds = null
                     )
                 } else {
                     win.copy(
                         preMaximizeBounds = win.bounds,
-                        bounds = PxsRect(0f, 0f, state.canvasWidth, usableH),
+                        bounds = DesktopRect(0f, 0f, state.canvasWidth, usableH),
                         isMaximized = true,
                         isMinimized = false
                     )
@@ -291,15 +290,14 @@ class TouchpadGestureRecognizer(
     var sensitivity: Float = 1.35f,
     var accelerationExponent: Float = 1.28f
 ) {
-    fun computeAcceleratedDelta(rawDx: Float, rawDy: Float, dtMs: Float): PxsPoint {
+    fun computeAcceleratedDelta(rawDx: Float, rawDy: Float, dtMs: Float): DesktopPoint {
         val clampedDt = dtMs.coerceIn(4f, 50f)
         val distance = hypot(rawDx.toDouble(), rawDy.toDouble()).toFloat()
-        if (distance < 0.001f) return PxsPoint(0f, 0f)
-        // Rate-independent velocity in px/ms with non-linear acceleration curve: 1.0 + min(v / 0.8, 2.5)
+        if (distance < 0.001f) return DesktopPoint(0f, 0f)
         val velocity = distance / clampedDt
         val accelGain = (1.0f + minOf(velocity / 0.8f, 2.5f)).coerceIn(1.0f, 3.5f)
         val scale = sensitivity * accelGain
-        return PxsPoint(rawDx * scale, rawDy * scale)
+        return DesktopPoint(rawDx * scale, rawDy * scale)
     }
 
     fun classifyPinchZoom(previousSpanPx: Float, currentSpanPx: Float): TouchpadAction.PinchZoom? {

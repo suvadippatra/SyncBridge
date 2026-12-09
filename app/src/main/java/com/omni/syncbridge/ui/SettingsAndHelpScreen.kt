@@ -11,14 +11,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.captionBar
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -265,16 +265,6 @@ fun SettingsAndHelpScreen(
                         osCapabilities = uiState.osCapabilities,
                         onToggleLowBatteryGate = onLowBatteryGateChange
                     )
-
-                    ConnectionHealthKeepAliveCard(
-                        uiState = uiState,
-                        onToggleExpandDetails = {
-                            onDeveloperDiagnosticsChange(!uiState.developerDiagnosticsEnabled)
-                        },
-                        onSendHeartbeatPulseNow = {
-                            onRefreshReadiness()
-                        }
-                    )
                 }
             }
 
@@ -292,7 +282,7 @@ fun SettingsAndHelpScreen(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar))
+                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .testTag("settings_tablet_split_pane")
         ) {
             LazyColumn(
@@ -382,7 +372,9 @@ fun SettingsAndHelpScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar)),
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                ),
             contentAlignment = Alignment.TopCenter
         ) {
             Column(
@@ -390,25 +382,10 @@ fun SettingsAndHelpScreen(
                     .fillMaxSize()
                     .widthIn(max = 600.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = horizontalPadding, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    IconButton(
-                        onClick = { activeSubPage = PixelSettingsSubPage.MAIN },
-                        modifier = Modifier.testTag("settings_subpage_back_button")
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                    Text(
-                        text = activeSubPage.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+                com.omni.syncbridge.ui.components.PixelSafeSubpageHeader(
+                    title = activeSubPage.title,
+                    onBack = { activeSubPage = PixelSettingsSubPage.MAIN }
+                )
 
                 LazyColumn(
                     modifier = Modifier
@@ -430,7 +407,7 @@ fun SettingsAndHelpScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar)),
+            .windowInsetsPadding(WindowInsets.safeDrawing),
         contentAlignment = Alignment.TopCenter
     ) {
         LazyColumn(
@@ -507,7 +484,7 @@ private fun HelpGuideTopCard(
             .clickable(onClick = onClick)
             .testTag("help_section_toggle"),
         shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        color = MaterialTheme.colorScheme.primaryContainer
     ) {
         Row(
             modifier = Modifier

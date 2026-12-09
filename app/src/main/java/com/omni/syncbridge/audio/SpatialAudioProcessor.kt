@@ -20,7 +20,8 @@ import java.nio.ByteOrder
 class SpatialAudioProcessor(
     private val configProvider: () -> SpeakerConfig,
     private val stageMultiplierProvider: () -> Float,
-    private val eqPresetProvider: () -> AudioEqPreset
+    private val eqPresetProvider: () -> AudioEqPreset,
+    private val customEqBandsProvider: () -> List<Float> = { emptyList() }
 ) : AudioProcessor {
 
     private var inputAudioFormat: AudioFormat = AudioFormat.NOT_SET
@@ -52,6 +53,10 @@ class SpatialAudioProcessor(
 
         runtimeState.spatialStageMultiplier = stageMultiplierProvider()
         runtimeState.eqPreset = eqPresetProvider()
+        val customBands = customEqBandsProvider()
+        for (i in 0 until 5) {
+            runtimeState.customEqBandsDb[i] = customBands.getOrNull(i) ?: 0f
+        }
         val processed = SpatialMixer.processPcm16Frame(
             pcmBytes = inBytes,
             channelCount = inputAudioFormat.channelCount.coerceIn(1, 2),

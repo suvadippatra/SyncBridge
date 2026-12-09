@@ -83,7 +83,8 @@ internal class SynchronizedMediaPlayerController(
                 sourceY = s.spatialSourceY
             )
         },
-        eqPresetProvider = { stateReader().audioEqPreset }
+        eqPresetProvider = { stateReader().audioEqPreset },
+        customEqBandsProvider = { stateReader().customEqBandsDb }
     )
 
     private val executionHelper = MediaSyncExecutionHelper(
@@ -135,6 +136,18 @@ internal class SynchronizedMediaPlayerController(
             val s = stateReader()
             val monitorMuted = !s.localSpeakerMonitorEnabled && s.activeGroupId != null && !s.isReceiving
             runCatching { exoPlayer?.volume = if (monitorMuted) 0f else volume.coerceIn(0f, 1f) }
+        }
+    }
+
+    fun applyPlaybackSpeedAndPitch(speed: Float, pitch: Float) {
+        val safeSpeed = speed.coerceIn(0.5f, 2.0f)
+        val safePitch = pitch.coerceIn(0.5f, 2.0f)
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching {
+                exoPlayer?.setPlaybackParameters(
+                    androidx.media3.common.PlaybackParameters(safeSpeed, safePitch)
+                )
+            }
         }
     }
 

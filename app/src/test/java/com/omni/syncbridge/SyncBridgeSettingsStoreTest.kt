@@ -100,15 +100,16 @@ class SyncBridgeSettingsStoreTest {
     @Test
     fun `host privacy and notification mirroring configs persist`() {
         val store = SyncBridgeSettingsStore(context)
-        // Hotspot password sharing enabled by default; notification mirroring remains opt-in
+        val listenerStore = SyncBridgeSettingsStore(context)
+        // Hotspot password sharing and two-way notification mirroring (exclude-apps default) work out of the box
         assertTrue(store.allowHotspotPasswordSharing.value)
         assertFalse(store.mirrorAllNotifications.value)
         assertFalse(store.dismissedCommsCapabilityNotice.value)
         assertEquals(
-            com.omni.syncbridge.data.NotificationFilterMode.CHOOSE_APPS,
+            com.omni.syncbridge.data.NotificationFilterMode.EXCLUDE_FROM_CHOSEN,
             store.notificationFilterMode.value
         )
-        assertFalse(store.isNotificationAllowed("com.whatsapp"))
+        assertTrue(store.isNotificationAllowed("com.whatsapp"))
 
         store.setAllowHotspotPasswordSharing(false)
         assertFalse(store.allowHotspotPasswordSharing.value)
@@ -117,9 +118,16 @@ class SyncBridgeSettingsStoreTest {
         store.setDismissedCommsCapabilityNotice(true)
         assertTrue(store.dismissedCommsCapabilityNotice.value)
 
-        // CHOOSE_APPS mode: only explicitly allowed apps pass
+        // CHOOSE_APPS mode: only explicitly allowed apps pass (and second store instance updates live!)
+        store.setNotificationFilterMode(com.omni.syncbridge.data.NotificationFilterMode.CHOOSE_APPS)
+        assertEquals(
+            com.omni.syncbridge.data.NotificationFilterMode.CHOOSE_APPS,
+            listenerStore.notificationFilterMode.value
+        )
+        assertFalse(store.isNotificationAllowed("com.whatsapp"))
         store.setAppAllowedForMirroring("com.whatsapp", true)
         assertTrue(store.isNotificationAllowed("com.whatsapp"))
+        assertTrue(listenerStore.isNotificationAllowed("com.whatsapp"))
         assertFalse(store.isNotificationAllowed("com.random.app"))
 
         // EXCLUDE_FROM_CHOSEN mode: excluded apps are blocked
@@ -127,6 +135,7 @@ class SyncBridgeSettingsStoreTest {
         store.setAppExcludedFromMirroring("com.bank.app", true)
         assertTrue(store.isNotificationAllowed("com.whatsapp"))
         assertFalse(store.isNotificationAllowed("com.bank.app"))
+        assertFalse(listenerStore.isNotificationAllowed("com.bank.app"))
 
         // DISABLED mode: blocks all apps
         store.setNotificationFilterMode(com.omni.syncbridge.data.NotificationFilterMode.DISABLED)

@@ -203,6 +203,10 @@ class CallNotificationListener : NotificationListenerService() {
         if (!settingsStore.twoWayNotificationDismissSync.value) {
             return
         }
+        val remoteDismissAt = remotelyDismissedKeys.remove(key)
+        if (remoteDismissAt != null && (System.currentTimeMillis() - remoteDismissAt) < 2_500L) {
+            return
+        }
         emitMirroredNotification(
             ControlPacket.MirroredNotificationPacket(
                 notifKey = key,
@@ -263,6 +267,7 @@ class CallNotificationListener : NotificationListenerService() {
 
         val replyTargetCache = ConcurrentHashMap<String, CachedReplyTarget>()
         val actionIntentCache = ConcurrentHashMap<String, PendingIntent>()
+        private val remotelyDismissedKeys = ConcurrentHashMap<String, Long>()
         private const val MAX_CACHED_NOTIFICATION_TARGETS = 250
 
         fun pruneCachesIfNeeded() {
@@ -577,13 +582,43 @@ class CallNotificationListener : NotificationListenerService() {
             )
         }
 
+        private fun findLiveReplyTarget(notifKey: String): CachedReplyTarget? {
+            val sbn = runCatching {
+                activeInstance?.activeNotifications?.firstOrNull { it.key == notifKey }
+            }.getOrNull() ?: return null
+            val action = sbn.notification?.actions?.firstOrNull {
+                it.actionIntent != null && !it.remoteInputs.isNullOrEmpty()
+            } ?: return null
+            val inputs = action.remoteInputs ?: return null
+            return CachedReplyTarget(
+                notifKey = notifKey,
+                pendingIntent = action.actionIntent,
+                remoteInputs = inputs
+            ).also { replyTargetCache[notifKey] = it }
+        }
+
+        private fun findLiveQuickActionIntent(notifKey: String, actionLabel: String): PendingIntent? {
+            val sbn = runCatching {
+                activeInstance?.activeNotifications?.firstOrNull { it.key == notifKey }
+            }.getOrNull() ?: return null
+            val match = sbn.notification?.actions?.firstOrNull { action ->
+                action.actionIntent != null &&
+                    action.remoteInputs.isNullOrEmpty() &&
+                    action.title?.toString()?.trim().equals(actionLabel, ignoreCase = true)
+            } ?: return null
+            actionIntentCache["$notifKey|$actionLabel"] = match.actionIntent
+            return match.actionIntent
+        }
+
         fun executeNotificationAction(
             context: Context,
             command: ControlPacket.NotificationActionCommand
         ): Boolean {
             if (command.dismiss) {
+                MirroredNotificationPoster.cancelMirroredNotification(context, command.notifKey)
                 val listener = activeInstance ?: return false
                 return runCatching {
+                    remotelyDismissedKeys[command.notifKey] = System.currentTimeMillis()
                     listener.cancelNotification(command.notifKey)
                     replyTargetCache.remove(command.notifKey)
                     actionIntentCache.keys.removeIf { it.startsWith("${command.notifKey}|") }
@@ -593,7 +628,9 @@ class CallNotificationListener : NotificationListenerService() {
 
             val actionLabel = command.actionLabel?.trim().orEmpty()
             if (actionLabel.isNotEmpty()) {
-                val pi = actionIntentCache["${command.notifKey}|$actionLabel"] ?: return false
+                val pi = actionIntentCache["${command.notifKey}|$actionLabel"]
+                    ?: findLiveQuickActionIntent(command.notifKey, actionLabel)
+                    ?: return false
                 return runCatching {
                     pi.send()
                     true
@@ -602,7 +639,9 @@ class CallNotificationListener : NotificationListenerService() {
 
             val replyText = command.replyText?.trim().orEmpty()
             if (replyText.isNotEmpty()) {
-                val target = replyTargetCache[command.notifKey] ?: return false
+                val target = replyTargetCache[command.notifKey]
+                    ?: findLiveReplyTarget(command.notifKey)
+                    ?: return false
                 return runCatching {
                     val results = Bundle().apply {
                         target.remoteInputs.forEach { input ->
@@ -611,7 +650,7 @@ class CallNotificationListener : NotificationListenerService() {
                     }
                     val fillInIntent = Intent()
                     RemoteInput.addResultsToIntent(target.remoteInputs, fillInIntent, results)
-                    target.pendingIntent.send(context, 0, fillInIntent)
+                    target.pendingIntent.send(context.applicationContext, 0, fillInIntent)
                     true
                 }.getOrDefault(false)
             }
@@ -639,12 +678,11 @@ class CallNotificationListener : NotificationListenerService() {
                     val notif = sbn.notification ?: return@mapNotNull null
                     if (pkg.isBlank() || pkg == ownPkg) return@mapNotNull null
                     if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return@mapNotNull null
-                    if ((notif.flags and Notification.FLAG_LOCAL_ONLY) != 0) return@mapNotNull null
                     if (isTruecallerPackage(pkg) || isDialerPackage(pkg)) return@mapNotNull null
                     if (!settingsStore.isNotificationAllowed(pkg)) return@mapNotNull null
 
                     val extras = notif.extras ?: Bundle.EMPTY
-                    if (extras.getBoolean("syncbridge_mirrored_local_only", false)) return@mapNotNull null
+                    if (extras.getBoolean(MirroredNotificationPoster.EXTRA_MIRRORED_LOCAL_ONLY, false)) return@mapNotNull null
                     val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
                     val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
                     val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()

@@ -47,6 +47,12 @@ data class CallBridgeState(
     val truecallerSpamLabel: String? = if (activeCall?.isSpam == true) "SPAM WARNING" else null,
     val isSpamWarning: Boolean = activeCall?.isSpam == true,
     val isHostDefaultDialer: Boolean = activeCall?.isHostDefaultDialer ?: true,
+    val canSwap: Boolean = activeCall?.canSwap == true,
+    val canMerge: Boolean = activeCall?.canMerge == true,
+    val isConference: Boolean = activeCall?.isConference == true,
+    val secondaryCallNumber: String? = activeCall?.secondaryCallNumber,
+    val secondaryCallName: String? = activeCall?.secondaryCallName,
+    val isRemoteMirroredCall: Boolean = activeCall?.isRemoteMirroredCall == true,
     val lastHarvestSource: String? = null,
     val lastControlStatus: String = "Telecom bridge ready"
 ) {
@@ -138,7 +144,12 @@ class TelecomAndTruecallerBridge(
                 callId = packet.callId,
                 callState = packet.state,
                 phoneNumber = packet.phoneNumber,
-                cnapName = packet.cnapName
+                cnapName = packet.cnapName,
+                canSwapOverride = packet.canSwap,
+                canMergeOverride = packet.canMerge,
+                isConferenceOverride = packet.isConference,
+                secondaryCallNumberOverride = packet.secondaryCallNumber,
+                secondaryCallNameOverride = packet.secondaryCallName
             )
         }
 
@@ -233,6 +244,12 @@ class TelecomAndTruecallerBridge(
             dtmfDigit = dtmfDigit,
             simSlotIndex = simSlotIndex
         )
+        val hasLocalInCall = BridgeInCallService.currentPrimaryCall != null ||
+            (BridgeInCallService.activeCalls.isNotEmpty())
+        val isLocalHostCall = hasLocalInCall || (!_state.value.isRemoteMirroredCall && _state.value.activeCall != null && cmd != CallActionType.DIAL)
+        if (isLocalHostCall) {
+            return handleIncomingCallAction(packet)
+        }
         val sent = onSendPacket(packet)
 
         val currentCall = _state.value.activeCall
@@ -273,21 +290,33 @@ class TelecomAndTruecallerBridge(
                 currentCall.copy(state = CallSyncState.HOLDING, isOnHold = true)
             cmd == CallActionType.UNHOLD && currentCall != null ->
                 currentCall.copy(state = CallSyncState.ACTIVE, isOnHold = false)
+            cmd == CallActionType.SWAP_CALL && currentCall != null -> {
+                val prevPrimaryNum = currentCall.phoneNumber
+                val prevPrimaryName = currentCall.contactName
+                val nextPrimaryNum = currentCall.secondaryCallNumber ?: prevPrimaryNum
+                val nextPrimaryName = currentCall.secondaryCallName ?: prevPrimaryName
+                currentCall.copy(
+                    state = CallSyncState.ACTIVE,
+                    isOnHold = false,
+                    phoneNumber = nextPrimaryNum,
+                    contactName = nextPrimaryName,
+                    secondaryCallNumber = if (currentCall.secondaryCallNumber != null) prevPrimaryNum else null,
+                    secondaryCallName = if (currentCall.secondaryCallNumber != null) prevPrimaryName else null
+                )
+            }
+            cmd == CallActionType.MERGE_CONFERENCE && currentCall != null ->
+                currentCall.copy(
+                    state = CallSyncState.ACTIVE,
+                    isOnHold = false,
+                    isConference = true,
+                    canMerge = false
+                )
             else -> currentCall?.copy(
                 isMuted = nextMute,
                 isOnHold = nextHold,
                 isSpeakerphoneOn = nextSpeaker,
                 isBluetoothScoOn = nextBtSco
             )
-        }
-
-        if (shouldClearLocalCall) {
-            stopDurationTicker()
-        } else if (updatedActiveCall?.state == CallSyncState.ACTIVE) {
-            ensureDurationTickerRunning()
-        } else if (updatedActiveCall?.state == CallSyncState.HOLDING) {
-            durationTickerJob?.cancel()
-            durationTickerJob = null
         }
 
         _state.value = _state.value.copy(
@@ -305,6 +334,26 @@ class TelecomAndTruecallerBridge(
                 "In-App Remote Call $cmd ${dialNumber ?: dtmfDigit.orEmpty()} (awaiting SIM Host link)".trim()
             }
         )
+
+        if (shouldClearLocalCall) {
+            stopDurationTicker()
+            cancelRemoteCallDndBypassNotification()
+        } else if (updatedActiveCall?.state == CallSyncState.ACTIVE) {
+            ensureDurationTickerRunning()
+            if (updatedActiveCall.isRemoteMirroredCall) {
+                postRemoteCallDndBypassNotification(
+                    updatedActiveCall.copy(isMuted = nextMute, isOnHold = nextHold, isSpeakerphoneOn = nextSpeaker)
+                )
+            }
+        } else if (updatedActiveCall?.state == CallSyncState.HOLDING) {
+            durationTickerJob?.cancel()
+            durationTickerJob = null
+            if (updatedActiveCall.isRemoteMirroredCall) {
+                postRemoteCallDndBypassNotification(
+                    updatedActiveCall.copy(isMuted = nextMute, isOnHold = true, isSpeakerphoneOn = nextSpeaker)
+                )
+            }
+        }
         return sent
     }
 
@@ -568,6 +617,59 @@ class TelecomAndTruecallerBridge(
                 _state.value = _state.value.copy(lastControlStatus = "DTMF '$digit' sent")
                 true
             }
+
+            CallActionType.SWAP_CALL -> {
+                val swapped = BridgeInCallService.swapActiveAndHeldCalls() ||
+                    CallNotificationListener.triggerCachedDialerHold()
+                val cur = _state.value.activeCall
+                if (cur != null) {
+                    val prevNum = cur.phoneNumber
+                    val prevName = cur.contactName
+                    val nextNum = cur.secondaryCallNumber ?: prevNum
+                    val nextName = cur.secondaryCallName ?: prevName
+                    handleLocalTelecomCallUpdate(
+                        callId = cur.callId,
+                        callState = CallSyncState.ACTIVE,
+                        phoneNumber = nextNum,
+                        cnapName = nextName,
+                        canSwapOverride = true,
+                        canMergeOverride = cur.canMerge,
+                        isConferenceOverride = cur.isConference,
+                        secondaryCallNumberOverride = if (cur.secondaryCallNumber != null) prevNum else null,
+                        secondaryCallNameOverride = if (cur.secondaryCallNumber != null) prevName else null
+                    )
+                }
+                _state.value = _state.value.copy(
+                    isOnHold = false,
+                    lastControlStatus = if (swapped) "Swapped active and held calls" else "Call swap requested"
+                )
+                swapped
+            }
+
+            CallActionType.MERGE_CONFERENCE -> {
+                val merged = BridgeInCallService.mergeIntoConferenceCall()
+                val cur = _state.value.activeCall
+                if (cur != null) {
+                    handleLocalTelecomCallUpdate(
+                        callId = cur.callId,
+                        callState = CallSyncState.ACTIVE,
+                        phoneNumber = cur.phoneNumber,
+                        cnapName = cur.cnapName,
+                        canSwapOverride = false,
+                        canMergeOverride = false,
+                        isConferenceOverride = true,
+                        secondaryCallNumberOverride = cur.secondaryCallNumber,
+                        secondaryCallNameOverride = cur.secondaryCallName
+                    )
+                }
+                _state.value = _state.value.copy(
+                    isConference = true,
+                    canMerge = false,
+                    isOnHold = false,
+                    lastControlStatus = if (merged) "Calls merged into conference" else "Conference merge requested"
+                )
+                merged
+            }
         }
     }
 
@@ -774,7 +876,12 @@ class TelecomAndTruecallerBridge(
         cnapName: String? = null,
         truecallerOverride: String? = null,
         isSpamOverride: Boolean? = null,
-        simSlotIndex: Int = -1
+        simSlotIndex: Int = -1,
+        canSwapOverride: Boolean? = null,
+        canMergeOverride: Boolean? = null,
+        isConferenceOverride: Boolean? = null,
+        secondaryCallNumberOverride: String? = null,
+        secondaryCallNameOverride: String? = null
     ): ControlPacket.CallEventPacket {
         val current = _state.value.activeCall
         val resolvedNumber = phoneNumber.ifBlank { current?.phoneNumber.orEmpty() }
@@ -788,6 +895,13 @@ class TelecomAndTruecallerBridge(
         val isOnHold = callState == CallSyncState.HOLDING
         val isEnded = callState == CallSyncState.IDLE || callState == CallSyncState.DISCONNECTED
         val durationSec = if (isEnded) 0 else _state.value.callDurationSec
+
+        val activeCount = BridgeInCallService.activeCalls.size
+        val canSwapNow = canSwapOverride ?: (activeCount >= 2 || current?.canSwap == true)
+        val canMergeNow = canMergeOverride ?: (activeCount >= 2 || current?.canMerge == true)
+        val isConfNow = isConferenceOverride ?: (current?.isConference == true)
+        val secNumber = secondaryCallNumberOverride ?: current?.secondaryCallNumber
+        val secName = secondaryCallNameOverride ?: (secNumber?.let { lookupContactName(it) } ?: current?.secondaryCallName)
 
         if (isEnded) {
             stopDurationTicker()
@@ -812,7 +926,13 @@ class TelecomAndTruecallerBridge(
             isMuted = muted,
             isOnHold = isOnHold,
             callDurationSec = durationSec,
-            simSlotIndex = if (simSlotIndex >= 0) simSlotIndex else (current?.simSlotIndex ?: -1)
+            simSlotIndex = if (simSlotIndex >= 0) simSlotIndex else (current?.simSlotIndex ?: -1),
+            canSwap = if (isEnded) false else canSwapNow,
+            canMerge = if (isEnded) false else canMergeNow,
+            isConference = if (isEnded) false else isConfNow,
+            secondaryCallNumber = if (isEnded) null else secNumber,
+            secondaryCallName = if (isEnded) null else secName,
+            isRemoteMirroredCall = false
         )
 
         onSendPacket(packet)
@@ -850,6 +970,12 @@ class TelecomAndTruecallerBridge(
             truecallerSourceName = resolvedTruecaller,
             isSpamWarning = resolvedSpam,
             truecallerSpamLabel = if (resolvedSpam) "SPAM WARNING" else null,
+            canSwap = packet.canSwap,
+            canMerge = packet.canMerge,
+            isConference = packet.isConference,
+            secondaryCallNumber = packet.secondaryCallNumber,
+            secondaryCallName = packet.secondaryCallName,
+            isRemoteMirroredCall = false,
             lastHarvestSource = harvestSource,
             lastControlStatus = "Call ${callState.name}: ${resolveBestDisplayName(packet)}"
         )
@@ -914,52 +1040,60 @@ class TelecomAndTruecallerBridge(
     }
 
     fun onRemoteCallEventReceived(packet: ControlPacket.CallEventPacket) {
-        val isEnded = packet.state == CallSyncState.IDLE || packet.state == CallSyncState.DISCONNECTED
-        headphoneController.onCallStateUpdated(packet.callId, packet.state)
+        val remotePacket = packet.copy(isRemoteMirroredCall = true)
+        val isEnded = remotePacket.state == CallSyncState.IDLE || remotePacket.state == CallSyncState.DISCONNECTED
+        headphoneController.onCallStateUpdated(remotePacket.callId, remotePacket.state)
 
         if (isEnded) {
             stopDurationTicker()
             cancelRemoteCallDndBypassNotification()
-            onCallTerminatedHook(packet.callId)
-        } else if (packet.state == CallSyncState.RINGING) {
-            postRemoteCallDndBypassNotification(packet)
-            onRemoteIncomingCallHook(packet)
-        } else if (packet.state == CallSyncState.ACTIVE) {
-            cancelRemoteCallDndBypassNotification()
-            onCallTerminatedHook(packet.callId)
+            onCallTerminatedHook(remotePacket.callId)
+        } else if (remotePacket.state == CallSyncState.RINGING) {
+            postRemoteCallDndBypassNotification(remotePacket)
+            onRemoteIncomingCallHook(remotePacket)
+        } else if (remotePacket.state == CallSyncState.ACTIVE) {
+            postRemoteCallDndBypassNotification(remotePacket)
+            onCallTerminatedHook(remotePacket.callId)
             ensureDurationTickerRunning()
-        } else if (packet.state == CallSyncState.HOLDING) {
+        } else if (remotePacket.state == CallSyncState.HOLDING) {
+            postRemoteCallDndBypassNotification(remotePacket)
             durationTickerJob?.cancel()
             durationTickerJob = null
         }
 
         val updatedRecent = if (isEnded) {
-            (listOf(packet) + _state.value.recentCalls).distinctBy { it.callId }.take(15)
+            (listOf(remotePacket) + _state.value.recentCalls).distinctBy { it.callId }.take(15)
         } else {
             _state.value.recentCalls
         }
 
         _state.value = _state.value.copy(
-            activeCall = if (isEnded) null else packet,
+            activeCall = if (isEnded) null else remotePacket,
             recentCalls = updatedRecent,
-            isSpeakerphoneOn = if (isEnded) false else packet.isSpeakerphoneOn,
-            isBluetoothScoOn = if (isEnded) false else packet.isBluetoothScoOn,
-            isMuted = if (isEnded) false else packet.isMuted,
-            isOnHold = if (isEnded) false else packet.isOnHold || packet.state == CallSyncState.HOLDING,
-            callDurationSec = if (isEnded) 0 else maxOf(_state.value.callDurationSec, packet.callDurationSec),
-            contactSourceName = if (isEnded) null else packet.contactName,
-            cnapSourceName = if (isEnded) null else packet.cnapName,
-            truecallerSourceName = if (isEnded) null else packet.truecallerName,
-            isSpamWarning = if (isEnded) false else packet.isSpam,
-            truecallerSpamLabel = if (!isEnded && packet.isSpam) "SPAM WARNING" else null,
-            isHostDefaultDialer = packet.isHostDefaultDialer,
+            isSpeakerphoneOn = if (isEnded) false else remotePacket.isSpeakerphoneOn,
+            isBluetoothScoOn = if (isEnded) false else remotePacket.isBluetoothScoOn,
+            isMuted = if (isEnded) false else remotePacket.isMuted,
+            isOnHold = if (isEnded) false else remotePacket.isOnHold || remotePacket.state == CallSyncState.HOLDING,
+            callDurationSec = if (isEnded) 0 else maxOf(_state.value.callDurationSec, remotePacket.callDurationSec),
+            contactSourceName = if (isEnded) null else remotePacket.contactName,
+            cnapSourceName = if (isEnded) null else remotePacket.cnapName,
+            truecallerSourceName = if (isEnded) null else remotePacket.truecallerName,
+            isSpamWarning = if (isEnded) false else remotePacket.isSpam,
+            truecallerSpamLabel = if (!isEnded && remotePacket.isSpam) "SPAM WARNING" else null,
+            isHostDefaultDialer = remotePacket.isHostDefaultDialer,
+            canSwap = if (isEnded) false else remotePacket.canSwap,
+            canMerge = if (isEnded) false else remotePacket.canMerge,
+            isConference = if (isEnded) false else remotePacket.isConference,
+            secondaryCallNumber = if (isEnded) null else remotePacket.secondaryCallNumber,
+            secondaryCallName = if (isEnded) null else remotePacket.secondaryCallName,
+            isRemoteMirroredCall = !isEnded,
             lastHarvestSource = when {
-                !packet.truecallerName.isNullOrBlank() -> "Truecaller: ${packet.truecallerName}"
-                !packet.cnapName.isNullOrBlank() -> "CNAP: ${packet.cnapName}"
-                !packet.contactName.isNullOrBlank() -> "Contacts: ${packet.contactName}"
-                else -> packet.phoneNumber
+                !remotePacket.truecallerName.isNullOrBlank() -> "Truecaller: ${remotePacket.truecallerName}"
+                !remotePacket.cnapName.isNullOrBlank() -> "CNAP: ${remotePacket.cnapName}"
+                !remotePacket.contactName.isNullOrBlank() -> "Contacts: ${remotePacket.contactName}"
+                else -> remotePacket.phoneNumber
             },
-            lastControlStatus = "Remote Call ${packet.state.name}: ${resolveBestDisplayName(packet)}"
+            lastControlStatus = "Remote Call ${remotePacket.state.name}: ${resolveBestDisplayName(remotePacket)}"
         )
     }
 
@@ -967,14 +1101,14 @@ class TelecomAndTruecallerBridge(
     private fun postRemoteCallDndBypassNotification(packet: ControlPacket.CallEventPacket) {
         runCatching {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
-            val channelId = "omni_syncbridge_remote_calls_dnd_bypass"
+            val channelId = "omni_syncbridge_remote_calls_popup"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val channel = android.app.NotificationChannel(
                     channelId,
-                    "Incoming Remote Calls (DND Bypass)",
+                    "Incoming Remote Calls (Heads-Up Popup)",
                     android.app.NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "High-priority incoming call popup alerts that bypass Do Not Disturb"
+                    description = "Compact heads-up incoming call popup alerts on secondary devices"
                     setBypassDnd(true)
                     lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                     enableVibration(true)
@@ -992,19 +1126,106 @@ class TelecomAndTruecallerBridge(
             )
             val callerDisplay = resolveBestDisplayName(packet)
             val simSuffix = if (packet.simSlotIndex >= 0) " · SIM ${packet.simSlotIndex + 1}" else ""
-            val notification = androidx.core.app.NotificationCompat.Builder(context, channelId)
-                .setSmallIcon(android.R.drawable.sym_action_call)
-                .setContentTitle("Incoming Call: $callerDisplay")
-                .setContentText("${packet.phoneNumber}$simSuffix · Tap to answer or decline")
-                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
+            val hostDeviceName = HybridTransportService.activeRouter?.peers?.value
+                ?.firstOrNull { it.connectionLifecycleState == ConnectionLifecycleState.CONNECTED }
+                ?.let { (it.customAliasName ?: it.deviceName).takeIf(String::isNotBlank) }
+            val hostSuffix = if (!hostDeviceName.isNullOrBlank()) " • $hostDeviceName" else ""
+            val isRinging = packet.state == CallSyncState.RINGING
+            val isOnHold = packet.state == CallSyncState.HOLDING || packet.isOnHold
+
+            val muteIntent = Intent(context, HybridTransportService::class.java).apply {
+                action = HybridTransportService.ACTION_REMOTE_CALL_MUTE
+                putExtra(HybridTransportService.EXTRA_CALL_ID, packet.callId)
+            }
+            val mutePi = android.app.PendingIntent.getService(
+                context,
+                8815,
+                muteIntent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val builder = androidx.core.app.NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(R.drawable.ic_notification_syncbridge)
+                .setColor(if (isRinging) 0xFF16A34A.toInt() else 0xFF4F46E5.toInt())
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
                 .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
                 .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)
                 .setOngoing(true)
-                .setAutoCancel(true)
+                .setAutoCancel(false)
                 .setContentIntent(pendingIntent)
-                .setFullScreenIntent(pendingIntent, true)
-                .build()
-            nm.notify(8811, notification)
+
+            if (isRinging) {
+                val answerIntent = Intent(context, HybridTransportService::class.java).apply {
+                    action = HybridTransportService.ACTION_REMOTE_CALL_ANSWER
+                    putExtra(HybridTransportService.EXTRA_CALL_ID, packet.callId)
+                }
+                val answerPi = android.app.PendingIntent.getService(
+                    context,
+                    8812,
+                    answerIntent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                val declineIntent = Intent(context, HybridTransportService::class.java).apply {
+                    action = HybridTransportService.ACTION_REMOTE_CALL_DECLINE
+                    putExtra(HybridTransportService.EXTRA_CALL_ID, packet.callId)
+                }
+                val declinePi = android.app.PendingIntent.getService(
+                    context,
+                    8813,
+                    declineIntent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                builder
+                    .setContentTitle(callerDisplay)
+                    .setContentText("${packet.phoneNumber}$simSuffix")
+                    .setSubText("Incoming Call$hostSuffix")
+                    .addAction(0, "Answer", answerPi)
+                    .addAction(0, "Decline", declinePi)
+                    .addAction(0, "Mute", mutePi)
+            } else {
+                val speakerIntent = Intent(context, HybridTransportService::class.java).apply {
+                    action = HybridTransportService.ACTION_REMOTE_CALL_TOGGLE_SPEAKER
+                    putExtra(HybridTransportService.EXTRA_CALL_ID, packet.callId)
+                }
+                val speakerPi = android.app.PendingIntent.getService(
+                    context,
+                    8818,
+                    speakerIntent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                val holdIntent = Intent(context, HybridTransportService::class.java).apply {
+                    action = HybridTransportService.ACTION_REMOTE_CALL_TOGGLE_HOLD
+                    putExtra(HybridTransportService.EXTRA_CALL_ID, packet.callId)
+                }
+                val holdPi = android.app.PendingIntent.getService(
+                    context,
+                    8816,
+                    holdIntent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                val endIntent = Intent(context, HybridTransportService::class.java).apply {
+                    action = HybridTransportService.ACTION_REMOTE_CALL_END
+                    putExtra(HybridTransportService.EXTRA_CALL_ID, packet.callId)
+                }
+                val endPi = android.app.PendingIntent.getService(
+                    context,
+                    8817,
+                    endIntent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                val statusLabel = if (isOnHold) "On Hold" else "Active Call"
+                val speakerLabel = if (packet.isSpeakerphoneOn) "Earpiece" else "Speaker"
+                builder
+                    .setContentTitle(callerDisplay)
+                    .setContentText("$statusLabel · ${packet.phoneNumber}$simSuffix")
+                    .setSubText("Remote Call$hostSuffix")
+                    .setSilent(true)
+                    .addAction(0, if (isOnHold) "Resume" else if (packet.isMuted) "Unmute" else "Mute", if (isOnHold) holdPi else mutePi)
+                    .addAction(0, speakerLabel, speakerPi)
+                    .addAction(0, "End Call", endPi)
+            }
+
+            nm.notify(8811, builder.build())
         }
     }
 

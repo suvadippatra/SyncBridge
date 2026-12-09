@@ -10,21 +10,20 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.captionBar
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.Devices
@@ -37,7 +36,6 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -53,8 +51,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import android.media.AudioManager
+import android.os.SystemClock
+import android.view.KeyEvent
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.Slider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -126,58 +136,23 @@ fun AudioAccessoryWorkspaceScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.captionBar)),
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)),
         contentAlignment = Alignment.TopCenter
     ) {
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 720.dp)
-                .testTag("audio_accessory_workspace_list"),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Minimalist Top Header
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (showBackButton) {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("accessory_workspace_back")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back"
-                            )
-                        }
-                    }
-
-                    Icon(
-                        imageVector = if (liveState.formFactor == AudioFormFactor.TWS_EARBUDS) {
-                            Icons.Default.Earbuds
-                        } else {
-                            Icons.Default.Headphones
-                        },
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(26.dp)
-                    )
-
-                    Text(
-                        text = liveState.displayName,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-
+            com.omni.syncbridge.ui.components.PixelSafeSubpageHeader(
+                title = liveState.displayName,
+                onBack = if (showBackButton) onBack else null,
+                leadingIcon = if (liveState.formFactor == AudioFormFactor.TWS_EARBUDS) {
+                    Icons.Default.Earbuds
+                } else {
+                    Icons.Default.Headphones
+                },
+                actions = {
                     IconButton(
                         onClick = {
                             renameDraft = liveState.displayName
@@ -192,7 +167,6 @@ fun AudioAccessoryWorkspaceScreen(
                             contentDescription = "Rename Accessory"
                         )
                     }
-
                     IconButton(
                         onClick = onRefresh,
                         enabled = isConnected && !isConnecting,
@@ -206,12 +180,22 @@ fun AudioAccessoryWorkspaceScreen(
                         )
                     }
                 }
-            }
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("audio_accessory_workspace_list"),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
 
             // Status + Battery Hero Strip
             item {
-                ElevatedCard(
+                Surface(
                     shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("accessory_hero_card")
@@ -343,42 +327,20 @@ fun AudioAccessoryWorkspaceScreen(
                 }
             }
 
-            if (isConnected && !liveState.isVendorControlSupported && !liveState.vendorUnsupportedNotice.isNullOrBlank()) {
+            // Always show fast, reliable Basic Audio Controls whenever ANY Bluetooth headset is connected
+            if (isConnected) {
                 item {
-                    ElevatedCard(
-                        shape = RoundedCornerShape(22.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("accessory_vendor_unsupported_card")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.BluetoothConnected,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Text(
-                                text = liveState.vendorUnsupportedNotice,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
+                    BasicBluetoothAudioControlsCard(
+                        onOpenSystemMediaOutput = onOpenSystemMediaOutput
+                    )
                 }
             }
 
             if (!isConnected) {
                 item {
-                    ElevatedCard(
+                    Surface(
                         shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("accessory_disconnected_gate_card")
@@ -397,25 +359,41 @@ fun AudioAccessoryWorkspaceScreen(
                                 modifier = Modifier.size(28.dp)
                             )
                             Text(
-                                text = "Connect to configure hardware controls",
+                                text = "Connect headset to use controls",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "ANC, Equalizer, Multipoint, and button controls unlock automatically once the headset is connected.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
                 }
             }
 
-            // Noise Control Card (only rendered when connected and hardware supports ANC)
-            if (isConnected && caps.supportsAnc) {
+            val showVendorAdvanced = isConnected && (
+                caps.supportsAnc || caps.supportsEqPresets || caps.supportsCustom10BandEq ||
+                    caps.supportsSpatialAudio || caps.supportsDynamicBass || caps.supportsVolumeEnhancer ||
+                    caps.supportsMultipointTable || caps.supportsButtonRemap || caps.supportsTouchRemap ||
+                    caps.supportsDualTouchHold || caps.supportsGameMode || caps.supportsAutoAnswer ||
+                    caps.supportsInEarDetection || caps.supportsFindMyPhone || caps.supportsFitTest ||
+                    caps.supportsFindEarbuds
+                )
+
+            // Noise Control Card (3-Mode Selector + Contextual ANC Intensity Row)
+            if (showVendorAdvanced && caps.supportsAnc) {
                 item {
-                    ElevatedCard(
+                    val isAncActive = liveState.ancMode == AncMode.DEEP ||
+                        liveState.ancMode == AncMode.MODERATE ||
+                        liveState.ancMode == AncMode.LIGHT ||
+                        liveState.ancMode == AncMode.SMART
+                    var lastAncLevel by remember(liveState.macAddress) {
+                        mutableStateOf(if (isAncActive) liveState.ancMode else AncMode.DEEP)
+                    }
+                    LaunchedEffect(liveState.ancMode) {
+                        if (isAncActive) lastAncLevel = liveState.ancMode
+                    }
+
+                    Surface(
                         shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("accessory_anc_card")
@@ -431,17 +409,52 @@ fun AudioAccessoryWorkspaceScreen(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                AncMode.entries.forEach { mode ->
-                                    FilterChip(
-                                        selected = liveState.ancMode == mode,
-                                        onClick = { onSetAncMode(mode) },
-                                        label = { Text(mode.label, maxLines = 1) },
-                                        modifier = Modifier.testTag("accessory_anc_${mode.name.lowercase()}")
+                                FilterChip(
+                                    selected = isAncActive,
+                                    onClick = { onSetAncMode(lastAncLevel) },
+                                    label = { Text("ANC On", maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.testTag("accessory_anc_mode_on")
+                                )
+                                FilterChip(
+                                    selected = liveState.ancMode == AncMode.TRANSPARENCY,
+                                    onClick = { onSetAncMode(AncMode.TRANSPARENCY) },
+                                    label = { Text("Transparency", maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.testTag("accessory_anc_transparency")
+                                )
+                                FilterChip(
+                                    selected = liveState.ancMode == AncMode.OFF,
+                                    onClick = { onSetAncMode(AncMode.OFF) },
+                                    label = { Text("Normal", maxLines = 1, softWrap = false) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.testTag("accessory_anc_off")
+                                )
+                            }
+                            if (isAncActive) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val ancLevels = listOf(
+                                        AncMode.DEEP to "Max",
+                                        AncMode.MODERATE to "Moderate",
+                                        AncMode.LIGHT to "Mild",
+                                        AncMode.SMART to "Smart"
                                     )
+                                    ancLevels.forEach { (level, label) ->
+                                        FilterChip(
+                                            selected = liveState.ancMode == level,
+                                            onClick = { onSetAncMode(level) },
+                                            label = { Text(label, maxLines = 1, softWrap = false) },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.testTag("accessory_anc_${level.name.lowercase()}")
+                                        )
+                                    }
                                 }
                             }
                             if (caps.supportsWindNoiseReduction) {
@@ -465,8 +478,50 @@ fun AudioAccessoryWorkspaceScreen(
                 }
             }
 
-            // Equalizer + Sound Effects Card
-            if (isConnected && (caps.supportsEqPresets || caps.supportsCustom10BandEq || caps.supportsSpatialAudio ||
+            // Dedicated Spatial Audio & Game Mode Card
+            if (showVendorAdvanced && (caps.supportsSpatialAudio || caps.supportsGameMode)) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("accessory_spatial_game_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Spatial Audio & Game Mode",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (caps.supportsSpatialAudio) {
+                                MinimalToggleRow(
+                                    label = "360° Spatial Audio",
+                                    checked = liveState.spatialAudioEnabled,
+                                    testTag = "accessory_spatial_audio_switch",
+                                    onCheckedChange = onToggleSpatialAudio
+                                )
+                            }
+                            if (caps.supportsGameMode) {
+                                MinimalToggleRow(
+                                    label = "Game Mode (Low Latency)",
+                                    checked = liveState.gameModeEnabled,
+                                    testTag = "accessory_game_mode_switch",
+                                    onCheckedChange = onToggleGameMode
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Equalizer + Sound Effects Card (only rendered when hardware vendor protocol confirms support)
+            if (showVendorAdvanced && (caps.supportsEqPresets || caps.supportsCustom10BandEq ||
                 caps.supportsDynamicBass || caps.supportsVolumeEnhancer)
             ) {
                 item {
@@ -474,7 +529,6 @@ fun AudioAccessoryWorkspaceScreen(
                         liveState = liveState,
                         onSelectEqPreset = onSelectEqPreset,
                         onApplyCustom10BandEq = onApplyCustom10BandEq,
-                        onToggleSpatialAudio = onToggleSpatialAudio,
                         onSetDynamicBass = onSetDynamicBass,
                         onToggleVolumeEnhancer = onToggleVolumeEnhancer
                     )
@@ -482,7 +536,7 @@ fun AudioAccessoryWorkspaceScreen(
             }
 
             // Multipoint Dual-Device Card
-            if (isConnected && caps.supportsMultipointTable) {
+            if (showVendorAdvanced && caps.supportsMultipointTable) {
                 item {
                     MultipointDualDeviceCard(
                         dualEnabled = liveState.dualConnectionEnabled,
@@ -497,7 +551,7 @@ fun AudioAccessoryWorkspaceScreen(
             }
 
             // Controls & Gestures Card
-            if (isConnected && (caps.supportsButtonRemap || caps.supportsTouchRemap || caps.supportsDualTouchHold)) {
+            if (showVendorAdvanced && (caps.supportsButtonRemap || caps.supportsTouchRemap || caps.supportsDualTouchHold)) {
                 item {
                     AudioAccessoryGesturesCard(
                         liveState = liveState,
@@ -507,13 +561,14 @@ fun AudioAccessoryWorkspaceScreen(
                 }
             }
 
-            // Utilities Card (Game Mode, Auto-Answer, In-Ear Detection, Find My Phone, Fit Test, Find Earbuds)
-            if (isConnected && (caps.supportsGameMode || caps.supportsAutoAnswer || caps.supportsInEarDetection ||
+            // Utilities Card (Auto-Answer, In-Ear Detection, Find My Phone, Fit Test, Find Earbuds)
+            if (showVendorAdvanced && (caps.supportsAutoAnswer || caps.supportsInEarDetection ||
                 caps.supportsFindMyPhone || caps.supportsFitTest || caps.supportsFindEarbuds)
             ) {
                 item {
-                    ElevatedCard(
+                    Surface(
                         shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("accessory_utilities_card")
@@ -529,14 +584,6 @@ fun AudioAccessoryWorkspaceScreen(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
-                            if (caps.supportsGameMode) {
-                                MinimalToggleRow(
-                                    label = "Game Mode (Low Latency)",
-                                    checked = liveState.gameModeEnabled,
-                                    testTag = "accessory_game_mode_switch",
-                                    onCheckedChange = onToggleGameMode
-                                )
-                            }
                             if (caps.supportsInEarDetection) {
                                 MinimalToggleRow(
                                     label = "In-Ear Detection",
@@ -610,43 +657,7 @@ fun AudioAccessoryWorkspaceScreen(
                     }
                 }
             }
-
-            // Generic Bluetooth Fallback Actions
-            if (isConnected) {
-                item {
-                    ElevatedCard(
-                        shape = RoundedCornerShape(22.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("accessory_generic_bt_card")
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "Bluetooth Audio Output",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            FilledTonalButton(
-                                onClick = onOpenSystemMediaOutput,
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("accessory_system_audio_output_btn")
-                            ) {
-                                Icon(Icons.Default.BluetoothConnected, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("System Audio Output Switcher")
-                            }
-                        }
-                    }
-                }
-            }
+        }
         }
 
         if (showRenameDialog) {
@@ -765,8 +776,9 @@ private fun MultipointDualDeviceCard(
 ) {
     val activeSecondary = hosts.firstOrNull { it.status == MultipointHostStatus.CONNECTED }
 
-    ElevatedCard(
+    Surface(
         shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("accessory_multipoint_card")
@@ -910,3 +922,171 @@ private fun FitBadge(label: String, good: Boolean) {
         )
     }
 }
+
+@Composable
+private fun BasicBluetoothAudioControlsCard(
+    onOpenSystemMediaOutput: () -> Unit
+) {
+    val context = LocalContext.current
+    val audioManager = remember(context) {
+        context.getSystemService(AudioManager::class.java)
+    }
+    var volumePercent by remember {
+        mutableFloatStateOf(
+            runCatching {
+                val max = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                val cur = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)?.coerceIn(0, max) ?: 0
+                (cur.toFloat() / max.toFloat()) * 100f
+            }.getOrDefault(50f)
+        )
+    }
+    var lastNonZeroVolume by remember { mutableFloatStateOf(if (volumePercent > 0f) volumePercent else 50f) }
+
+    LaunchedEffect(audioManager) {
+        val max = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: return@LaunchedEffect
+        val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, max)
+        volumePercent = (cur.toFloat() / max.toFloat()) * 100f
+        if (volumePercent > 0f) lastNonZeroVolume = volumePercent
+    }
+
+    fun applyVolume(targetPct: Float) {
+        val clamped = targetPct.coerceIn(0f, 100f)
+        volumePercent = clamped
+        if (clamped > 0f) lastNonZeroVolume = clamped
+        val am = audioManager ?: return
+        runCatching {
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val idx = ((clamped / 100f) * max).toInt().coerceIn(0, max)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
+        }
+    }
+
+    fun dispatchMediaKey(keyCode: Int) {
+        val am = audioManager ?: return
+        runCatching {
+            val now = SystemClock.uptimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("accessory_basic_controls_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Basic Controls",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "${volumePercent.toInt()}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                IconButton(
+                    onClick = {
+                        if (volumePercent > 0f) applyVolume(0f) else applyVolume(lastNonZeroVolume.coerceAtLeast(25f))
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("accessory_basic_mute_btn")
+                ) {
+                    Icon(
+                        imageVector = if (volumePercent <= 0f) {
+                            Icons.AutoMirrored.Filled.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        },
+                        contentDescription = if (volumePercent <= 0f) "Unmute" else "Mute",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Slider(
+                    value = volumePercent,
+                    onValueChange = { applyVolume(it) },
+                    valueRange = 0f..100f,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("accessory_basic_volume_slider")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("accessory_media_prev_btn")
+                ) {
+                    Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(20.dp))
+                }
+                Button(
+                    onClick = { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .height(48.dp)
+                        .testTag("accessory_media_play_pause_btn")
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = "Play or Pause", modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Play / Pause", maxLines = 1, softWrap = false)
+                }
+                FilledTonalButton(
+                    onClick = { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT) },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("accessory_media_next_btn")
+                ) {
+                    Icon(Icons.Default.SkipNext, contentDescription = "Next", modifier = Modifier.size(20.dp))
+                }
+            }
+
+            OutlinedButton(
+                onClick = onOpenSystemMediaOutput,
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("accessory_system_audio_output_btn")
+            ) {
+                Icon(Icons.Default.BluetoothConnected, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Audio Output Switcher", maxLines = 1, softWrap = false)
+            }
+        }
+    }
+}
+

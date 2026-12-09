@@ -40,7 +40,6 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -251,15 +250,16 @@ fun QuickShareAndClipboardSheet(
                 ) {
                     // Unified Minimalist File-First Share Card
                     item {
-                        ElevatedCard(
+                        Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp)
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // Step 1: Select Files First
+                                // Select Files First
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -270,7 +270,7 @@ fun QuickShareAndClipboardSheet(
                                             text = if (hasSelectedFiles) {
                                                 "${state.hostedQuickShareItems.size} file(s) ready"
                                             } else {
-                                                "1. Select Files"
+                                                "Share Files"
                                             },
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold,
@@ -377,9 +377,9 @@ fun QuickShareAndClipboardSheet(
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     color = if (state.ftpServerState.isRunning) {
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                        MaterialTheme.colorScheme.primaryContainer
                                     } else {
-                                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f)
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
                                     },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -598,9 +598,10 @@ fun QuickShareAndClipboardSheet(
 
                     // 4. Two-Way Clipboard Sync
                     item {
-                        ElevatedCard(
+                        Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp)
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
@@ -690,7 +691,7 @@ fun QuickShareAndClipboardSheet(
                                 state.recentClips.take(5).forEach { clip ->
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
-                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Row(

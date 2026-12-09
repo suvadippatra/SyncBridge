@@ -171,15 +171,28 @@ class PerPeerWorkspaceController(
         }
     }
 
+    fun removeNotificationLocally(peerId: String?, notificationKey: String) {
+        val cleanId = peerId?.trim().orEmpty()
+        if (cleanId.isNotEmpty()) {
+            updateWorkspace(cleanId) { ws ->
+                ws.copy(mirroredNotifications = ws.mirroredNotifications.filterNot { it.notifKey == notificationKey })
+            }
+        } else {
+            val updatedMap = _workspacesByPeerId.value.mapValues { (_, ws) ->
+                ws.copy(mirroredNotifications = ws.mirroredNotifications.filterNot { it.notifKey == notificationKey })
+            }
+            _workspacesByPeerId.value = updatedMap
+        }
+    }
+
     fun onNotificationDismissed(peerId: String, notificationKey: String) {
         val cleanId = peerId.trim()
-        updateWorkspace(cleanId) { ws ->
-            ws.copy(mirroredNotifications = ws.mirroredNotifications.filterNot { it.notifKey == notificationKey })
-        }
+        removeNotificationLocally(cleanId, notificationKey)
         val router = routerProvider()
         if (router != null && router.settingsStore.twoWayNotificationDismissSync.value) {
-            router.sendPacket(
-                ControlPacket.NotificationActionCommand(notifKey = notificationKey, dismiss = true),
+            router.sendNotificationAction(
+                notifKey = notificationKey,
+                dismiss = true,
                 targetDeviceId = cleanId
             )
         }
