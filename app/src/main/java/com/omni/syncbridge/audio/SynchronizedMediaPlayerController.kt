@@ -122,9 +122,15 @@ internal class SynchronizedMediaPlayerController(
                     .build()
             }
         }
+        val initialState = stateReader()
         val created = ExoPlayer.Builder(context.applicationContext, renderersFactory)
             .setLooper(Looper.getMainLooper())
-            .build()
+            .build().apply {
+                playbackParameters = PlaybackParameters(
+                    initialState.playbackSpeed.coerceIn(0.5f, 2.0f),
+                    initialState.playbackPitch.coerceIn(0.5f, 2.0f)
+                )
+            }
         exoPlayer = created
         return created
     }
@@ -144,9 +150,12 @@ internal class SynchronizedMediaPlayerController(
         val safePitch = pitch.coerceIn(0.5f, 2.0f)
         scope.launch(Dispatchers.Main.immediate) {
             runCatching {
-                exoPlayer?.setPlaybackParameters(
-                    androidx.media3.common.PlaybackParameters(safeSpeed, safePitch)
-                )
+                val player = exoPlayer
+                if (player != null) {
+                    syncPlaybackAnchorPositionMs = player.currentPosition.coerceAtLeast(0L)
+                    syncPlaybackAnchorTimeMs = transport.getSyncedTimeMs()
+                    player.setPlaybackParameters(PlaybackParameters(safeSpeed, safePitch))
+                }
             }
         }
     }
@@ -514,24 +523,31 @@ internal class SynchronizedMediaPlayerController(
         val localPos = player.currentPosition
         val drift = localPos - expectedSyncedPos
         val absDrift = abs(drift)
+        val currentState = stateReader()
+        val baseSpeed = currentState.playbackSpeed.coerceIn(0.5f, 2.0f)
+        val basePitch = currentState.playbackPitch.coerceIn(0.5f, 2.0f)
+        val baseParams = PlaybackParameters(baseSpeed, basePitch)
 
         return when {
             absDrift < 20L -> {
-                if (player.playbackParameters.speed != 1.0f) {
-                    player.playbackParameters = PlaybackParameters.DEFAULT
+                if (player.playbackParameters.speed != baseSpeed || player.playbackParameters.pitch != basePitch) {
+                    player.playbackParameters = baseParams
                 }
                 false
             }
             absDrift <= 150L -> {
-                val speed = if (drift < 0) 1.03f else 0.97f
-                player.playbackParameters = PlaybackParameters(speed)
+                val speed = (baseSpeed * if (drift < 0) 1.03f else 0.97f).coerceIn(0.5f, 2.0f)
+                player.playbackParameters = PlaybackParameters(speed, basePitch)
                 speedResetJob?.cancel()
                 speedResetJob = scope.launch {
                     delay(1200L)
                     withContext(Dispatchers.Main.immediate) {
                         runCatching {
-                            if (player.playbackParameters.speed != 1.0f) {
-                                player.playbackParameters = PlaybackParameters.DEFAULT
+                            val latest = stateReader()
+                            val restoreSpeed = latest.playbackSpeed.coerceIn(0.5f, 2.0f)
+                            val restorePitch = latest.playbackPitch.coerceIn(0.5f, 2.0f)
+                            if (player.playbackParameters.speed != restoreSpeed || player.playbackParameters.pitch != restorePitch) {
+                                player.playbackParameters = PlaybackParameters(restoreSpeed, restorePitch)
                             }
                         }
                     }
@@ -539,14 +555,14 @@ internal class SynchronizedMediaPlayerController(
                 stateUpdater {
                     copy(
                         lastDriftCorrectionMs = drift,
-                        statusMessage = "Micro-sync drift adjustment (${drift}ms @ ${speed}x)"
+                        statusMessage = "Micro-sync drift adjustment (${drift}ms @ ${String.format("%.2fx", speed)})"
                     )
                 }
                 true
             }
             else -> {
                 val clampedTarget = expectedSyncedPos.coerceAtLeast(0L)
-                player.playbackParameters = PlaybackParameters.DEFAULT
+                player.playbackParameters = baseParams
                 player.seekTo(clampedTarget)
                 stateUpdater {
                     copy(
@@ -616,7 +632,8 @@ internal class SynchronizedMediaPlayerController(
                     runCatching {
                         val player = exoPlayer ?: return@runCatching
                         if (!player.isPlaying && player.playbackState != Player.STATE_READY) return@runCatching
-                        val elapsed = (transport.getSyncedTimeMs() - syncPlaybackAnchorTimeMs).coerceAtLeast(0L)
+                        val baseSpeed = stateReader().playbackSpeed.coerceIn(0.5f, 2.0f)
+                        val elapsed = ((transport.getSyncedTimeMs() - syncPlaybackAnchorTimeMs).coerceAtLeast(0L) * baseSpeed).toLong()
                         val expectedPos = (syncPlaybackAnchorPositionMs + elapsed).coerceAtLeast(0L)
                         checkAndCorrectPlayerDrift(player, expectedPos)
 
@@ -649,7 +666,11 @@ internal class SynchronizedMediaPlayerController(
         speedResetJob = null
         scope.launch(Dispatchers.Main.immediate) {
             runCatching {
-                exoPlayer?.playbackParameters = PlaybackParameters.DEFAULT
+                val s = stateReader()
+                exoPlayer?.playbackParameters = PlaybackParameters(
+                    s.playbackSpeed.coerceIn(0.5f, 2.0f),
+                    s.playbackPitch.coerceIn(0.5f, 2.0f)
+                )
             }
         }
     }

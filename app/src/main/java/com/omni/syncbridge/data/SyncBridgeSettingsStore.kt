@@ -317,13 +317,13 @@ class SyncBridgeSettingsStore(context: Context) {
 
     // 9. Optional Voice Announcements (Caller ID on Receiver, Caller ID on Host Audio Accessories, SMS-to-Voice)
     private val _announceCallerIdOnReceiver = MutableStateFlow(
-        prefs.getBoolean(KEY_ANNOUNCE_CALLER_ID_RECEIVER, false)
+        prefs.getBoolean(KEY_ANNOUNCE_CALLER_ID_RECEIVER, true)
     )
     val announceCallerIdOnReceiver: StateFlow<Boolean> =
         _announceCallerIdOnReceiver.asStateFlow()
 
     private val _announceCallerIdOnHostAccessories = MutableStateFlow(
-        prefs.getBoolean(KEY_ANNOUNCE_CALLER_ID_HOST_ACCESSORIES, false)
+        prefs.getBoolean(KEY_ANNOUNCE_CALLER_ID_HOST_ACCESSORIES, true)
     )
     val announceCallerIdOnHostAccessories: StateFlow<Boolean> =
         _announceCallerIdOnHostAccessories.asStateFlow()

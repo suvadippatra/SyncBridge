@@ -442,6 +442,9 @@ class DeviceChatAndMediaHubStore(
         }
     }
 
+    private val processedIncomingMessageIds = LinkedHashSet<String>()
+    private val processedLock = Any()
+
     /**
      * Handles an incoming [ControlPacket.DirectChatMessagePacket] from a peer device
      * and triggers instant auto-download for voice messages, images, videos, and documents.
@@ -454,6 +457,18 @@ class DeviceChatAndMediaHubStore(
     ) {
         val threadPeerId = packet.senderDeviceId.takeIf { it.isNotBlank() } ?: fallbackPeerId
         if (threadPeerId.isBlank()) return
+
+        if (packet.messageId.isNotBlank()) {
+            synchronized(processedLock) {
+                if (!processedIncomingMessageIds.add(packet.messageId)) {
+                    return
+                }
+                while (processedIncomingMessageIds.size > 256) {
+                    val first = processedIncomingMessageIds.firstOrNull() ?: break
+                    processedIncomingMessageIds.remove(first)
+                }
+            }
+        }
 
         val kind = runCatching { DeviceChatItemKind.valueOf(packet.kind) }.getOrDefault(DeviceChatItemKind.TEXT)
         val hasMedia = kind != DeviceChatItemKind.TEXT && packet.fileName.isNotBlank()
@@ -482,6 +497,7 @@ class DeviceChatAndMediaHubStore(
             forwardedFromDeviceName = packet.forwardedFromDeviceName
         )
         upsertItem(threadPeerId, incomingItem)
+        postIncomingChatHubNotification(incomingItem, isSilentUpdate = false)
 
         if (hasMedia && !alreadyExists && expectedFile != null) {
             autoDownloadIncomingChatMedia(
@@ -491,8 +507,6 @@ class DeviceChatAndMediaHubStore(
                 peerIp = peerIp,
                 peerHttpPort = if (peerHttpPort > 0) peerHttpPort else RemoteFileAndStreamServer.HTTP_PORT
             )
-        } else {
-            postIncomingChatHubNotification(incomingItem)
         }
     }
 
@@ -524,7 +538,7 @@ class DeviceChatAndMediaHubStore(
                         progressFraction = 1f
                     )
                     upsertItem(threadPeerId, readyItem)
-                    postIncomingChatHubNotification(readyItem)
+                    postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
                     return@launch
                 }
                 if (waitStep == 1 && !peerIp.isNullOrBlank() && item.remotePath.isNotBlank()) {
@@ -541,7 +555,7 @@ class DeviceChatAndMediaHubStore(
                             progressFraction = 1f
                         )
                         upsertItem(threadPeerId, readyItem)
-                        postIncomingChatHubNotification(readyItem)
+                        postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
                         return@launch
                     }
                 }
@@ -557,7 +571,7 @@ class DeviceChatAndMediaHubStore(
                     progressFraction = 1f
                 )
                 upsertItem(threadPeerId, readyItem)
-                postIncomingChatHubNotification(readyItem)
+                postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
             } else if (item.remotePath.isNotBlank() && item.fileSizeBytes <= RemoteFileAndStreamServer.MAX_BT_SMALL_FILE_BYTES) {
                 onSendPacket(
                     ControlPacket.BtSmallFileTransferPacket(
@@ -575,7 +589,7 @@ class DeviceChatAndMediaHubStore(
     }
 
     @SuppressLint("MissingPermission")
-    private fun postIncomingChatHubNotification(item: DeviceChatItem) {
+    private fun postIncomingChatHubNotification(item: DeviceChatItem, isSilentUpdate: Boolean = false) {
         val appContext = context.applicationContext
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -591,7 +605,9 @@ class DeviceChatAndMediaHubStore(
                         "Direct Chat & Received Files",
                         NotificationManager.IMPORTANCE_HIGH
                     ).apply {
-                        description = "Alerts for incoming Direct Chat clips and received files"
+                        description = "Alerts for incoming Direct Chat messages and received files"
+                        enableVibration(true)
+                        setShowBadge(true)
                     }
                 )
             }
@@ -621,14 +637,49 @@ class DeviceChatAndMediaHubStore(
             putBoolean("syncbridge_mirrored_local_only", true)
         }
 
+        val senderDisplay = item.senderName.ifBlank { "Device" }
+        val replyRemoteInput = androidx.core.app.RemoteInput.Builder(OtpActionReceiver.KEY_CHAT_REPLY_TEXT)
+            .setLabel("Reply to $senderDisplay")
+            .build()
+        val replyIntent = Intent(appContext, OtpActionReceiver::class.java).apply {
+            action = OtpActionReceiver.ACTION_REPLY_CHAT_TEXT
+            putExtra(OtpActionReceiver.EXTRA_CHAT_PEER_ID, item.peerDeviceId)
+            putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+        }
+        val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val replyPi = PendingIntent.getBroadcast(
+            appContext,
+            notifId + 2500,
+            replyIntent,
+            replyFlags
+        )
+        val replyAction = NotificationCompat.Action.Builder(R.drawable.ic_notification_syncbridge, "Reply", replyPi)
+            .addRemoteInput(replyRemoteInput)
+            .setAllowGeneratedReplies(true)
+            .build()
+
+        val senderPerson = androidx.core.app.Person.Builder()
+            .setName(senderDisplay)
+            .build()
+        val selfPerson = androidx.core.app.Person.Builder()
+            .setName("You")
+            .build()
+
         val builder = NotificationCompat.Builder(appContext, CHAT_HUB_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_syncbridge)
             .setColor(0xFF4F46E5.toInt())
-            .setSubText("Chat & Media Hub")
+            .setSubText("Direct Chat")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setLocalOnly(true)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(isSilentUpdate)
+            .setWhen(item.timestampMs.takeIf { it > 0L } ?: System.currentTimeMillis())
+            .setShowWhen(true)
             .addExtras(extras)
             .setContentIntent(openPi)
 
@@ -646,36 +697,16 @@ class DeviceChatAndMediaHubStore(
                 copyIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val replyRemoteInput = androidx.core.app.RemoteInput.Builder(OtpActionReceiver.KEY_CHAT_REPLY_TEXT)
-                .setLabel("Reply to ${item.senderName.ifBlank { "Device" }}")
-                .build()
-            val replyIntent = Intent(appContext, OtpActionReceiver::class.java).apply {
-                action = OtpActionReceiver.ACTION_REPLY_CHAT_TEXT
-                putExtra(OtpActionReceiver.EXTRA_CHAT_PEER_ID, item.peerDeviceId)
-                putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
-            }
-            val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val replyPi = PendingIntent.getBroadcast(
-                appContext,
-                notifId + 2500,
-                replyIntent,
-                replyFlags
-            )
-            val replyAction = NotificationCompat.Action.Builder(0, "Reply", replyPi)
-                .addRemoteInput(replyRemoteInput)
-                .setAllowGeneratedReplies(true)
-                .build()
+            val messagingStyle = NotificationCompat.MessagingStyle(selfPerson)
+                .setConversationTitle(senderDisplay)
+                .addMessage(snippet, item.timestampMs, senderPerson)
             builder
-                .setContentTitle("Chat Clip from ${item.senderName.ifBlank { "Device" }}")
+                .setContentTitle(senderDisplay)
                 .setContentText(snippet)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(snippet))
-                .addAction(0, "Copy", copyPi)
+                .setStyle(messagingStyle)
                 .addAction(replyAction)
-                .addAction(0, "Dismiss", dismissPi)
+                .addAction(R.drawable.ic_notification_syncbridge, "Copy", copyPi)
+                .addAction(R.drawable.ic_notification_syncbridge, "Dismiss", dismissPi)
         } else {
             val fileLabel = item.fileName.ifBlank { item.kind.label }
             val sizeLabel = if (item.fileSizeBytes > 0L) {
@@ -684,9 +715,16 @@ class DeviceChatAndMediaHubStore(
             } else {
                 item.kind.label
             }
+            val statusSuffix = if (item.localFilePath.isNotBlank()) "Ready" else "Receiving..."
+            val bodyLine = "${item.kind.label}: $fileLabel ($sizeLabel · $statusSuffix)"
+            val messagingStyle = NotificationCompat.MessagingStyle(selfPerson)
+                .setConversationTitle(senderDisplay)
+                .addMessage(bodyLine, item.timestampMs, senderPerson)
             builder
-                .setContentTitle("Received from ${item.senderName.ifBlank { "Device" }}")
-                .setContentText("$fileLabel ($sizeLabel) · Auto-saved")
+                .setContentTitle(senderDisplay)
+                .setContentText(bodyLine)
+                .setStyle(messagingStyle)
+                .addAction(replyAction)
             if (item.localFilePath.isNotBlank()) {
                 val openFileIntent = Intent(appContext, OtpActionReceiver::class.java).apply {
                     action = OtpActionReceiver.ACTION_OPEN_CHAT_FILE
@@ -711,23 +749,11 @@ class DeviceChatAndMediaHubStore(
                     saveIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                val forwardIntent = Intent(appContext, OtpActionReceiver::class.java).apply {
-                    action = OtpActionReceiver.ACTION_FORWARD_CHAT_FILE
-                    putExtra(OtpActionReceiver.EXTRA_FILE_PATH, item.localFilePath)
-                    putExtra(OtpActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
-                }
-                val forwardPi = PendingIntent.getBroadcast(
-                    appContext,
-                    notifId + 3200,
-                    forwardIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
                 builder
-                    .addAction(0, "Open File", openFilePi)
-                    .addAction(0, "Save to Downloads", savePi)
-                    .addAction(0, "Forward", forwardPi)
+                    .addAction(R.drawable.ic_notification_syncbridge, "Open", openFilePi)
+                    .addAction(R.drawable.ic_notification_syncbridge, "Save", savePi)
             } else {
-                builder.addAction(0, "Dismiss", dismissPi)
+                builder.addAction(R.drawable.ic_notification_syncbridge, "Dismiss", dismissPi)
             }
         }
 
@@ -747,14 +773,13 @@ class DeviceChatAndMediaHubStore(
                 it.fileName.equals(fileName, ignoreCase = true) &&
                     (it.status == DeviceChatDeliveryStatus.DOWNLOADING || it.localFilePath.isBlank())
             }.forEach { item ->
-                upsertItem(
-                    peerId,
-                    item.copy(
-                        localFilePath = savedFile.absolutePath,
-                        status = DeviceChatDeliveryStatus.READY,
-                        progressFraction = 1f
-                    )
+                val readyItem = item.copy(
+                    localFilePath = savedFile.absolutePath,
+                    status = DeviceChatDeliveryStatus.READY,
+                    progressFraction = 1f
                 )
+                upsertItem(peerId, readyItem)
+                postIncomingChatHubNotification(readyItem, isSilentUpdate = true)
             }
         }
     }

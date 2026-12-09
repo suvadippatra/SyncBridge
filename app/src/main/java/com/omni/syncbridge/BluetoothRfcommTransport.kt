@@ -814,7 +814,7 @@ class BluetoothRfcommTransport(
                     kotlinx.coroutines.delay(250L)
                 }
 
-                val connectedCtrlSocket = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                val connectedCtrlSocket = kotlinx.coroutines.withTimeoutOrNull(22_000L) {
                     var sock: BluetoothSocket? = null
                     val entry = resolveEntryForMac(mac)
                     knownL2capPsm = entry?.l2capPsm ?: 0

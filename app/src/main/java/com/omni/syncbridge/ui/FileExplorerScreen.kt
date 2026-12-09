@@ -93,6 +93,8 @@ import com.omni.syncbridge.files.TransferDirection
 import com.omni.syncbridge.ui.components.CompactSearchBar
 import com.omni.syncbridge.ui.components.ResizableSplitPane
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
@@ -103,7 +105,29 @@ import java.util.Date
 import java.util.Locale
 
 private object RemoteThumbnailMemoryCache {
-    val lru = LruCache<String, ImageBitmap>(120)
+    val lru = LruCache<String, ImageBitmap>(80)
+    val fetchSemaphore = Semaphore(4)
+
+    fun decodeDownsampledBytes(bytes: ByteArray, maxDimPx: Int = 160): ImageBitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while ((w / sample) > maxDimPx * 2 || (h / sample) > maxDimPx * 2) {
+            sample *= 2
+        }
+        if ((w / sample) > maxDimPx || (h / sample) > maxDimPx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample.coerceAtLeast(1)
+            inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+    }
 }
 
 @Composable
@@ -143,11 +167,20 @@ fun FileExplorerScreen(
     val primaryPeer = peers.firstOrNull()
     val hasRemotePeer = peers.isNotEmpty() || fileState.selectedPeerHost != null
     val hasStorageAccess = hasRemotePeer && (primaryPeer?.capabilities?.hasStoragePermission != false)
+    val effectivePeerHost = fileState.selectedPeerHost?.takeIf { it.isNotBlank() }
+        ?: primaryPeer?.ipAddress?.takeIf { it.isNotBlank() }
+    val effectivePeerPort = if (primaryPeer != null && primaryPeer.httpStreamPort > 0) {
+        primaryPeer.httpStreamPort
+    } else {
+        fileState.listeningPort
+    }
 
-    // Auto-elevate Bluetooth connection to Wi-Fi Direct P2P automatically whenever the Files tab opens
-    LaunchedEffect(hasRemotePeer, fileState.isBluetoothFallbackActive, primaryPeer?.deviceId) {
+    // Fetch initial directory when peer connects and auto-elevate Bluetooth connection to Wi-Fi Direct P2P
+    LaunchedEffect(hasRemotePeer, primaryPeer?.deviceId) {
         if (hasRemotePeer) {
-            onRefreshDirectory()
+            if (fileState.entries.isEmpty() && !fileState.isLoading) {
+                onRefreshDirectory()
+            }
             if (fileState.isBluetoothFallbackActive && !fileState.isTransportElevating) {
                 onTriggerTransportElevation()
             }
@@ -885,130 +918,59 @@ fun FileExplorerScreen(
                 }
             }
         } else if (isExpanded) {
-            item {
-                val folders = remember(filteredEntries) { filteredEntries.filter { it.isDirectory } }
-                val files = remember(filteredEntries) { filteredEntries.filter { !it.isDirectory } }
-                Box(
+            item(key = "tablet_files_summary_header") {
+                val folderCount = remember(filteredEntries) { filteredEntries.count { it.isDirectory } }
+                val fileCount = filteredEntries.size - folderCount
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(460.dp)
-                        .testTag("tablet_files_split_pane")
+                        .testTag("tablet_files_split_pane"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ResizableSplitPane(
-                        initialSplitFraction = 0.34f,
-                        minSplitFraction = 0.22f,
-                        maxSplitFraction = 0.56f,
-                        splitKey = "tablet_files_folders_vs_items",
-                        leftPane = {
-                            Card(
-                                shape = RoundedCornerShape(16.dp),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                                ),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    item {
-                                        Text(
-                                            text = "Folders (${folders.size})",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                    if (folders.isEmpty()) {
-                                        item {
-                                            Text(
-                                                text = "No subfolders in current path",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    } else {
-                                        items(folders, key = { it.path }) { folderEntry ->
-                                            GoogleFilesStyleEntryRow(
-                                                entry = folderEntry,
-                                                peerHost = fileState.selectedPeerHost,
-                                                peerPort = fileState.listeningPort,
-                                                sessionToken = fileState.sessionAuthToken,
-                                                onOpenFolder = { onOpenDirectory(folderEntry.path) },
-                                                onPlayMedia = { onPlayStreamEntry(folderEntry) },
-                                                onSelectOtherFile = { selectedOtherFileForDownload = folderEntry },
-                                                onDownloadDirect = { onDownloadEntry(folderEntry) }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        rightPane = {
-                            Card(
-                                shape = RoundedCornerShape(16.dp),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                                ),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                val rightList = if (files.isNotEmpty()) files else filteredEntries
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    item {
-                                        Text(
-                                            text = "Files (${files.size})",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                    items(rightList.chunked(2), key = { chunk -> chunk.first().path }) { rowEntries ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("tablet_files_grid_row"),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            rowEntries.forEach { entry ->
-                                                Box(modifier = Modifier.weight(1f)) {
-                                                    GoogleFilesStyleEntryRow(
-                                                        entry = entry,
-                                                        peerHost = fileState.selectedPeerHost,
-                                                        peerPort = fileState.listeningPort,
-                                                        sessionToken = fileState.sessionAuthToken,
-                                                        onOpenFolder = { onOpenDirectory(entry.path) },
-                                                        onPlayMedia = { onPlayStreamEntry(entry) },
-                                                        onSelectOtherFile = { selectedOtherFileForDownload = entry },
-                                                        onDownloadDirect = { onDownloadEntry(entry) }
-                                                    )
-                                                }
-                                            }
-                                            if (rowEntries.size == 1) {
-                                                Spacer(modifier = Modifier.weight(1f))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    Text(
+                        text = "Folders ($folderCount) · Files ($fileCount)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+            items(
+                items = filteredEntries.chunked(2),
+                key = { chunk -> "row_${chunk.first().path}" }
+            ) { rowEntries ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("tablet_files_grid_row"),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    rowEntries.forEach { entry ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            GoogleFilesStyleEntryRow(
+                                entry = entry,
+                                peerHost = effectivePeerHost,
+                                peerPort = effectivePeerPort,
+                                sessionToken = fileState.sessionAuthToken,
+                                onOpenFolder = { onOpenDirectory(entry.path) },
+                                onPlayMedia = { onPlayStreamEntry(entry) },
+                                onSelectOtherFile = { selectedOtherFileForDownload = entry },
+                                onDownloadDirect = { onDownloadEntry(entry) }
+                            )
+                        }
+                    }
+                    if (rowEntries.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
             }
         } else {
             items(filteredEntries, key = { it.path }) { entry ->
                 GoogleFilesStyleEntryRow(
                     entry = entry,
-                    peerHost = fileState.selectedPeerHost,
-                    peerPort = fileState.listeningPort,
+                    peerHost = effectivePeerHost,
+                    peerPort = effectivePeerPort,
                     sessionToken = fileState.sessionAuthToken,
                     onOpenFolder = { onOpenDirectory(entry.path) },
                     onPlayMedia = { onPlayStreamEntry(entry) },
@@ -1397,43 +1359,54 @@ private fun GoogleFilesStyleEntryRow(
     if (isThumbnailSupported && !peerHost.isNullOrBlank() && thumbnailBitmap == null) {
         LaunchedEffect(entry.path, peerHost, peerPort, sessionToken) {
             val cacheKey = "$peerHost:${entry.path}"
-            val cached = RemoteThumbnailMemoryCache.lru.get(cacheKey)
+            val cached = synchronized(RemoteThumbnailMemoryCache.lru) {
+                RemoteThumbnailMemoryCache.lru.get(cacheKey)
+            }
             if (cached != null) {
                 thumbnailBitmap = cached
                 return@LaunchedEffect
             }
             val loaded = withContext(Dispatchers.IO) {
-                runCatching {
-                    val tokenParam = if (!sessionToken.isNullOrBlank()) "&token=$sessionToken" else ""
-                    val url = if (entry.sealedThumbnailToken.isNotBlank()) {
-                        val encId = URLEncoder.encode(entry.sealedThumbnailToken, StandardCharsets.UTF_8.name())
-                        URL("http://$peerHost:$peerPort/api/resource?id=$encId$tokenParam")
-                    } else {
-                        val encPath = URLEncoder.encode(entry.path, StandardCharsets.UTF_8.name())
-                        URL("http://$peerHost:$peerPort/api/thumbnail?path=$encPath$tokenParam")
-                    }
-                    val conn = (url.openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 3_500
-                        readTimeout = 5_000
-                        if (!sessionToken.isNullOrBlank()) {
-                            setRequestProperty("X-SyncBridge-Token", sessionToken)
-                        }
-                    }
-                    try {
-                        if (conn.responseCode in 200..299) {
-                            conn.inputStream.use { stream ->
-                                BitmapFactory.decodeStream(stream)?.asImageBitmap()
-                            }
+                RemoteThumbnailMemoryCache.fetchSemaphore.withPermit {
+                    synchronized(RemoteThumbnailMemoryCache.lru) {
+                        RemoteThumbnailMemoryCache.lru.get(cacheKey)
+                    }?.let { return@withPermit it }
+
+                    runCatching {
+                        val tokenParam = if (!sessionToken.isNullOrBlank()) "&token=$sessionToken" else ""
+                        val url = if (entry.sealedThumbnailToken.isNotBlank()) {
+                            val encId = URLEncoder.encode(entry.sealedThumbnailToken, StandardCharsets.UTF_8.name())
+                            URL("http://$peerHost:$peerPort/api/resource?id=$encId$tokenParam")
                         } else {
-                            null
+                            val encPath = URLEncoder.encode(entry.path, StandardCharsets.UTF_8.name())
+                            URL("http://$peerHost:$peerPort/api/thumbnail?path=$encPath$tokenParam")
                         }
-                    } finally {
-                        conn.disconnect()
-                    }
-                }.getOrNull()
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 2_500
+                            readTimeout = 3_500
+                            if (!sessionToken.isNullOrBlank()) {
+                                setRequestProperty("X-SyncBridge-Token", sessionToken)
+                            }
+                        }
+                        try {
+                            if (conn.responseCode in 200..299) {
+                                val bytes = conn.inputStream.use { stream ->
+                                    stream.readBytes()
+                                }
+                                RemoteThumbnailMemoryCache.decodeDownsampledBytes(bytes, maxDimPx = 160)
+                            } else {
+                                null
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }.getOrNull()
+                }
             }
             if (loaded != null) {
-                RemoteThumbnailMemoryCache.lru.put(cacheKey, loaded)
+                synchronized(RemoteThumbnailMemoryCache.lru) {
+                    RemoteThumbnailMemoryCache.lru.put(cacheKey, loaded)
+                }
                 thumbnailBitmap = loaded
             }
         }

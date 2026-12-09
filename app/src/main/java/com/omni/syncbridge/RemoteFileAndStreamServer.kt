@@ -855,7 +855,11 @@ class RemoteFileAndStreamServer(
             clearActiveStream()
             _state.value = _state.value.copy(statusNote = PeerOfflineException.DEFAULT_MESSAGE)
         } else {
-            val url = buildStreamUrl(peerHost, peerPort, entry.path)
+            val url = if (entry.sealedResourceToken.isNotBlank()) {
+                buildSealedResourceUrl(peerHost, peerPort, entry.sealedResourceToken)
+            } else {
+                buildStreamUrl(peerHost, peerPort, entry.path)
+            }
             _state.value = _state.value.copy(activeStreamUrl = url, activeStreamTitle = entry.name, activeStreamMimeType = entry.mimeType, activeVideoStreamUrl = url, activeVideoTitle = entry.name, statusNote = "Streaming ${entry.name}")
         }
     }
@@ -896,13 +900,16 @@ class RemoteFileAndStreamServer(
             }
             val filter = runCatching { MediaBucketFilter.valueOf(bucketName) }.getOrDefault(MediaBucketFilter.ALL)
             if (filter != MediaBucketFilter.ALL) {
+                val extRoot = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
                 val bucketEntries = mediaStoreEngine.queryMediaBucketEntries(
                     bucketFilter = filter,
                     sessionSecret = secret
                 ).take(maxEntries).map { entry ->
-                    val rel = runCatching {
-                        File(entry.path).canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
-                    }.getOrDefault(entry.path)
+                    val canonEntry = runCatching { File(entry.path).canonicalFile }.getOrNull()
+                    val relBase = if (extRoot != null && canonEntry != null &&
+                        (canonEntry.path == extRoot.path || canonEntry.path.startsWith(extRoot.path + File.separator))
+                    ) extRoot else root
+                    val rel = canonEntry?.relativeToOrSelf(relBase)?.path?.replace('\\', '/') ?: entry.path
                     if (compactForBluetooth) {
                         entry.copy(path = rel, sealedResourceToken = "", sealedThumbnailToken = "")
                     } else {
@@ -1192,22 +1199,83 @@ class RemoteFileAndStreamServer(
                         }
                     }
                 }.getOrNull()
-                if (targetFile == null || !targetFile.isFile) {
+                if (targetFile != null && targetFile.isFile && targetFile.canRead()) {
+                    if (targetFile.length() > MAX_BT_SMALL_FILE_BYTES) {
+                        onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File exceeds 4MB Bluetooth limit — switching to Wi-Fi")); return@launch
+                    }
+                    val len = targetFile.length()
+                    val totalChunks = ((len + BT_CHUNK_BYTES - 1L) / BT_CHUNK_BYTES).toInt().coerceAtLeast(1)
+                    RandomAccessFile(targetFile, "r").use { raf ->
+                        val buf = ByteArray(BT_CHUNK_BYTES)
+                        for (idx in 0 until totalChunks) {
+                            val n = raf.read(buf)
+                            val slice = if (n <= 0) ByteArray(0) else if (n == buf.size) buf else buf.copyOf(n)
+                            val payloadSlice = sealBtChunk(packet.transferId, idx, slice)
+                            onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), len, idx, totalChunks, Base64.encodeToString(payloadSlice, Base64.NO_WRAP), false))
+                            delay(12L) // Smooth RFCOMM pacing so receiver buffer never overflows
+                        }
+                    }
+                    return@launch
+                }
+
+                val mediaItem = mediaStoreEngine.resolveMediaStoreItem(root, packet.remotePath)
+                if (mediaItem == null) {
                     onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File not found")); return@launch
                 }
-                if (targetFile.length() > MAX_BT_SMALL_FILE_BYTES) {
+                val resolver = context.contentResolver
+                val afd = runCatching { resolver.openAssetFileDescriptor(mediaItem.uri, "r") }.getOrNull()
+                val stream = afd?.createInputStream() ?: runCatching { resolver.openInputStream(mediaItem.uri) }.getOrNull()
+                if (stream == null) {
+                    runCatching { afd?.close() }
+                    onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File stream unavailable")); return@launch
+                }
+                val len = afd?.length?.takeIf { it > 0L }
+                    ?: runCatching { afd?.parcelFileDescriptor?.statSize ?: -1L }.getOrDefault(-1L).takeIf { it > 0L }
+                    ?: mediaItem.sizeBytes.takeIf { it > 0L }
+                    ?: packet.totalSizeBytes.coerceAtLeast(0L)
+                if (len > MAX_BT_SMALL_FILE_BYTES) {
+                    runCatching { stream.close() }
+                    runCatching { afd?.close() }
                     onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File exceeds 4MB Bluetooth limit — switching to Wi-Fi")); return@launch
                 }
-                val len = targetFile.length()
-                val totalChunks = ((len + BT_CHUNK_BYTES - 1L) / BT_CHUNK_BYTES).toInt().coerceAtLeast(1)
-                RandomAccessFile(targetFile, "r").use { raf ->
-                    val buf = ByteArray(BT_CHUNK_BYTES)
-                    for (idx in 0 until totalChunks) {
-                        val n = raf.read(buf)
-                        val slice = if (n <= 0) ByteArray(0) else if (n == buf.size) buf else buf.copyOf(n)
-                        val payloadSlice = sealBtChunk(packet.transferId, idx, slice)
-                        onSendPacket(ControlPacket.BtSmallFileTransferPacket(packet.transferId, targetFile.name, "", guessMimeType(targetFile.name), len, idx, totalChunks, Base64.encodeToString(payloadSlice, Base64.NO_WRAP), false))
-                        delay(12L) // Smooth RFCOMM pacing so receiver buffer never overflows
+                stream.use { input ->
+                    try {
+                        val totalChunks = if (len > 0L) ((len + BT_CHUNK_BYTES - 1L) / BT_CHUNK_BYTES).toInt().coerceAtLeast(1) else 1
+                        val buf = ByteArray(BT_CHUNK_BYTES)
+                        var idx = 0
+                        while (true) {
+                            var readTotal = 0
+                            while (readTotal < buf.size) {
+                                val r = input.read(buf, readTotal, buf.size - readTotal)
+                                if (r < 0) break
+                                readTotal += r
+                            }
+                            if (readTotal <= 0 && idx > 0) break
+                            val slice = if (readTotal <= 0) ByteArray(0) else if (readTotal == buf.size) buf else buf.copyOf(readTotal)
+                            val payloadSlice = sealBtChunk(packet.transferId, idx, slice)
+                            onSendPacket(
+                                ControlPacket.BtSmallFileTransferPacket(
+                                    packet.transferId,
+                                    mediaItem.displayName,
+                                    "",
+                                    mediaItem.mimeType.ifBlank { guessMimeType(mediaItem.displayName) },
+                                    len,
+                                    idx,
+                                    totalChunks,
+                                    Base64.encodeToString(payloadSlice, Base64.NO_WRAP),
+                                    false
+                                )
+                            )
+                            idx++
+                            if (readTotal < buf.size) break
+                            if (idx.toLong() * BT_CHUNK_BYTES > MAX_BT_SMALL_FILE_BYTES) {
+                                onSendPacket(packet.copy(isDownloadRequest = false, errorText = "File exceeds 4MB Bluetooth limit — switching to Wi-Fi"))
+                                break
+                            }
+                            delay(12L)
+                        }
+                    } finally {
+                        runCatching { afd?.close() }
                     }
                 }
             }

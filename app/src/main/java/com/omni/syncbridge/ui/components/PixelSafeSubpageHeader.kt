@@ -50,7 +50,7 @@ fun PixelSafeSubpageHeader(
     leadingIcon: ImageVector? = null,
     subtitleBadge: (@Composable () -> Unit)? = null,
     containerColor: Color = MaterialTheme.colorScheme.surface,
-    applySafeTopInsets: Boolean = true,
+    applySafeTopInsets: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     Surface(

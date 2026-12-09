@@ -182,12 +182,23 @@ internal class MediaSyncExecutionHelper(
                 if (abs(player.currentPosition - command.mediaPositionMs) > MultiSpeakerAudioEngine.DRIFT_THRESHOLD_MS) {
                     player.seekTo(command.mediaPositionMs)
                 }
+                val s = stateReader()
+                player.playbackParameters = PlaybackParameters(
+                    s.playbackSpeed.coerceIn(0.5f, 2.0f),
+                    s.playbackPitch.coerceIn(0.5f, 2.0f)
+                )
                 val cfg = groupCoordinator.getLocalSpeakerConfig(); player.volume = if (cfg.isMuted || groupCoordinator.isLocalMuted()) 0f else cfg.volume.coerceIn(0f, 1f)
                 player.play()
                 onAnchorUpdated(transport.getSyncedTimeMs(), command.mediaPositionMs)
             }
             MediaSyncAction.PAUSE -> {
-                runCatching { player.playbackParameters = PlaybackParameters.DEFAULT }
+                val s = stateReader()
+                runCatching {
+                    player.playbackParameters = PlaybackParameters(
+                        s.playbackSpeed.coerceIn(0.5f, 2.0f),
+                        s.playbackPitch.coerceIn(0.5f, 2.0f)
+                    )
+                }
                 player.pause()
                 if (command.mediaPositionMs > 0L && abs(player.currentPosition - command.mediaPositionMs) > MultiSpeakerAudioEngine.DRIFT_THRESHOLD_MS) {
                     player.seekTo(command.mediaPositionMs)
@@ -201,11 +212,18 @@ internal class MediaSyncExecutionHelper(
                 stateUpdater { copy(playbackPositionMs = exactTargetMs) }
             }
             MediaSyncAction.STOP -> {
-                runCatching { player.playbackParameters = PlaybackParameters.DEFAULT }
+                val s = stateReader()
+                runCatching {
+                    player.playbackParameters = PlaybackParameters(
+                        s.playbackSpeed.coerceIn(0.5f, 2.0f),
+                        s.playbackPitch.coerceIn(0.5f, 2.0f)
+                    )
+                }
                 player.stop()
             }
             MediaSyncAction.SYNC_DRIFT_CHECK -> {
-                val elapsed = (transport.getSyncedTimeMs() - (command.executeAtSyncedTimeMs + deviceOffset)).coerceAtLeast(0L)
+                val baseSpeed = stateReader().playbackSpeed.coerceIn(0.5f, 2.0f)
+                val elapsed = ((transport.getSyncedTimeMs() - (command.executeAtSyncedTimeMs + deviceOffset)).coerceAtLeast(0L) * baseSpeed).toLong()
                 onDriftCheckRequested(player, command.mediaPositionMs + elapsed)
             }
             MediaSyncAction.READY -> Unit

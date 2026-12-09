@@ -673,6 +673,23 @@ class TransportRouter(
         }
     }
 
+    val deviceChatHubStore: com.omni.syncbridge.data.DeviceChatAndMediaHubStore by lazy {
+        com.omni.syncbridge.data.DeviceChatAndMediaHubStore(
+            context = context.applicationContext,
+            scope = scope,
+            localDeviceIdProvider = { localDeviceId },
+            localDeviceNameProvider = { localDeviceName },
+            connectedPeerResolver = { peerId -> peerMap[peerId] },
+            fileServerProvider = { fileAndStreamServer },
+            onSendPacket = { pkt, targetId ->
+                sendPacket(pkt, targetDeviceId = targetId, preferLowPowerBt = true)
+            },
+            onTriggerContinuousDiscoveryForOfflineTarget = { targetPeerId ->
+                wakeAndReconnectDefaultPeer(targetPeerId)
+            }
+        )
+    }
+
     val backpackManager: BackpackAndPowerManager = BackpackAndPowerManager(
         context = context,
         localDeviceId = localDeviceId,
@@ -1735,10 +1752,10 @@ class TransportRouter(
         }
     }
 
-    private fun scheduleConnectingPeerWatchdog(targetKey: String) {
+    private fun scheduleConnectingPeerWatchdog(targetKey: String, timeoutMs: Long = 25_000L) {
         if (targetKey.isBlank()) return
         scope.launch {
-            kotlinx.coroutines.delay(12_000L)
+            kotlinx.coroutines.delay(timeoutMs)
             clearConnectingPeerIfMatches(targetKey)
         }
     }
@@ -1886,8 +1903,8 @@ class TransportRouter(
         val savedRecord = settingsStore.findSavedPeerByIdOrMac(canonicalId, btAddress)
             ?: pendingQrPeerRecords[canonicalId]
         val userInitiatedConnection = _connectingPeerId.value != null
-        val shouldAutoInitiateHandshake = (savedRecord != null && savedRecord.sessionAuthToken.isNotBlank()) ||
-            (savedRecord == null && activePendingPairing == null && userInitiatedConnection)
+        val shouldAutoInitiateHandshake = savedRecord != null ||
+            (activePendingPairing == null && userInitiatedConnection)
         if (!shouldAutoInitiateHandshake) return false
 
         val effectiveRole = if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
@@ -2336,9 +2353,26 @@ class TransportRouter(
         if (lanTransport.connectedPeerIds().isEmpty()) {
             lanTransport.stop()
         }
-        if (_connectingPeerId.value == null && normalized.isNotBlank()) {
-            _connectingPeerId.value = normalized
-            scheduleConnectingPeerWatchdog(normalized)
+        if (normalized.isNotBlank()) {
+            if (_connectingPeerId.value == null) {
+                _connectingPeerId.value = normalized
+                scheduleConnectingPeerWatchdog(normalized)
+            }
+            if (!pendingOutboundPairIntents.containsKey(normalized)) {
+                val saved = settingsStore.findSavedPeerByIdOrMac(null, normalized)
+                val peerRole = if (_health.value.isHubRole) TopologyMode.RECEIVER else TopologyMode.HOST
+                pendingOutboundPairIntents[normalized] = OutboundPairIntent(
+                    sessionId = "bt-pair-${System.currentTimeMillis()}",
+                    peerDeviceId = saved?.deviceId?.ifBlank { normalized } ?: normalized,
+                    peerDeviceName = saved?.customName ?: normalized,
+                    peerRole = saved?.topologyMode ?: peerRole,
+                    transport = TransportType.BLUETOOTH_RFCOMM,
+                    initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8),
+                    btMac = normalized,
+                    ipAddress = null,
+                    savedTokenHmac = saved?.sessionAuthToken.orEmpty()
+                )
+            }
         }
         bluetoothTransport.connectToDevice(macAddress, l2capPsmOverride = l2capPsmOverride)
         refreshHealthInternal("Connecting Bluetooth -> $macAddress")
@@ -2405,7 +2439,23 @@ class TransportRouter(
     fun initiateWifiDirectPairing(peer: WifiDirectPeerInfo) {
         val targetId = peer.peerDeviceId.ifBlank { peer.deviceAddress }
         _connectingPeerId.value = targetId
-        scheduleConnectingPeerWatchdog(targetId)
+        scheduleConnectingPeerWatchdog(targetId, timeoutMs = 28_000L)
+        val saved = settingsStore.getSavedPeer(targetId)
+        val p2pIntent = OutboundPairIntent(
+            sessionId = "p2p-pair-${System.currentTimeMillis()}",
+            peerDeviceId = targetId,
+            peerDeviceName = peer.deviceName,
+            peerRole = peer.role ?: (if (_health.value.isHubRole) TopologyMode.RECEIVER else TopologyMode.HOST),
+            transport = TransportType.WIFI_DIRECT,
+            initiatorNonce = WifiDirectQrPairingManager.generateSessionAuthToken(8),
+            btMac = "",
+            ipAddress = WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP,
+            savedTokenHmac = saved?.sessionAuthToken.orEmpty()
+        )
+        if (targetId.isNotBlank()) pendingOutboundPairIntents[targetId] = p2pIntent
+        if (peer.deviceAddress.isNotBlank()) pendingOutboundPairIntents[peer.deviceAddress.uppercase()] = p2pIntent
+        pendingOutboundPairIntents[WifiDirectQrPairingManager.DEFAULT_GROUP_OWNER_IP] = p2pIntent
+
         val intent = if (_health.value.isHubRole) {
             WifiDirectTransport.HUB_GROUP_OWNER_INTENT
         } else {
@@ -2495,6 +2545,19 @@ class TransportRouter(
                     } else if (!power.isWifiRadioThrottled && prevWifiThrottled) {
                         prevWifiThrottled = false
                         refreshHealthInternal("Active performance tier restored")
+                    }
+                }
+            }
+            launch {
+                var lastSavedPath: String? = null
+                fileAndStreamServer.state.collect { f ->
+                    val savedPath = f.lastDownloadedFilePath
+                    if (!savedPath.isNullOrBlank() && savedPath != lastSavedPath) {
+                        lastSavedPath = savedPath
+                        val savedFile = java.io.File(savedPath)
+                        if (savedFile.exists()) {
+                            deviceChatHubStore.onFileSavedLocally(savedFile.name, savedFile)
+                        }
                     }
                 }
             }
@@ -2694,6 +2757,15 @@ class TransportRouter(
                 sendPacket(pkt.copy(sourceDeviceId = localDeviceId), targetDeviceId = target)
             }
         }
+    }
+
+    fun requestInstantNotificationSync(targetPeerId: String? = null) {
+        val cleanTarget = targetPeerId?.takeIf { it.isNotBlank() }
+        sendPacket(
+            ControlPacket.DataSyncRequest(scope = DataSyncScope.ALL),
+            targetDeviceId = cleanTarget
+        )
+        replayActiveNotificationsToPeer(cleanTarget.orEmpty())
     }
 
     @SuppressLint("HardwareIds")

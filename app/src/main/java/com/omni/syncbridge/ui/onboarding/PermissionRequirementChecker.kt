@@ -361,7 +361,8 @@ object PermissionRequirementChecker {
     fun readLocalCapabilities(
         context: Context,
         hasSimCard: Boolean,
-        sessionAuthToken: String = ""
+        sessionAuthToken: String = "",
+        allowReceiverBroadcast: Boolean = true
     ): com.omni.syncbridge.PeerCapabilityMatrix {
         val hasCalls = hasPerm(context, Manifest.permission.READ_PHONE_STATE) &&
             hasPerm(context, Manifest.permission.CALL_PHONE)
@@ -377,10 +378,6 @@ object PermissionRequirementChecker {
         val isDefaultSms = runCatching {
             Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
         }.getOrDefault(false)
-        val store = runCatching { SyncBridgeSettingsStore(context.applicationContext) }.getOrNull()
-        val allowReceiverBroadcast = store?.let {
-            it.allowReceiverStudioBroadcast.value || it.topologyMode.value == TopologyMode.SIMULTANEOUS
-        } ?: false
         val simLabels = if (hasSimCard) detectActiveSimSlotLabels(context) else emptyList()
 
         return com.omni.syncbridge.PeerCapabilityMatrix(

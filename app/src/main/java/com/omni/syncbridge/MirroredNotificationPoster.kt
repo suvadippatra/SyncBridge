@@ -191,7 +191,7 @@ object MirroredNotificationPoster {
                 replyFlags
             )
             val replyAction = NotificationCompat.Action.Builder(
-                0,
+                R.drawable.ic_notification_syncbridge,
                 "Reply",
                 replyPendingIntent
             )
@@ -228,7 +228,7 @@ object MirroredNotificationPoster {
             )
             builder.addAction(
                 NotificationCompat.Action.Builder(
-                    0,
+                    R.drawable.ic_notification_syncbridge,
                     label,
                     quickPendingIntent
                 ).build()
@@ -239,7 +239,7 @@ object MirroredNotificationPoster {
         if (actionCount < 3) {
             builder.addAction(
                 NotificationCompat.Action.Builder(
-                    0,
+                    R.drawable.ic_notification_syncbridge,
                     "Dismiss",
                     deletePendingIntent
                 ).build()

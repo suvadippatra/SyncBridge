@@ -55,6 +55,7 @@ class CallNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         activeInstance = this
         _isConnected.value = true
+        HybridTransportService.activeRouter?.replayActiveNotificationsToPeer("")
     }
 
     override fun onListenerDisconnected() {
@@ -113,7 +114,8 @@ class CallNotificationListener : NotificationListenerService() {
         if (!::settingsStore.isInitialized) {
             settingsStore = SyncBridgeSettingsStore(applicationContext)
         }
-        if (!settingsStore.isNotificationAllowed(pkg)) return
+        val activeStore = HybridTransportService.activeRouter?.settingsStore ?: settingsStore
+        if (!activeStore.isNotificationAllowed(pkg)) return
 
         val appName = runCatching {
             val appInfo = packageManager.getApplicationInfo(pkg, 0)
@@ -178,6 +180,7 @@ class CallNotificationListener : NotificationListenerService() {
             latestDialerHangupIntent = null
             latestDialerMuteIntent = null
             latestDialerHoldIntent = null
+            latestDialerMergeIntent = null
             val tm = applicationContext.getSystemService(android.telephony.TelephonyManager::class.java)
             @Suppress("DEPRECATION")
             val callState = runCatching { tm?.callState }.getOrDefault(android.telephony.TelephonyManager.CALL_STATE_IDLE)
@@ -200,7 +203,8 @@ class CallNotificationListener : NotificationListenerService() {
         if (!::settingsStore.isInitialized) {
             settingsStore = SyncBridgeSettingsStore(applicationContext)
         }
-        if (!settingsStore.twoWayNotificationDismissSync.value) {
+        val activeStore = HybridTransportService.activeRouter?.settingsStore ?: settingsStore
+        if (!activeStore.twoWayNotificationDismissSync.value) {
             return
         }
         val remoteDismissAt = remotelyDismissedKeys.remove(key)
@@ -240,6 +244,10 @@ class CallNotificationListener : NotificationListenerService() {
 
         @Volatile
         var latestDialerHoldIntent: PendingIntent? = null
+            private set
+
+        @Volatile
+        var latestDialerMergeIntent: PendingIntent? = null
             private set
 
         private val _isConnected = MutableStateFlow(false)
@@ -378,6 +386,9 @@ class CallNotificationListener : NotificationListenerService() {
                     label.contains("hold") || label.contains("resume") || label.contains("unhold") -> {
                         latestDialerHoldIntent = pi
                     }
+                    label.contains("merge") || label.contains("conference") || label.contains("join") -> {
+                        latestDialerMergeIntent = pi
+                    }
                 }
             }
         }
@@ -427,11 +438,29 @@ class CallNotificationListener : NotificationListenerService() {
         }
 
         fun triggerCachedDialerHold(): Boolean {
-            val pi = latestDialerHoldIntent ?: return false
-            return runCatching {
-                pi.send()
-                true
-            }.getOrDefault(false)
+            val pi = latestDialerHoldIntent
+            if (pi != null) {
+                val sent = runCatching {
+                    pi.send()
+                    true
+                }.getOrDefault(false)
+                if (sent) return true
+            }
+            return AutoBypassAccessibilityService.clickButtonByLabel(listOf("Hold", "Resume", "Unhold"))
+        }
+
+        fun triggerCachedDialerMerge(): Boolean {
+            val pi = latestDialerMergeIntent
+            if (pi != null) {
+                val sent = runCatching {
+                    pi.send()
+                    true
+                }.getOrDefault(false)
+                if (sent) return true
+            }
+            return AutoBypassAccessibilityService.clickButtonByLabel(
+                listOf("Merge", "Merge calls", "Conference", "Join")
+            )
         }
 
         fun isTruecallerPackage(packageName: String): Boolean {

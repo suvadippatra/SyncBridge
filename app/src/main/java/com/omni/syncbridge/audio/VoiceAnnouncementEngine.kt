@@ -44,6 +44,7 @@ class VoiceAnnouncementEngine(context: Context) {
 
     private val pendingUtteranceQueue = ArrayDeque<QueuedUtterance>()
     private val announcedCallIds = ConcurrentHashMap<String, Long>()
+    private val announcedCallHasResolvedName = ConcurrentHashMap<String, Boolean>()
     private val announcedSmsKeys = ConcurrentHashMap<String, Long>()
 
     private val _isSpeaking = MutableStateFlow(false)
@@ -178,13 +179,23 @@ class VoiceAnnouncementEngine(context: Context) {
         if (!shouldAnnounce) return false
 
         val cleanKey = callId.ifBlank { phoneNumber.ifBlank { callerDisplayName } }
+        val cleanDisplay = callerDisplayName.trim()
+        val hasResolvedName = cleanDisplay.isNotEmpty() &&
+            !cleanDisplay.equals("Unknown", ignoreCase = true) &&
+            !cleanDisplay.equals("Unknown Caller", ignoreCase = true) &&
+            !cleanDisplay.equals(phoneNumber.trim(), ignoreCase = true) &&
+            cleanDisplay.any { it.isLetter() }
         val now = System.currentTimeMillis()
         pruneDedupeMaps(now)
         val previousTs = announcedCallIds[cleanKey]
+        val previouslyHadName = announcedCallHasResolvedName[cleanKey] == true
         if (previousTs != null && (now - previousTs) < CALL_DEDUPE_WINDOW_MS) {
-            return false
+            if (previouslyHadName || !hasResolvedName) {
+                return false
+            }
         }
         announcedCallIds[cleanKey] = now
+        announcedCallHasResolvedName[cleanKey] = hasResolvedName
 
         val spokenText = buildCallerAnnouncementSpeech(
             callerDisplayName = callerDisplayName,
@@ -381,7 +392,11 @@ class VoiceAnnouncementEngine(context: Context) {
 
     private fun pruneDedupeMaps(now: Long) {
         if (announcedCallIds.size > 64) {
-            announcedCallIds.entries.removeIf { (now - it.value) > CALL_DEDUPE_WINDOW_MS }
+            announcedCallIds.entries.removeIf { (key, ts) ->
+                val expired = (now - ts) > CALL_DEDUPE_WINDOW_MS
+                if (expired) announcedCallHasResolvedName.remove(key)
+                expired
+            }
         }
         if (announcedSmsKeys.size > 128) {
             announcedSmsKeys.entries.removeIf { (now - it.value) > SMS_DEDUPE_WINDOW_MS }

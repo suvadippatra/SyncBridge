@@ -188,12 +188,31 @@ class BridgeInCallService : InCallService() {
          * Merges two active/held calls into a cellular conference call.
          */
         fun mergeIntoConferenceCall(): Boolean {
-            val primary = currentPrimaryCall ?: activeCalls.firstOrNull() ?: return false
-            val conferenceable = primary.conferenceableCalls.firstOrNull()
-                ?: activeCalls.firstOrNull { it !== primary }
+            if (activeCalls.size < 2) return false
+            // 1. Prefer any call that explicitly lists another active/held call in conferenceableCalls
+            for (call in activeCalls) {
+                val target = call.conferenceableCalls.firstOrNull { it !== call }
+                if (target != null) {
+                    val ok = runCatching {
+                        call.conference(target)
+                        true
+                    }.getOrDefault(false)
+                    if (ok) return true
+                }
+            }
+            // 2. Try conferencing active call -> held call, then primary -> secondary
+            val active = activeCalls.firstOrNull { it.details?.state == Call.STATE_ACTIVE }
+                ?: currentPrimaryCall
+                ?: activeCalls.firstOrNull()
+                ?: return false
+            val other = activeCalls.firstOrNull { it !== active && it.details?.state == Call.STATE_HOLDING }
+                ?: activeCalls.firstOrNull { it !== active }
                 ?: return false
             return runCatching {
-                primary.conference(conferenceable)
+                active.conference(other)
+                true
+            }.recoverCatching {
+                other.conference(active)
                 true
             }.getOrDefault(false)
         }

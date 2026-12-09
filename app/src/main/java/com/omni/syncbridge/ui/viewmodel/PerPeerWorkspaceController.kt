@@ -171,8 +171,31 @@ class PerPeerWorkspaceController(
         }
     }
 
+    fun syncMirroredNotificationsFromRouter(
+        allNotifications: List<ControlPacket.MirroredNotificationPacket>,
+        fallbackPeerId: String? = null
+    ) {
+        val valid = allNotifications.filterNot { it.isRemoved || (it.title.isBlank() && it.text.isBlank()) }
+        val grouped = valid.groupBy {
+            it.sourceDeviceId.trim().ifBlank {
+                fallbackPeerId?.trim().orEmpty().ifBlank { _selectedWorkspacePeerId.value.orEmpty() }
+            }
+        }
+        grouped.forEach { (peerId, list) ->
+            if (peerId.isNotBlank()) {
+                updateWorkspace(peerId) { ws ->
+                    val merged = (list + ws.mirroredNotifications)
+                        .distinctBy { it.notifKey }
+                        .sortedByDescending { it.timestamp }
+                    ws.copy(mirroredNotifications = merged)
+                }
+            }
+        }
+    }
+
     fun removeNotificationLocally(peerId: String?, notificationKey: String) {
         val cleanId = peerId?.trim().orEmpty()
+        routerProvider()?.notificationFilterManager?.removeLocalNotification(notificationKey)
         if (cleanId.isNotEmpty()) {
             updateWorkspace(cleanId) { ws ->
                 ws.copy(mirroredNotifications = ws.mirroredNotifications.filterNot { it.notifKey == notificationKey })
@@ -200,11 +223,15 @@ class PerPeerWorkspaceController(
 
     fun onClearAllNotifications(peerId: String) {
         val cleanId = peerId.trim()
-        val currentKeys = _workspacesByPeerId.value[cleanId]?.mirroredNotifications?.map { it.notifKey }.orEmpty()
+        val router = routerProvider()
+        val routerKeys = router?.notificationFilterManager?.notificationsForPeer(cleanId)?.map { it.notifKey }.orEmpty()
+        val currentKeys = (_workspacesByPeerId.value[cleanId]?.mirroredNotifications?.map { it.notifKey }.orEmpty() + routerKeys).distinct()
         updateWorkspace(cleanId) { ws ->
             ws.copy(mirroredNotifications = emptyList())
         }
-        val router = routerProvider()
+        currentKeys.forEach { key ->
+            router?.notificationFilterManager?.removeLocalNotification(key)
+        }
         if (router != null && router.settingsStore.twoWayNotificationDismissSync.value) {
             currentKeys.forEach { key ->
                 router.sendPacket(

@@ -102,16 +102,60 @@ import com.omni.syncbridge.PeerDeviceState
 import com.omni.syncbridge.RemoteFileAndStreamServer
 import com.omni.syncbridge.SavedPeerRecord
 import com.omni.syncbridge.WifiDirectPeerInfo
+import android.util.LruCache
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.ImageBitmap
 import com.omni.syncbridge.data.DeviceChatDeliveryStatus
 import com.omni.syncbridge.data.DeviceChatFilter
 import com.omni.syncbridge.data.DeviceChatHubUiState
 import com.omni.syncbridge.data.DeviceChatItem
 import com.omni.syncbridge.data.DeviceChatItemKind
 import com.omni.syncbridge.data.PendingExternalShareRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private object ChatPreviewBitmapCache {
+    private val cache = object : LruCache<String, ImageBitmap>(32) {}
+    val decodeSemaphore = Semaphore(3)
+
+    fun get(path: String): ImageBitmap? = synchronized(cache) { cache.get(path) }
+    fun put(path: String, bmp: ImageBitmap) = synchronized(cache) { cache.put(path, bmp) }
+
+    fun decodeDownsampled(filePath: String, maxDimensionPx: Int = 480): ImageBitmap? {
+        get(filePath)?.let { return it }
+        val file = File(filePath)
+        if (!file.exists() || file.length() <= 0L) return null
+        return runCatching {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+            val srcW = boundsOpts.outWidth
+            val srcH = boundsOpts.outHeight
+            if (srcW <= 0 || srcH <= 0) return null
+            var sampleSize = 1
+            while ((srcW / sampleSize) > maxDimensionPx * 2 || (srcH / sampleSize) > maxDimensionPx * 2) {
+                sampleSize *= 2
+            }
+            if ((srcW / sampleSize) > maxDimensionPx || (srcH / sampleSize) > maxDimensionPx) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize.coerceAtLeast(1)
+                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            }
+            val bmp = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)?.asImageBitmap()
+            if (bmp != null) {
+                put(filePath, bmp)
+            }
+            bmp
+        }.getOrNull()
+    }
+}
 
 /**
  * Special Quick-Access Card placed right on each connected Device Page.
@@ -318,7 +362,6 @@ fun DeviceChatAndMediaHubView(
         modifier = modifier
             .fillMaxSize()
             .imePadding()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -631,17 +674,30 @@ private fun DeviceChatBubbleCard(
                         )
                     }
                     DeviceChatItemKind.IMAGE -> {
-                        val previewBitmap = remember(item.localFilePath, item.status) {
-                            if (item.localFilePath.isNotBlank() && File(item.localFilePath).exists()) {
-                                runCatching {
-                                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-                                    BitmapFactory.decodeFile(item.localFilePath, opts)?.asImageBitmap()
-                                }.getOrNull()
-                            } else null
+                        val previewBitmap by produceState<ImageBitmap?>(
+                            initialValue = item.localFilePath.takeIf { it.isNotBlank() }?.let { ChatPreviewBitmapCache.get(it) },
+                            key1 = item.localFilePath,
+                            key2 = item.status
+                        ) {
+                            val path = item.localFilePath
+                            if (path.isBlank()) {
+                                value = null
+                                return@produceState
+                            }
+                            ChatPreviewBitmapCache.get(path)?.let {
+                                value = it
+                                return@produceState
+                            }
+                            value = withContext(Dispatchers.IO) {
+                                ChatPreviewBitmapCache.decodeSemaphore.withPermit {
+                                    ChatPreviewBitmapCache.decodeDownsampled(path)
+                                }
+                            }
                         }
-                        if (previewBitmap != null) {
+                        val bmp = previewBitmap
+                        if (bmp != null) {
                             Image(
-                                bitmap = previewBitmap,
+                                bitmap = bmp,
                                 contentDescription = item.fileName,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier

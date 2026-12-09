@@ -101,12 +101,23 @@ class WalkieTalkieController(
             stopSession(notifyPeer = true)
         }
 
-        val peer = peers.firstOrNull { it.deviceId == cleanPeerId }
-        val peerIp = peer?.ipAddress?.takeIf { it.isNotBlank() }
+        val peer = peers.firstOrNull {
+            it.deviceId == cleanPeerId &&
+                it.connectionLifecycleState == com.omni.syncbridge.ConnectionLifecycleState.CONNECTED
+        }
+        if (peer == null) {
+            _uiState.value = _uiState.value.copy(
+                isActive = false,
+                activePeerId = null,
+                lastError = "Connect a device first to use Walkie-Talkie"
+            )
+            return false
+        }
+        val peerIp = peer.ipAddress?.takeIf { it.isNotBlank() }
         val useWifiUdp = peerIp != null
         val transportLabel = when {
             useWifiUdp -> "Wi-Fi UDP 16kHz"
-            peer?.activeTransport == TransportType.BLUETOOTH_RFCOMM -> "BT RFCOMM 16kHz"
+            peer.activeTransport == TransportType.BLUETOOTH_RFCOMM -> "BT RFCOMM 16kHz"
             else -> "BT / Queue 16kHz"
         }
 

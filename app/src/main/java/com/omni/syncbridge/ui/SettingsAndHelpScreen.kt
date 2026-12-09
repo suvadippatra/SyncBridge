@@ -282,7 +282,6 @@ fun SettingsAndHelpScreen(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .testTag("settings_tablet_split_pane")
         ) {
             LazyColumn(
@@ -371,10 +370,7 @@ fun SettingsAndHelpScreen(
         }
         Box(
             modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(
-                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-                ),
+                .fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
             Column(
@@ -406,8 +402,7 @@ fun SettingsAndHelpScreen(
     // Phone Main Pixel-Style Settings List
     Box(
         modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
         LazyColumn(
@@ -607,7 +602,7 @@ private fun AboutVersionRowCard() {
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.syncbridge_logo_foreground_1796643081860),
+                    painter = painterResource(id = R.drawable.ic_launcher_foreground),
                     contentDescription = "SyncBridge logo",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

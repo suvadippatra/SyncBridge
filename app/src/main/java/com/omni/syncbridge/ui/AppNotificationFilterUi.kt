@@ -147,7 +147,6 @@ fun NotificationMirroringDedicatedPage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
             .testTag("notification_mirroring_dedicated_page")
     ) {
         com.omni.syncbridge.ui.components.PixelSafeSubpageHeader(

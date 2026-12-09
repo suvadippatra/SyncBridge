@@ -99,6 +99,7 @@ fun FloatingCallBannerAndSheet(
     onToggleHold: () -> Unit,
     onSwapCalls: () -> Unit = {},
     onMergeConference: () -> Unit = {},
+    onAddCall: ((String) -> Unit)? = null,
     onSelectAudioRoute: (AudioRouteTarget) -> Unit,
     onSendDtmf: (Char) -> Unit,
     onOpenFullOverlay: (() -> Unit)? = null,
@@ -108,6 +109,8 @@ fun FloatingCallBannerAndSheet(
     if (activeCall.state == CallSyncState.IDLE || activeCall.state == CallSyncState.DISCONNECTED) return
 
     var isKeypadSheetExpanded by rememberSaveable { mutableStateOf(false) }
+    var showAddCallInput by rememberSaveable { mutableStateOf(false) }
+    var addCallNumberInput by rememberSaveable { mutableStateOf("") }
     var dtmfSequence by rememberSaveable(activeCall.phoneNumber, activeCall.timestampMs) { mutableStateOf("") }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -496,6 +499,22 @@ fun FloatingCallBannerAndSheet(
                                 modifier = Modifier.testTag("in_call_swap_chip")
                             )
 
+                            if (onAddCall != null) {
+                                FilterChip(
+                                    selected = showAddCallInput,
+                                    onClick = { showAddCallInput = !showAddCallInput },
+                                    label = { Text("+ Add Call", maxLines = 1, softWrap = false) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("in_call_add_call_chip")
+                                )
+                            }
+
                             FilterChip(
                                 selected = callState.isConference || activeCall.isConference,
                                 onClick = onMergeConference,
@@ -554,6 +573,45 @@ fun FloatingCallBannerAndSheet(
                                     )
                                 }
                             )
+                        }
+
+                        if (showAddCallInput && onAddCall != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = addCallNumberInput,
+                                    onValueChange = { addCallNumberInput = it },
+                                    placeholder = { Text("2nd participant number", maxLines = 1) },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("in_call_add_call_input")
+                                )
+                                Button(
+                                    onClick = {
+                                        val target = addCallNumberInput.trim()
+                                        if (target.isNotEmpty()) {
+                                            onAddCall(target)
+                                            addCallNumberInput = ""
+                                            showAddCallInput = false
+                                        }
+                                    },
+                                    enabled = addCallNumberInput.isNotBlank(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("in_call_add_call_dial_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Call,
+                                        contentDescription = "Dial 2nd Call",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Dial 2nd", maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
 
                         if (dtmfSequence.isNotEmpty()) {

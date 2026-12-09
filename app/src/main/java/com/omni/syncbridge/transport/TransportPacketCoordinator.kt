@@ -204,6 +204,7 @@ class TransportPacketCoordinator(
                     router.fileAndStreamServer.drainOfflineQueueForPeer(updated) { pkt ->
                         router.sendPacket(pkt, targetDeviceId = canonicalId, preferLowPowerBt = true)
                     }
+                    router.deviceChatHubStore.flushQueuedItemsForPeer(updated)
                 }
             }
 
@@ -552,6 +553,13 @@ class TransportPacketCoordinator(
                     it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
                 }.orEmpty().ifBlank { rawPacket.senderDeviceId }
                 val enriched = if (rawPacket.senderDeviceId.isBlank()) rawPacket.copy(senderDeviceId = cleanPeer) else rawPacket
+                val peer = peerMap[cleanPeer] ?: peerMap.values.firstOrNull { it.deviceId == cleanPeer }
+                router.deviceChatHubStore.onIncomingDirectChatPacket(
+                    packet = enriched,
+                    fallbackPeerId = cleanPeer,
+                    peerIp = peer?.ipAddress,
+                    peerHttpPort = peer?.httpStreamPort ?: com.omni.syncbridge.RemoteFileAndStreamServer.HTTP_PORT
+                )
                 effectivePacket = enriched
             }
             is ControlPacket.DirectChatDeletePacket -> {
@@ -559,6 +567,7 @@ class TransportPacketCoordinator(
                     it.startsWith("bt-", ignoreCase = true) || it.startsWith("lan-", ignoreCase = true)
                 }.orEmpty().ifBlank { rawPacket.senderDeviceId }
                 val enriched = if (rawPacket.senderDeviceId.isBlank()) rawPacket.copy(senderDeviceId = cleanPeer) else rawPacket
+                router.deviceChatHubStore.onIncomingDirectChatDelete(enriched, cleanPeer)
                 effectivePacket = enriched
             }
             else -> Unit

@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Log
 import android.util.Size
 import android.webkit.MimeTypeMap
@@ -28,6 +29,13 @@ enum class MediaBucketFilter(val label: String) {
     AUDIO("Audio"),
     DOCUMENTS("Documents")
 }
+
+data class MediaStoreResolvedItem(
+    val uri: Uri,
+    val displayName: String,
+    val mimeType: String,
+    val sizeBytes: Long
+)
 
 /**
  * Indexed MediaStore Files & Buckets Engine with XChaCha20-Poly1305 ResourceTokenSealer.
@@ -574,5 +582,179 @@ class OmniMediaStoreIndexEngine(
             "apk" -> "application/vnd.android.package-archive"
             else -> "application/octet-stream"
         }
+    }
+
+    /**
+     * Resolves a path (relative to rootDir / external storage, or absolute) or content:// URI
+     * into a readable MediaStore content URI when direct java.io.File reads are blocked by Scoped Storage.
+     */
+    @Suppress("DEPRECATION")
+    fun resolveMediaStoreItem(rootDir: File, rawPathOrUri: String?): MediaStoreResolvedItem? {
+        val clean = rawPathOrUri?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (clean.startsWith("content://")) {
+            val uri = runCatching { Uri.parse(clean) }.getOrNull() ?: return null
+            return runCatching {
+                var name = uri.lastPathSegment ?: "shared_file"
+                var size = -1L
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nIdx >= 0) c.getString(nIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                        if (sIdx >= 0) size = c.getLong(sIdx)
+                    }
+                }
+                val mime = context.contentResolver.getType(uri) ?: resolveMimeType(File(name))
+                MediaStoreResolvedItem(uri = uri, displayName = name, mimeType = mime, sizeBytes = size)
+            }.getOrNull()
+        }
+
+        val extRootCanon = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
+        val rootCanon = runCatching { rootDir.canonicalFile }.getOrDefault(rootDir.absoluteFile)
+        val allowedRoots = listOfNotNull(rootCanon, extRootCanon).distinctBy { it.absolutePath }
+
+        val candidateFiles = buildList {
+            val rawFile = File(clean)
+            if (rawFile.isAbsolute) {
+                add(rawFile)
+            } else {
+                add(File(rootCanon, clean.removePrefix("/")))
+                if (extRootCanon != null && extRootCanon.absolutePath != rootCanon.absolutePath) {
+                    add(File(extRootCanon, clean.removePrefix("/")))
+                }
+            }
+        }.mapNotNull { cand ->
+            runCatching { cand.canonicalFile }.getOrNull()
+        }.filter { canon ->
+            allowedRoots.any { allowed ->
+                canon.path == allowed.path || canon.path.startsWith(allowed.path + File.separator)
+            }
+        }
+
+        val dataPaths = candidateFiles.map { it.absolutePath }.distinct()
+        if (dataPaths.isEmpty()) return null
+
+        val filesUri = MediaStore.Files.getContentUri("external")
+        val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            arrayOf(
+                MediaStore.Files.FileColumns._ID,
+                MediaStore.Files.FileColumns.DISPLAY_NAME,
+                MediaStore.Files.FileColumns.MIME_TYPE,
+                MediaStore.Files.FileColumns.SIZE,
+                MediaStore.Files.FileColumns.MEDIA_TYPE,
+                MediaStore.Files.FileColumns.DATA,
+                MediaStore.Files.FileColumns.RELATIVE_PATH
+            )
+        } else {
+            arrayOf(
+                MediaStore.Files.FileColumns._ID,
+                MediaStore.Files.FileColumns.DISPLAY_NAME,
+                MediaStore.Files.FileColumns.MIME_TYPE,
+                MediaStore.Files.FileColumns.SIZE,
+                MediaStore.Files.FileColumns.MEDIA_TYPE,
+                MediaStore.Files.FileColumns.DATA
+            )
+        }
+
+        // 1. Exact DATA path match
+        val dataPlaceholders = dataPaths.joinToString(",") { "?" }
+        querySingleMediaStoreItem(
+            filesUri = filesUri,
+            projection = projection,
+            selection = "${MediaStore.Files.FileColumns.DATA} IN ($dataPlaceholders)",
+            selectionArgs = dataPaths.toTypedArray()
+        )?.let { return it }
+
+        // 2. Scoped Storage API 29+ RELATIVE_PATH + DISPLAY_NAME match
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPairs = buildList {
+                candidateFiles.forEach { cf ->
+                    if (extRootCanon != null && cf.path.startsWith(extRootCanon.path + File.separator)) {
+                        val relToExt = cf.relativeTo(extRootCanon).path.replace('\\', '/').trim('/')
+                        val name = relToExt.substringAfterLast('/', relToExt)
+                        val parentRel = relToExt.substringBeforeLast('/', "").trim('/')
+                        if (name.isNotBlank()) {
+                            add((if (parentRel.isEmpty()) "" else "$parentRel/") to name)
+                            if (parentRel.isNotEmpty()) add(parentRel to name)
+                        }
+                    }
+                }
+                val cleanNoSlash = clean.replace('\\', '/').trim('/')
+                if (cleanNoSlash.isNotEmpty() && !cleanNoSlash.startsWith("storage/") && !cleanNoSlash.startsWith("sdcard/")) {
+                    val name = cleanNoSlash.substringAfterLast('/', cleanNoSlash)
+                    val parentRel = cleanNoSlash.substringBeforeLast('/', "").trim('/')
+                    if (name.isNotBlank()) {
+                        add((if (parentRel.isEmpty()) "" else "$parentRel/") to name)
+                        if (parentRel.isNotEmpty()) add(parentRel to name)
+                    }
+                }
+            }.distinct()
+
+            for ((relDir, displayName) in relPairs) {
+                querySingleMediaStoreItem(
+                    filesUri = filesUri,
+                    projection = projection,
+                    selection = "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ? AND ${MediaStore.Files.FileColumns.DISPLAY_NAME} = ?",
+                    selectionArgs = arrayOf(relDir, displayName)
+                )?.let { return it }
+            }
+        }
+
+        return null
+    }
+
+    private fun querySingleMediaStoreItem(
+        filesUri: Uri,
+        projection: Array<String>,
+        selection: String,
+        selectionArgs: Array<String>
+    ): MediaStoreResolvedItem? {
+        return runCatching {
+            context.contentResolver.query(
+                filesUri,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val idIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                if (idIdx < 0) return@use null
+
+                val id = cursor.getLong(idIdx)
+                val mediaType = if (typeIdx >= 0) cursor.getInt(typeIdx) else MediaStore.Files.FileColumns.MEDIA_TYPE_NONE
+                val baseUri = when (mediaType) {
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                    else -> filesUri
+                }
+                val itemUri = ContentUris.withAppendedId(baseUri, id)
+                val displayName = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "file_$id"
+                val mimeType = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: context.contentResolver.getType(itemUri)
+                    ?: resolveMimeType(File(displayName))
+                val sizeBytes = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L
+                MediaStoreResolvedItem(
+                    uri = itemUri,
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes
+                )
+            }
+        }.getOrNull()
     }
 }

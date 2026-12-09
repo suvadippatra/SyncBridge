@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.captionBar
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -229,10 +230,8 @@ fun OmniSyncAppUI(
     }
 
     LaunchedEffect(uiState.pendingOpenStudioTab, visibleTabs) {
-        if (uiState.pendingOpenStudioTab) {
-            if (visibleTabs.contains(PrimaryTab.STUDIO)) {
-                currentTab = PrimaryTab.STUDIO
-            }
+        if (uiState.pendingOpenStudioTab && visibleTabs.contains(PrimaryTab.STUDIO)) {
+            currentTab = PrimaryTab.STUDIO
             viewModel.consumeOpenStudioTabRequest()
         }
     }
@@ -383,294 +382,324 @@ fun OmniSyncAppUI(
             isWorkspaceOpen ||
             uiState.isCastReceiverFullScreenOpen
 
+        // Compact Floating SMS Popup Banner state hoisted so Scaffold topBar stays truly empty when nothing is shown
+        var dismissedSmsPopupTimestamp by remember { mutableStateOf(System.currentTimeMillis() - 2_000L) }
+        val latestMirroredSmsThread = remember(
+            uiState.isHubRole,
+            uiState.personalData.smsThreads,
+            dismissedSmsPopupTimestamp
+        ) {
+            if (uiState.isHubRole) {
+                null
+            } else {
+                uiState.personalData.smsThreads
+                    .maxByOrNull { it.lastTimestampMs }
+                    ?.takeIf { it.lastTimestampMs > dismissedSmsPopupTimestamp && it.snippet.isNotBlank() }
+            }
+        }
+        val showBottomNavBar = !isExpanded && !isPhoneWorkspaceOpen && !uiState.isCastReceiverFullScreenOpen
+        val showMiniPlayerBar = isMediaActive && !isPhoneWorkspaceOpen && !uiState.isCastReceiverFullScreenOpen
+        val hasTopBarContent = !hideTopBar ||
+            uiState.isBankingCapturePaused ||
+            activeErrorBanner != null ||
+            isCallActive ||
+            latestMirroredSmsThread != null
+        val hasBottomBarContent = showMiniPlayerBar || showBottomNavBar
+
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing.union(WindowInsets.captionBar),
             topBar = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    if (!hideTopBar) {
-                        UltraSlimTopAppBar(
-                            currentTabTitle = stringResource(currentTab.titleRes),
-                            activeTransport = activeTransport,
-                            defaultPeerId = uiState.defaultPeerId,
-                            peers = connectedPeers,
-                            savedPeers = uiState.savedPeers,
-                            backpackScopeMode = uiState.backpackScopeMode,
-                            onOpenPeerQuickSheet = { showPeerQuickSheet = true },
-                            onOpenQuickShare = { viewModel.openQuickShareSheet() },
-                            onQuickBackpackToggle = {
-                                if (connectedPeers.isNotEmpty()) {
-                                    showBackpackQuickSheet = true
-                                } else if (uiState.backpackScopeMode != BackpackScopeMode.OFF) {
-                                    viewModel.setBackpackScopeMode(BackpackScopeMode.OFF)
-                                }
-                            }
-                        )
+                if (hasTopBarContent) {
+                    val topBarModifier = if (hideTopBar) {
+                        Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing
+                                    .union(WindowInsets.captionBar)
+                                    .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            )
+                    } else {
+                        Modifier.fillMaxWidth()
                     }
+                    Column(modifier = topBarModifier) {
+                        if (!hideTopBar) {
+                            UltraSlimTopAppBar(
+                                currentTabTitle = stringResource(currentTab.titleRes),
+                                activeTransport = activeTransport,
+                                defaultPeerId = uiState.defaultPeerId,
+                                peers = connectedPeers,
+                                savedPeers = uiState.savedPeers,
+                                backpackScopeMode = uiState.backpackScopeMode,
+                                onOpenPeerQuickSheet = { showPeerQuickSheet = true },
+                                onOpenQuickShare = { viewModel.openQuickShareSheet() },
+                                onQuickBackpackToggle = {
+                                    if (connectedPeers.isNotEmpty()) {
+                                        showBackpackQuickSheet = true
+                                    } else if (uiState.backpackScopeMode != BackpackScopeMode.OFF) {
+                                        viewModel.setBackpackScopeMode(BackpackScopeMode.OFF)
+                                    }
+                                }
+                            )
+                        }
 
-                    if (uiState.isBankingCapturePaused) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.tertiaryContainer,
-                                modifier = Modifier.testTag("banking_pause_status_pill")
+                        if (uiState.isBankingCapturePaused) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    modifier = Modifier.testTag("banking_pause_status_pill")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Shield,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = MaterialTheme.colorScheme.onTertiaryContainer
-                                    )
-                                    Text(
-                                        text = BankingAppPauseGuard.STATUS_PILL_TEXT,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Shield,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
+                                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                        Text(
+                                            text = BankingAppPauseGuard.STATUS_PILL_TEXT,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if (activeErrorBanner != null) {
-                        val err = activeErrorBanner!!
-                        Surface(
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 4.dp)
-                                .testTag("recoverable_error_banner")
-                        ) {
-                            Row(
+                        if (activeErrorBanner != null) {
+                            val err = activeErrorBanner!!
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                                    .testTag("recoverable_error_banner")
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = err.title,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (err.detail.isNotBlank()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = err.detail,
-                                            style = MaterialTheme.typography.labelSmall,
+                                            text = err.title,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
                                             color = MaterialTheme.colorScheme.onErrorContainer,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                    }
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    if (err.recoveryAction != com.omni.syncbridge.AppErrorRecoveryAction.NONE) {
-                                        FilledTonalButton(
-                                            onClick = {
-                                                when (err.recoveryAction) {
-                                                    com.omni.syncbridge.AppErrorRecoveryAction.SWITCH_TO_WIFI -> {
-                                                        viewModel.requestHighBandwidthP2p()
-                                                    }
-                                                    com.omni.syncbridge.AppErrorRecoveryAction.RECONNECT -> {
-                                                        viewModel.startBluetoothDiscoveryScan()
-                                                    }
-                                                    com.omni.syncbridge.AppErrorRecoveryAction.RETRY_SYNC -> {
-                                                        viewModel.syncContactsNow()
-                                                    }
-                                                    com.omni.syncbridge.AppErrorRecoveryAction.GRANT_PERMISSION -> {
-                                                        currentTab = PrimaryTab.SETTINGS
-                                                    }
-                                                    com.omni.syncbridge.AppErrorRecoveryAction.OPEN_WEB_DROP -> {
-                                                        viewModel.ensureQuickDropWebAndFtpStarted()
-                                                        viewModel.openQuickShareSheet()
-                                                    }
-                                                    com.omni.syncbridge.AppErrorRecoveryAction.NONE -> Unit
-                                                }
-                                                viewModel.dismissErrorBanner()
-                                            },
-                                            modifier = Modifier.testTag("error_banner_action_button")
-                                        ) {
-                                            Text(err.recoveryAction.buttonLabel, maxLines = 1, softWrap = false)
+                                        if (err.detail.isNotBlank()) {
+                                            Text(
+                                                text = err.detail,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                     }
-                                    IconButton(
-                                        onClick = { viewModel.dismissErrorBanner() },
-                                        modifier = Modifier.size(32.dp)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Close,
-                                            contentDescription = "Dismiss error notice",
-                                            tint = MaterialTheme.colorScheme.onErrorContainer
-                                        )
+                                        if (err.recoveryAction != com.omni.syncbridge.AppErrorRecoveryAction.NONE) {
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    when (err.recoveryAction) {
+                                                        com.omni.syncbridge.AppErrorRecoveryAction.SWITCH_TO_WIFI -> {
+                                                            viewModel.requestHighBandwidthP2p()
+                                                        }
+                                                        com.omni.syncbridge.AppErrorRecoveryAction.RECONNECT -> {
+                                                            viewModel.startBluetoothDiscoveryScan()
+                                                        }
+                                                        com.omni.syncbridge.AppErrorRecoveryAction.RETRY_SYNC -> {
+                                                            viewModel.syncContactsNow()
+                                                        }
+                                                        com.omni.syncbridge.AppErrorRecoveryAction.GRANT_PERMISSION -> {
+                                                            currentTab = PrimaryTab.SETTINGS
+                                                        }
+                                                        com.omni.syncbridge.AppErrorRecoveryAction.OPEN_WEB_DROP -> {
+                                                            viewModel.ensureQuickDropWebAndFtpStarted()
+                                                            viewModel.openQuickShareSheet()
+                                                        }
+                                                        com.omni.syncbridge.AppErrorRecoveryAction.NONE -> Unit
+                                                    }
+                                                    viewModel.dismissErrorBanner()
+                                                },
+                                                modifier = Modifier.testTag("error_banner_action_button")
+                                            ) {
+                                                Text(err.recoveryAction.buttonLabel, maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.dismissErrorBanner() },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Dismiss error notice",
+                                                tint = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    if (isCallActive) {
-                        FloatingCallBannerAndSheet(
-                            callState = uiState.callBridge,
-                            onAnswer = { viewModel.sendCallAction(CallActionType.ANSWER) },
-                            onRejectOrHangup = {
-                                val cmd = if (activeCall?.state == CallSyncState.RINGING) {
-                                    CallActionType.REJECT
+                        if (isCallActive) {
+                            FloatingCallBannerAndSheet(
+                                callState = uiState.callBridge,
+                                onAnswer = { viewModel.sendCallAction(CallActionType.ANSWER) },
+                                onRejectOrHangup = {
+                                    val cmd = if (activeCall?.state == CallSyncState.RINGING) {
+                                        CallActionType.REJECT
+                                    } else {
+                                        CallActionType.HANGUP
+                                    }
+                                    viewModel.sendCallAction(cmd)
+                                },
+                                onToggleMute = {
+                                    val cmd = if (uiState.callBridge.isMuted) CallActionType.UNMUTE else CallActionType.MUTE
+                                    viewModel.sendCallAction(cmd)
+                                },
+                                onToggleHold = { viewModel.toggleCallHold() },
+                                onSwapCalls = { viewModel.sendCallAction(CallActionType.SWAP_CALL) },
+                                onMergeConference = { viewModel.sendCallAction(CallActionType.MERGE_CONFERENCE) },
+                                onAddCall = { number -> viewModel.dialFromCompanion(number) },
+                                onSelectAudioRoute = { route ->
+                                    viewModel.sendCallAction(CallActionType.SWITCH_AUDIO_ROUTE, route)
+                                },
+                                onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
+                                onOpenFullOverlay = if (uiState.isHubRole && !uiState.callBridge.isRemoteMirroredCall) {
+                                    { viewModel.reopenCallOverlay() }
                                 } else {
-                                    CallActionType.HANGUP
+                                    null
                                 }
-                                viewModel.sendCallAction(cmd)
-                            },
-                            onToggleMute = {
-                                val cmd = if (uiState.callBridge.isMuted) CallActionType.UNMUTE else CallActionType.MUTE
-                                viewModel.sendCallAction(cmd)
-                            },
-                            onToggleHold = { viewModel.toggleCallHold() },
-                            onSwapCalls = { viewModel.sendCallAction(CallActionType.SWAP_CALL) },
-                            onMergeConference = { viewModel.sendCallAction(CallActionType.MERGE_CONFERENCE) },
-                            onSelectAudioRoute = { route ->
-                                viewModel.sendCallAction(CallActionType.SWITCH_AUDIO_ROUTE, route)
-                            },
-                            onSendDtmf = { digit -> viewModel.sendCallDtmf(digit) },
-                            onOpenFullOverlay = if (uiState.isHubRole && !uiState.callBridge.isRemoteMirroredCall) {
-                                { viewModel.reopenCallOverlay() }
-                            } else {
-                                null
-                            }
-                        )
-                    }
-
-                    // Compact Floating SMS Popup Banner on secondary devices (never full-screen)
-                    var dismissedSmsPopupTimestamp by remember { mutableStateOf(System.currentTimeMillis() - 2_000L) }
-                    val latestMirroredSmsThread = remember(
-                        uiState.isHubRole,
-                        uiState.personalData.smsThreads,
-                        dismissedSmsPopupTimestamp
-                    ) {
-                        if (uiState.isHubRole) {
-                            null
-                        } else {
-                            uiState.personalData.smsThreads
-                                .maxByOrNull { it.lastTimestampMs }
-                                ?.takeIf { it.lastTimestampMs > dismissedSmsPopupTimestamp && it.snippet.isNotBlank() }
+                            )
                         }
-                    }
-                    if (latestMirroredSmsThread != null) {
-                        FloatingIncomingSmsPopupBanner(
-                            thread = latestMirroredSmsThread,
-                            onQuickReply = { addr, body, threadId ->
-                                viewModel.sendSmsReply(addr, body, threadId)
-                                dismissedSmsPopupTimestamp = latestMirroredSmsThread.lastTimestampMs
-                            },
-                            onDismiss = {
-                                dismissedSmsPopupTimestamp = latestMirroredSmsThread.lastTimestampMs
-                            }
-                        )
+
+                        if (latestMirroredSmsThread != null) {
+                            FloatingIncomingSmsPopupBanner(
+                                thread = latestMirroredSmsThread,
+                                onQuickReply = { addr, body, threadId ->
+                                    viewModel.sendSmsReply(addr, body, threadId)
+                                    dismissedSmsPopupTimestamp = latestMirroredSmsThread.lastTimestampMs
+                                },
+                                onDismiss = {
+                                    dismissedSmsPopupTimestamp = latestMirroredSmsThread.lastTimestampMs
+                                }
+                            )
+                        }
                     }
                 }
             },
             bottomBar = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    AnimatedVisibility(
-                        visible = isMediaActive && !isPhoneWorkspaceOpen && !uiState.isCastReceiverFullScreenOpen,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut()
+                if (hasBottomBarContent) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                     ) {
-                        MiniPlayerBar(
-                            audioState = uiState.audioEngine,
-                            onTogglePlayPause = {
-                                val action = if (uiState.audioEngine.isPlayingLocalMedia) {
-                                    MediaSyncAction.PAUSE
-                                } else {
-                                    MediaSyncAction.PLAY
-                                }
-                                viewModel.dispatchMediaSyncAction(action)
-                            },
-                            onStop = {
-                                when {
-                                    uiState.audioEngine.isLiveMicCapturing -> viewModel.stopLiveMicCapture()
-                                    uiState.audioEngine.isCapturing -> viewModel.stopSystemAudioCapture()
-                                    uiState.audioEngine.isReceiving -> viewModel.toggleSecondaryReceiver()
-                                    else -> viewModel.dispatchMediaSyncAction(MediaSyncAction.STOP)
-                                }
-                            },
-                            onOpenStudio = { currentTab = PrimaryTab.STUDIO }
-                        )
-                    }
-
-                    if (!isExpanded && !isPhoneWorkspaceOpen && !uiState.isCastReceiverFullScreenOpen) {
-                        NavigationBar(
-                            modifier = Modifier.testTag("bottom_navigation_bar")
+                        AnimatedVisibility(
+                            visible = showMiniPlayerBar,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut()
                         ) {
-                            visibleTabs.forEach { tab ->
-                                NavigationBarItem(
-                                    selected = currentTab == tab,
-                                    onClick = {
-                                        when (tab) {
-                                            PrimaryTab.DEVICES -> {
-                                                viewModel.closeDeviceWorkspace()
-                                                viewModel.closeAudioAccessoryWorkspace()
-                                                currentTab = tab
-                                            }
-                                            PrimaryTab.COMMS -> {
-                                                val openCommsAction: () -> Unit = {
+                            MiniPlayerBar(
+                                audioState = uiState.audioEngine,
+                                onTogglePlayPause = {
+                                    val action = if (uiState.audioEngine.isPlayingLocalMedia) {
+                                        MediaSyncAction.PAUSE
+                                    } else {
+                                        MediaSyncAction.PLAY
+                                    }
+                                    viewModel.dispatchMediaSyncAction(action)
+                                },
+                                onStop = {
+                                    when {
+                                        uiState.audioEngine.isLiveMicCapturing -> viewModel.stopLiveMicCapture()
+                                        uiState.audioEngine.isCapturing -> viewModel.stopSystemAudioCapture()
+                                        uiState.audioEngine.isReceiving -> viewModel.toggleSecondaryReceiver()
+                                        else -> viewModel.dispatchMediaSyncAction(MediaSyncAction.STOP)
+                                    }
+                                },
+                                onOpenStudio = { currentTab = PrimaryTab.STUDIO }
+                            )
+                        }
+
+                        if (showBottomNavBar) {
+                            NavigationBar(
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                                modifier = Modifier.testTag("bottom_navigation_bar")
+                            ) {
+                                visibleTabs.forEach { tab ->
+                                    NavigationBarItem(
+                                        selected = currentTab == tab,
+                                        onClick = {
+                                            when (tab) {
+                                                PrimaryTab.DEVICES -> {
+                                                    viewModel.closeDeviceWorkspace()
+                                                    viewModel.closeAudioAccessoryWorkspace()
                                                     currentTab = tab
-                                                    viewModel.ensureDefaultWorkspacePeerSelected()
                                                 }
-                                                if (connectedPeers.isEmpty() && activeCommsSource is com.omni.syncbridge.ui.viewmodel.CommsSourceTarget.ThisDeviceLocalSim) {
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.CALLS, openCommsAction)
-                                                } else {
-                                                    openCommsAction()
+                                                PrimaryTab.COMMS -> {
+                                                    val openCommsAction: () -> Unit = {
+                                                        currentTab = tab
+                                                        viewModel.ensureDefaultWorkspacePeerSelected()
+                                                    }
+                                                    if (connectedPeers.isEmpty() && activeCommsSource is com.omni.syncbridge.ui.viewmodel.CommsSourceTarget.ThisDeviceLocalSim) {
+                                                        viewModel.checkPermissionsOrRun(PreConnectScope.CALLS, openCommsAction)
+                                                    } else {
+                                                        openCommsAction()
+                                                    }
                                                 }
+                                                PrimaryTab.FILES -> {
+                                                    val openFilesAction = {
+                                                        currentTab = tab
+                                                        viewModel.ensureDefaultWorkspacePeerSelected()
+                                                        viewModel.openFileExplorer()
+                                                    }
+                                                    if (connectedPeers.isEmpty() && uiState.isHubRole) {
+                                                        viewModel.checkPermissionsOrRun(PreConnectScope.FILES, openFilesAction)
+                                                    } else {
+                                                        openFilesAction()
+                                                    }
+                                                }
+                                                else -> currentTab = tab
                                             }
-                                            PrimaryTab.FILES -> {
-                                                val openFilesAction = {
-                                                    currentTab = tab
-                                                    viewModel.ensureDefaultWorkspacePeerSelected()
-                                                    viewModel.openFileExplorer()
-                                                }
-                                                if (connectedPeers.isEmpty() && uiState.isHubRole) {
-                                                    viewModel.checkPermissionsOrRun(PreConnectScope.FILES, openFilesAction)
-                                                } else {
-                                                    openFilesAction()
-                                                }
-                                            }
-                                            else -> currentTab = tab
-                                        }
-                                    },
-                                    icon = {
-                                        Icon(
-                                            imageVector = tabIcon(tab),
-                                            contentDescription = stringResource(tab.titleRes)
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = stringResource(tab.titleRes),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    modifier = Modifier.testTag(tab.tag)
-                                )
+                                        },
+                                        icon = {
+                                            Icon(
+                                                imageVector = tabIcon(tab),
+                                                contentDescription = stringResource(tab.titleRes)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = stringResource(tab.titleRes),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        modifier = Modifier.testTag(tab.tag)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1158,6 +1187,7 @@ fun OmniSyncAppUI(
                                         viewModel.navigateRemotePath(parent)
                                     }
                                 },
+                                onSelectBucketFilter = { filter -> viewModel.selectRemoteBucketFilter(filter) },
                                 onPlayStreamEntry = { viewModel.streamRemoteMedia(it) },
                                 onCloseStreamEntry = { viewModel.clearRemoteMediaStream() },
                                 onDownloadEntry = { viewModel.downloadRemoteFile(it) },
@@ -1323,6 +1353,7 @@ fun OmniSyncAppUI(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
                 ) {
                     renderCurrentTabContent()
                 }
@@ -1330,7 +1361,8 @@ fun OmniSyncAppUI(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding),
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding),
                     contentAlignment = Alignment.TopCenter
                 ) {
                     Box(
@@ -2677,17 +2709,22 @@ private fun WorkspacePaneForPeer(
     val savedPeer = uiState.savedPeers.firstOrNull { it.deviceId == peerId }
     val workspaces by viewModel.workspacesByPeerId.collectAsStateWithLifecycle()
     val workspace = workspaces[peerId] ?: viewModel.workspaceController.getWorkspace(peerId)
-    val peerNotifications = workspace.mirroredNotifications.filter { notif ->
-        notif.sourceDeviceId == peerId &&
-            when (uiState.notificationFilterMode) {
-                com.omni.syncbridge.data.NotificationFilterMode.ALL_APPS -> true
-                com.omni.syncbridge.data.NotificationFilterMode.CHOOSE_APPS ->
-                    uiState.allowedNotificationPackages.isEmpty() ||
-                        uiState.allowedNotificationPackages.contains(notif.packageName)
-                com.omni.syncbridge.data.NotificationFilterMode.EXCLUDE_FROM_CHOSEN ->
-                    !uiState.hiddenNotificationPackages.contains(notif.packageName)
-                com.omni.syncbridge.data.NotificationFilterMode.DISABLED -> false
-            }
+    val combinedNotifications = remember(workspace.mirroredNotifications, uiState.mirroredNotifications, peerId) {
+        (workspace.mirroredNotifications + uiState.mirroredNotifications)
+            .filter { !it.isRemoved && (it.sourceDeviceId.isBlank() || it.sourceDeviceId == peerId) }
+            .distinctBy { it.notifKey }
+            .sortedByDescending { it.timestamp }
+    }
+    val peerNotifications = combinedNotifications.filter { notif ->
+        when (uiState.notificationFilterMode) {
+            com.omni.syncbridge.data.NotificationFilterMode.ALL_APPS -> true
+            com.omni.syncbridge.data.NotificationFilterMode.CHOOSE_APPS ->
+                uiState.allowedNotificationPackages.isEmpty() ||
+                    uiState.allowedNotificationPackages.contains(notif.packageName)
+            com.omni.syncbridge.data.NotificationFilterMode.EXCLUDE_FROM_CHOSEN ->
+                !uiState.hiddenNotificationPackages.contains(notif.packageName)
+            com.omni.syncbridge.data.NotificationFilterMode.DISABLED -> false
+        }
     }
     val peerTransfers = uiState.fileExplorer.transferRecords.filter {
         it.peerId == peerId || it.peerId.isBlank() || it.peerId == "remote"
@@ -2856,7 +2893,8 @@ private fun WorkspacePaneForPeer(
         onOpenChatForwardSheet = { item -> viewModel.requestForwardDeviceChatItem(item) },
         onDeleteChatItem = { msgId -> viewModel.deleteDeviceChatItem(peerId, msgId) },
         onDismissChatStatusBanner = { viewModel.clearDeviceChatBanner() },
-        onPulseConnectionNow = { viewModel.sendHeartbeatPulseAndRefreshStatus() }
+        onPulseConnectionNow = { viewModel.sendHeartbeatPulseAndRefreshStatus() },
+        onSyncNotificationsNow = { viewModel.requestInstantNotificationSync(peerId) }
     )
 }
 

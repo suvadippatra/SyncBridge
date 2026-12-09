@@ -121,7 +121,7 @@ class AudioCaptureForegroundService : Service() {
             .setColor(0xFF4F46E5.toInt())
             .setContentIntent(contentPi)
             .setOngoing(true)
-            .addAction(0, if (isMicMode) "Stop Live Mic" else "Stop Audio Cast", stopPi)
+            .addAction(R.drawable.ic_notification_syncbridge, if (isMicMode) "Stop Live Mic" else "Stop Audio Cast", stopPi)
             .build()
     }
 

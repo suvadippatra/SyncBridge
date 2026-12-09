@@ -387,6 +387,14 @@ class TelecomAndTruecallerBridge(
         val callId = "dial-${System.currentTimeMillis()}"
         headphoneController.onCompanionOutgoingDial(callId = callId)
 
+        val existingCall = _state.value.activeCall?.takeIf {
+            it.state == CallSyncState.ACTIVE || it.state == CallSyncState.HOLDING || it.state == CallSyncState.DIALING
+        }
+        val secondaryNum = existingCall?.phoneNumber?.takeIf { it.isNotBlank() && it != cleaned }
+        val secondaryName = existingCall?.let {
+            it.contactName ?: it.cnapName ?: it.truecallerName
+        }
+
         val resolvedContact = contactNameHint?.takeIf { it.isNotBlank() } ?: lookupContactName(cleaned)
         val inAppDialPacket = ControlPacket.CallEventPacket(
             state = CallSyncState.DIALING,
@@ -397,7 +405,11 @@ class TelecomAndTruecallerBridge(
             isSpam = false,
             callId = callId,
             timestampMs = System.currentTimeMillis(),
-            simSlotIndex = simSlotIndex
+            simSlotIndex = simSlotIndex,
+            canSwap = secondaryNum != null,
+            canMerge = secondaryNum != null,
+            secondaryCallNumber = secondaryNum,
+            secondaryCallName = secondaryName
         )
 
         val sentToRemote = sendCallActionToHost(
@@ -416,9 +428,17 @@ class TelecomAndTruecallerBridge(
             truecallerSpamLabel = null,
             callDurationSec = 0,
             isOnHold = false,
+            canSwap = secondaryNum != null,
+            canMerge = secondaryNum != null,
+            secondaryCallNumber = secondaryNum,
+            secondaryCallName = secondaryName,
             lastControlStatus = if (sentToRemote) {
                 val simNote = if (simSlotIndex >= 0) " (SIM ${simSlotIndex + 1})" else ""
-                "Remote dialing $cleaned$simNote on SIM Host"
+                if (secondaryNum != null) {
+                    "Adding 2nd call $cleaned$simNote for conference on SIM Host"
+                } else {
+                    "Remote dialing $cleaned$simNote on SIM Host"
+                }
             } else {
                 "Remote dialing $cleaned (connect SIM Host over Bluetooth/Wi-Fi to place cellular call)"
             }
@@ -435,11 +455,28 @@ class TelecomAndTruecallerBridge(
                 if (command.audioRoute != AudioRouteTarget.AUTO) {
                     applyCallAudioRoute(command.audioRoute)
                 }
+                val existingCall = _state.value.activeCall?.takeIf {
+                    it.state == CallSyncState.ACTIVE || it.state == CallSyncState.HOLDING
+                }
+                if (existingCall != null) {
+                    val primaryInCall = BridgeInCallService.currentPrimaryCall
+                    if (primaryInCall != null && primaryInCall.state == Call.STATE_ACTIVE) {
+                        runCatching { primaryInCall.hold() }
+                    } else {
+                        CallNotificationListener.triggerCachedDialerHold()
+                    }
+                }
+                val prevNum = existingCall?.phoneNumber?.takeIf { it.isNotBlank() && it != number }
+                val prevName = existingCall?.let { it.contactName ?: it.cnapName ?: it.truecallerName }
                 handleLocalTelecomCallUpdate(
                     callId = "sim-dial-${System.currentTimeMillis()}",
                     callState = CallSyncState.DIALING,
                     phoneNumber = number,
-                    simSlotIndex = command.simSlotIndex
+                    simSlotIndex = command.simSlotIndex,
+                    canSwapOverride = prevNum != null,
+                    canMergeOverride = prevNum != null,
+                    secondaryCallNumberOverride = prevNum,
+                    secondaryCallNameOverride = prevName
                 )
                 executeDialIntent(number, command.simSlotIndex)
             }
@@ -647,7 +684,8 @@ class TelecomAndTruecallerBridge(
             }
 
             CallActionType.MERGE_CONFERENCE -> {
-                val merged = BridgeInCallService.mergeIntoConferenceCall()
+                val merged = BridgeInCallService.mergeIntoConferenceCall() ||
+                    CallNotificationListener.triggerCachedDialerMerge()
                 val cur = _state.value.activeCall
                 if (cur != null) {
                     handleLocalTelecomCallUpdate(
@@ -723,7 +761,12 @@ class TelecomAndTruecallerBridge(
         return runCatching {
             val uri = Uri.fromParts("tel", cleaned, null)
             val tm = telecomManager
-            if (tm != null) {
+            val hasExistingOffHookCall = runCatching {
+                val telMgr = context.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+                @Suppress("DEPRECATION")
+                telMgr?.callState == android.telephony.TelephonyManager.CALL_STATE_OFFHOOK
+            }.getOrDefault(false)
+            if (tm != null && (!hasExistingOffHookCall || BridgeInCallService.activeInstance != null)) {
                 val extras = Bundle()
                 if (simSlotIndex >= 0 && hasPermission(Manifest.permission.READ_PHONE_STATE)) {
                     runCatching {
@@ -1179,9 +1222,9 @@ class TelecomAndTruecallerBridge(
                     .setContentTitle(callerDisplay)
                     .setContentText("${packet.phoneNumber}$simSuffix")
                     .setSubText("Incoming Call$hostSuffix")
-                    .addAction(0, "Answer", answerPi)
-                    .addAction(0, "Decline", declinePi)
-                    .addAction(0, "Mute", mutePi)
+                    .addAction(R.drawable.ic_notification_syncbridge, "Answer", answerPi)
+                    .addAction(R.drawable.ic_notification_syncbridge, "Decline", declinePi)
+                    .addAction(R.drawable.ic_notification_syncbridge, "Mute", mutePi)
             } else {
                 val speakerIntent = Intent(context, HybridTransportService::class.java).apply {
                     action = HybridTransportService.ACTION_REMOTE_CALL_TOGGLE_SPEAKER
@@ -1220,9 +1263,13 @@ class TelecomAndTruecallerBridge(
                     .setContentText("$statusLabel · ${packet.phoneNumber}$simSuffix")
                     .setSubText("Remote Call$hostSuffix")
                     .setSilent(true)
-                    .addAction(0, if (isOnHold) "Resume" else if (packet.isMuted) "Unmute" else "Mute", if (isOnHold) holdPi else mutePi)
-                    .addAction(0, speakerLabel, speakerPi)
-                    .addAction(0, "End Call", endPi)
+                    .addAction(
+                        R.drawable.ic_notification_syncbridge,
+                        if (isOnHold) "Resume" else if (packet.isMuted) "Unmute" else "Mute",
+                        if (isOnHold) holdPi else mutePi
+                    )
+                    .addAction(R.drawable.ic_notification_syncbridge, speakerLabel, speakerPi)
+                    .addAction(R.drawable.ic_notification_syncbridge, "End Call", endPi)
             }
 
             nm.notify(8811, builder.build())

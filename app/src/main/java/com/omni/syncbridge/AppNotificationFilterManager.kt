@@ -46,26 +46,32 @@ class AppNotificationFilterManager(
     val allowedPackages: StateFlow<Set<String>> = settingsStore.allowedNotificationPackages
     val hiddenPackages: StateFlow<Set<String>> = settingsStore.hiddenNotificationPackages
 
+    @Volatile
+    private var cachedLocalApps: List<InstalledAppEntry> = emptyList()
+
     fun loadInstalledApps(forceRefresh: Boolean = false) {
         if (_isLoadingApps.value) return
         if (!forceRefresh && _installedApps.value.isNotEmpty()) return
         _isLoadingApps.value = true
         scope.launch {
-            val loaded = queryInstalledAppsSync()
+            val loaded = queryInstalledAppsSync(forceRefresh = forceRefresh)
             _installedApps.value = loaded
             _isLoadingApps.value = false
         }
     }
 
-    fun queryInstalledAppsSync(): List<InstalledAppEntry> {
+    fun queryInstalledAppsSync(forceRefresh: Boolean = false): List<InstalledAppEntry> {
+        if (!forceRefresh && cachedLocalApps.isNotEmpty()) {
+            return cachedLocalApps
+        }
         val pm = context.packageManager
         val ownPackage = context.packageName
         val apps = runCatching {
             @Suppress("DEPRECATION")
-            pm.getInstalledApplications(PackageManager.GET_META_DATA)
+            pm.getInstalledApplications(0)
         }.getOrDefault(emptyList())
 
-        return apps
+        val resolved = apps
             .asSequence()
             .filter { it.packageName != ownPackage }
             .map { info ->
@@ -83,6 +89,11 @@ class AppNotificationFilterManager(
             }
             .sortedBy { it.appName.lowercase() }
             .toList()
+        cachedLocalApps = resolved
+        if (_installedApps.value.isEmpty() || forceRefresh) {
+            _installedApps.value = resolved
+        }
+        return resolved
     }
 
     fun filterApps(

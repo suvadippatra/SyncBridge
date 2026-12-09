@@ -1822,7 +1822,7 @@ class PersonalDataSyncManager(
             replyFlags
         )
         val replyAction = NotificationCompat.Action.Builder(
-            0,
+            R.drawable.ic_notification_syncbridge,
             "Reply",
             replyPendingIntent
         )
@@ -1860,12 +1860,12 @@ class PersonalDataSyncManager(
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
             .addAction(
-                0,
+                R.drawable.ic_notification_syncbridge,
                 "Copy ${otp.code}",
                 copyPendingIntent
             )
             .addAction(replyAction)
-            .addAction(0, "Dismiss", dismissPendingIntent)
+            .addAction(R.drawable.ic_notification_syncbridge, "Dismiss", dismissPendingIntent)
             .build()
 
         runCatching {
@@ -1913,7 +1913,7 @@ class PersonalDataSyncManager(
             PendingIntent.FLAG_UPDATE_CURRENT
         }
         val replyPi = PendingIntent.getBroadcast(context, notifId + 1000, replyIntent, replyFlags)
-        val replyAction = NotificationCompat.Action.Builder(0, "Reply", replyPi)
+        val replyAction = NotificationCompat.Action.Builder(R.drawable.ic_notification_syncbridge, "Reply", replyPi)
             .addRemoteInput(replyRemoteInput)
             .setAllowGeneratedReplies(true)
             .build()
@@ -1971,8 +1971,8 @@ class PersonalDataSyncManager(
             .setAutoCancel(true)
             .setContentIntent(contentPi)
             .addAction(replyAction)
-            .addAction(0, "Call", callPi)
-            .addAction(0, "Dismiss", dismissPi)
+            .addAction(R.drawable.ic_notification_syncbridge, "Call", callPi)
+            .addAction(R.drawable.ic_notification_syncbridge, "Dismiss", dismissPi)
             .build()
 
         runCatching {

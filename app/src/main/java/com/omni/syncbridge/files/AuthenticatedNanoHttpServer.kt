@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Environment
 import android.os.StatFs
 import android.util.Log
 import com.omni.syncbridge.PacketCodec
@@ -260,13 +261,16 @@ class AuthenticatedNanoHttpServer(
             val stat = runCatching { StatFs(root.absolutePath) }.getOrNull()
             val freeBytes = (stat?.availableBytes?.takeIf { it > 0L } ?: root.usableSpace).coerceAtLeast(1024L * 1024L)
             val totalBytes = (stat?.totalBytes?.takeIf { it > 0L } ?: root.totalSpace).coerceAtLeast(freeBytes)
+            val extRoot = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
             val bucketEntries = mediaStoreEngine.queryMediaBucketEntries(
                 bucketFilter = bucketFilter,
                 sessionSecret = secret
             ).map { entry ->
-                val rel = runCatching {
-                    File(entry.path).canonicalFile.relativeToOrSelf(root).path.replace('\\', '/')
-                }.getOrDefault(entry.path)
+                val canonEntry = runCatching { File(entry.path).canonicalFile }.getOrNull()
+                val relBase = if (extRoot != null && canonEntry != null &&
+                    (canonEntry.path == extRoot.path || canonEntry.path.startsWith(extRoot.path + File.separator))
+                ) extRoot else root
+                val rel = canonEntry?.relativeToOrSelf(relBase)?.path?.replace('\\', '/') ?: entry.path
                 entry.copy(path = rel)
             }
             val payload = RemoteDirectoryListing(
@@ -354,26 +358,64 @@ class AuthenticatedNanoHttpServer(
 
     private fun handleDownload(rawPath: String?): Response {
         val root = rootProvider().canonicalFile
-        val file = resolveSafeFile(root, rawPath)
-        if (!file.exists() || !file.isFile) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
-        val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
-        return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), file.length()).apply {
-            addHeader("Content-Disposition", "attachment; filename=\"${file.name}\"")
+        val isContentUri = rawPath?.trim()?.startsWith("content://") == true
+        val file = if (isContentUri) null else resolveSafeFile(root, rawPath)
+        if (file != null && file.exists() && file.isFile && file.canRead()) {
+            val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
+            return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), file.length()).apply {
+                addHeader("Content-Disposition", "attachment; filename=\"${file.name}\"")
+                addHeader("Accept-Ranges", "bytes")
+            }
+        }
+        val mediaItem = mediaStoreEngine.resolveMediaStoreItem(root, rawPath)
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
+        val resolver = appContext.contentResolver
+        val afd = runCatching { resolver.openAssetFileDescriptor(mediaItem.uri, "r") }.getOrNull()
+        val len = afd?.length?.takeIf { it >= 0L }
+            ?: runCatching { afd?.parcelFileDescriptor?.statSize ?: -1L }.getOrDefault(-1L).takeIf { it >= 0L }
+            ?: mediaItem.sizeBytes.takeIf { it >= 0L }
+            ?: -1L
+        val stream = if (afd != null) {
+            AssetFileDescriptor.AutoCloseInputStream(afd)
+        } else {
+            resolver.openInputStream(mediaItem.uri)
+                ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File stream unavailable")
+        }
+        val response = if (len >= 0L) {
+            newFixedLengthResponse(Response.Status.OK, mediaItem.mimeType, stream, len)
+        } else {
+            newChunkedResponse(Response.Status.OK, mediaItem.mimeType, stream)
+        }
+        return response.apply {
+            addHeader("Content-Disposition", "attachment; filename=\"${mediaItem.displayName}\"")
             addHeader("Accept-Ranges", "bytes")
         }
     }
 
     private fun handleThumbnail(rawPath: String?): Response {
         val root = rootProvider().canonicalFile
-        val file = resolveSafeFile(root, rawPath)
-        if (!file.exists() || !file.isFile) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
-        val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
-        if (!mime.startsWith("image/") && !mime.startsWith("video/")) {
+        val isContentUri = rawPath?.trim()?.startsWith("content://") == true
+        val file = if (isContentUri) null else resolveSafeFile(root, rawPath)
+        if (file != null && file.exists() && file.isFile && file.canRead()) {
+            val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
+            if (!mime.startsWith("image/") && !mime.startsWith("video/")) {
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Unsupported media type for thumbnail")
+            }
+            val bytes = thumbnailEngine.getThumbnailBytes(file, mime)
+            if (bytes != null) {
+                return newFixedLengthResponse(Response.Status.OK, "image/webp", ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
+                    addHeader("Cache-Control", "max-age=86400")
+                }
+            }
+        }
+        val mediaItem = mediaStoreEngine.resolveMediaStoreItem(root, rawPath)
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
+        if (!mediaItem.mimeType.startsWith("image/") && !mediaItem.mimeType.startsWith("video/")) {
             return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Unsupported media type for thumbnail")
         }
-        val bytes = thumbnailEngine.getThumbnailBytes(file, mime)
+        val jpegBytes = mediaStoreEngine.loadThumbnailJpegBytes(mediaItem.uri.toString(), 256)
             ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Thumbnail unavailable")
-        return newFixedLengthResponse(Response.Status.OK, "image/webp", ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
+        return newFixedLengthResponse(Response.Status.OK, "image/jpeg", ByteArrayInputStream(jpegBytes), jpegBytes.size.toLong()).apply {
             addHeader("Cache-Control", "max-age=86400")
         }
     }
@@ -530,8 +572,13 @@ class AuthenticatedNanoHttpServer(
 
     private fun handleStream(session: IHTTPSession, rawPath: String?): Response {
         val root = rootProvider().canonicalFile
-        val file = resolveSafeFile(root, rawPath)
-        if (!file.exists() || !file.isFile) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Media file not found")
+        val isContentUri = rawPath?.trim()?.startsWith("content://") == true
+        val file = if (isContentUri) null else resolveSafeFile(root, rawPath)
+        if (file == null || !file.exists() || !file.isFile || !file.canRead()) {
+            val mediaItem = mediaStoreEngine.resolveMediaStoreItem(root, rawPath)
+                ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Media file not found")
+            return handleProxyUri(session, mediaItem.uri.toString())
+        }
 
         val fileLen = file.length()
         val mime = RemoteFileAndStreamServer.guessMimeType(file.name)
@@ -605,9 +652,29 @@ class AuthenticatedNanoHttpServer(
 
     private fun resolveSafeFile(root: File, rawPath: String?): File {
         if (rawPath.isNullOrBlank()) return root
-        val candidate = File(rawPath).let { if (it.isAbsolute) it else File(root, rawPath) }.canonicalFile
-        if (!candidate.canonicalPath.startsWith(root.canonicalPath)) throw SecurityException("Access outside root denied")
-        return candidate
+        val extRoot = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
+        val downloadsRoot = runCatching { RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).canonicalFile }.getOrNull()
+        val allowedRoots = listOfNotNull(root, extRoot, downloadsRoot).distinctBy { it.path }
+
+        val trimmed = rawPath.trim()
+        val candidates = if (File(trimmed).isAbsolute) {
+            listOf(File(trimmed))
+        } else {
+            buildList {
+                add(File(root, trimmed))
+                if (extRoot != null && extRoot.path != root.path) {
+                    add(File(extRoot, trimmed.removePrefix("/")))
+                }
+            }
+        }.mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
+            .filter { cand ->
+                allowedRoots.any { allowed ->
+                    cand.path == allowed.path || cand.path.startsWith(allowed.path + File.separator)
+                }
+            }
+
+        if (candidates.isEmpty()) throw SecurityException("Access outside root denied")
+        return candidates.firstOrNull { it.exists() } ?: candidates.first()
     }
 
     private fun sanitizeFilename(raw: String): String =

@@ -124,6 +124,11 @@ fun LinkToWindowsTabletShell(
             ?: uiState.savedPeers.firstOrNull()
     }
     val activeTransport = activePeer?.activeTransport ?: uiState.localNode.activeTransport
+    val hasConnectedPhone = connectedPeers.isNotEmpty()
+    val hasConnectedHeadphone = uiState.audioAccessoryHub.liveStatesByMac.values.any {
+        it.connectionState == com.omni.syncbridge.audioaccessory.AudioAccessoryConnectionState.CONNECTED
+    }
+    val canOpenStudio = hasConnectedPhone || hasConnectedHeadphone
 
     var isLeftSidebarCollapsed by androidx.compose.runtime.saveable.rememberSaveable {
         androidx.compose.runtime.mutableStateOf(false)
@@ -246,8 +251,9 @@ fun LinkToWindowsTabletShell(
                         ) {
                             OutlinedButton(
                                 onClick = onWakeRemoteHotspot,
+                                enabled = hasConnectedPhone,
                                 shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("ltw_hotspot_boost_button")
@@ -257,7 +263,7 @@ fun LinkToWindowsTabletShell(
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(5.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = "5GHz Boost",
                                     style = MaterialTheme.typography.labelMedium,
@@ -270,7 +276,7 @@ fun LinkToWindowsTabletShell(
                             OutlinedButton(
                                 onClick = onOpenQrPairing,
                                 shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("ltw_qr_pair_button")
@@ -280,7 +286,7 @@ fun LinkToWindowsTabletShell(
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(5.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = "QR Link",
                                     style = MaterialTheme.typography.labelMedium,
@@ -293,7 +299,7 @@ fun LinkToWindowsTabletShell(
                     }
                 }
 
-                // 3. Phone Link Quick Toggles (Quick Share, Clipboard, Audio Studio, Bag Lock)
+                // 3. Phone Link Quick Toggles (Quick Drop works standalone; peer tools require active phone link)
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -319,7 +325,8 @@ fun LinkToWindowsTabletShell(
                         ) {
                             QuickActionPillButton(
                                 icon = Icons.Default.Share,
-                                label = "Quick Share",
+                                label = "Quick Drop",
+                                enabled = true,
                                 onClick = onOpenQuickShare,
                                 modifier = Modifier.weight(1f),
                                 testTag = "ltw_quick_share_button"
@@ -327,6 +334,7 @@ fun LinkToWindowsTabletShell(
                             QuickActionPillButton(
                                 icon = Icons.Default.ContentPaste,
                                 label = "Clipboard",
+                                enabled = hasConnectedPhone,
                                 onClick = onSyncClipboardNow,
                                 modifier = Modifier.weight(1f),
                                 testTag = "ltw_clipboard_sync_button"
@@ -338,14 +346,16 @@ fun LinkToWindowsTabletShell(
                         ) {
                             QuickActionPillButton(
                                 icon = Icons.Default.GraphicEq,
-                                label = "Audio Studio",
+                                label = "Studio",
+                                enabled = canOpenStudio,
                                 onClick = { onSelectTab(PrimaryTab.STUDIO) },
                                 modifier = Modifier.weight(1f),
                                 testTag = "ltw_audio_studio_button"
                             )
                             QuickActionPillButton(
                                 icon = Icons.Default.Backpack,
-                                label = if (uiState.backpackScopeMode != BackpackScopeMode.OFF) "Bag Guard On" else "Bag Guard",
+                                label = if (uiState.backpackScopeMode != BackpackScopeMode.OFF) "Guard On" else "Bag Guard",
+                                enabled = hasConnectedPhone || uiState.backpackScopeMode != BackpackScopeMode.OFF,
                                 onClick = onOpenBackpackSheet,
                                 modifier = Modifier.weight(1f),
                                 testTag = "ltw_backpack_button"
@@ -610,8 +620,8 @@ fun LinkToWindowsTabletShell(
         }
     } else {
         ResizableSplitPane(
-            initialSplitFraction = 0.28f,
-            minSplitFraction = 0.24f,
+            initialSplitFraction = 0.30f,
+            minSplitFraction = 0.26f,
             maxSplitFraction = 0.42f,
             splitKey = "link_to_windows_tablet_shell",
             modifier = modifier
@@ -741,21 +751,25 @@ private fun LinkToWindowsDeviceHeaderCard(
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                } else if (savedDefaultPeer != null) {
-                    Button(
-                        onClick = onReconnectDefault,
-                        shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("ltw_instant_reconnect_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Bolt,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Connect", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
-                    }
+                }
+            }
+
+            if (!isConnected && savedDefaultPeer != null) {
+                Button(
+                    onClick = onReconnectDefault,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ltw_instant_reconnect_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Connect", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
                 }
             }
 
@@ -854,35 +868,49 @@ private fun LinkToWindowsDeviceHeaderCard(
 private fun QuickActionPillButton(
     icon: ImageVector,
     label: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     testTag: String = ""
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = if (enabled) {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .then(if (testTag.isNotEmpty()) Modifier.testTag(testTag) else Modifier)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 9.dp),
+                .padding(horizontal = 6.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(16.dp)
+                tint = if (enabled) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                },
+                modifier = Modifier.size(15.dp)
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                },
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
