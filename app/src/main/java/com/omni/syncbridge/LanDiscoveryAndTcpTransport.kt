@@ -76,7 +76,7 @@ data class DiscoveredLanPeer(
  * - Rotating 8-byte [BlindTagGenerator] privacy tags embedded in UDP beacons & mDNS/NSD TXT records.
  * - Cert-bound [PairingChallengeAuth] challenge-response verification over TCP.
  * - Role-filtered discovery (Receiver sees Hosts/Simultaneous; Host sees Receivers/Simultaneous).
- * - Quick Share / Mi Share style: NEVER auto-connects on UDP beacon or NSD discovery;
+ * - Explicit 1-tap connect style: NEVER auto-connects on UDP beacon or NSD discovery;
  *   publishes available peers in [discoveredLanPeers] for explicit 1-tap connect.
  * - Deterministic TCP tie-breaking keeps the exact same socket on both devices when dual-connecting.
  */
@@ -98,8 +98,11 @@ class LanDiscoveryAndTcpTransport(
     private val onSocketConnected: (peerId: String, remoteIp: String) -> Unit = { _, _ -> },
     private val onSocketConnectFailed: (peerIdOrHost: String, reason: String) -> Unit = { _, _ -> },
     private val localDeviceNameProvider: (() -> String)? = null,
-    private val preferredNetworkProvider: ((host: String) -> Network?)? = null
+    private val preferredNetworkProvider: ((host: String) -> Network?)? = null,
+    private val isPeerPinnedProvider: (String) -> Boolean = { false },
+    private val customTcpPort: Int = TCP_CONTROL_PORT
 ) {
+    fun getBoundTcpPort(): Int = tcpServerSocket?.localPort?.takeIf { it > 0 } ?: customTcpPort
     private val nsdManager: NsdManager? =
         context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager: WifiManager? =
@@ -550,12 +553,12 @@ class LanDiscoveryAndTcpTransport(
                         enabledProtocols = supportedProtocols.filter {
                             it == "TLSv1.3" || it == "TLSv1.2"
                         }.toTypedArray().ifEmpty { enabledProtocols }
-                        bind(InetSocketAddress(TCP_CONTROL_PORT))
+                        bind(InetSocketAddress(customTcpPort))
                     }
                 } else {
                     ServerSocket().apply {
                         reuseAddress = true
-                        bind(InetSocketAddress(TCP_CONTROL_PORT))
+                        bind(InetSocketAddress(customTcpPort))
                     }
                 }
                 tcpServerSocket = server
@@ -586,6 +589,7 @@ class LanDiscoveryAndTcpTransport(
 
     private fun startFallbackTcpServer() {
         tcpFallbackAcceptJob?.cancel()
+        if (customTcpPort != TCP_CONTROL_PORT) return
         tcpFallbackAcceptJob = scope.launch {
             runCatching {
                 val server = ServerSocket().apply {
@@ -768,6 +772,12 @@ class LanDiscoveryAndTcpTransport(
 
         var updatedKey = currentKey
         if (!canonicalId.isNullOrBlank()) {
+            if (socket !is SSLSocket && tlsContextProvider?.invoke() != null && isPeerPinnedProvider(canonicalId)) {
+                Log.w(TAG, "Blocked plaintext TCP downgrade on fallback port for already-pinned peer $canonicalId ($remoteIp)")
+                runCatching { socket.close() }
+                removeConnection(currentKey, expectedConn = connRef)
+                return currentKey
+            }
             val allowed = peerAuthVerifier?.invoke(canonicalId, token) ?: true
             if (!allowed) {
                 Log.w(TAG, "Closing unauthenticated TCP socket from $canonicalId ($remoteIp)")
@@ -865,7 +875,7 @@ class LanDiscoveryAndTcpTransport(
                     }.getOrNull() ?: continue
                     if (beacon.deviceId == localDeviceId) continue
 
-                    // Quick Share / Mi Share style: publish available peer (filtered by role) without auto-connecting!
+                    // Explicit 1-tap connect style: publish available peer (filtered by role) without auto-connecting!
                     val existing = discoveredLanMap[beacon.deviceId]
                     val friendlyName = beacon.deviceName.trim()
                         .takeIf { it.isNotBlank() && it != beacon.deviceId && it != remoteHost }
@@ -1183,6 +1193,7 @@ class LanDiscoveryAndTcpTransport(
     fun getPrimaryLocalIpv4(): String? = getLocalIpv4Addresses().firstOrNull()
 
     private fun isLocalAddress(host: String): Boolean {
+        if (customTcpPort != TCP_CONTROL_PORT && host == "127.0.0.1") return false
         return host == "127.0.0.1" || getLocalIpv4Addresses().contains(host)
     }
 

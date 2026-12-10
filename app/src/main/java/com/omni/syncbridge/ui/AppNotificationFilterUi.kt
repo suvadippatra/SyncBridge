@@ -115,7 +115,7 @@ fun NotificationMirroringSummaryCard(
 
 /**
  * Dedicated Full-Screen Page for Notification Mirroring & App Filter with safe-area top margins,
- * direct 3-segment mode selector pills, and flat zero-shadow Google Pixel app rows.
+ * direct 3-segment mode selector pills, and flat zero-shadow Material 3 app rows.
  */
 @Composable
 fun NotificationMirroringDedicatedPage(

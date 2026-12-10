@@ -34,7 +34,7 @@ jobs:
             -validity 10000 \
             -storepass "$PASS" \
             -keypass "$PASS" \
-            -dname "CN=SyncBridge, OU=Mobile, O=OmniSync, L=Bankura, ST=WestBengal, C=IN"
+            -dname "CN=SyncBridge, OU=Mobile, O=OmniSync, C=US"
           base64 -w 0 "$RUNNER_TEMP/signing-bundle/release-key.jks" > "$RUNNER_TEMP/signing-bundle/KEYSTORE_BASE64.txt"
           cat <<EOF > "$RUNNER_TEMP/signing-bundle/GITHUB_SECRETS_TO_COPY.txt"
           Copy these 4 values into your GitHub Repository -> Settings -> Secrets and variables -> Actions:

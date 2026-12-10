@@ -33,7 +33,8 @@ import java.nio.charset.StandardCharsets
  */
 class InternetShareProxyServer(
     private val context: Context,
-    val listenPort: Int = DEFAULT_PROXY_PORT
+    val listenPort: Int = DEFAULT_PROXY_PORT,
+    private val authorizedClientIpValidator: (String) -> Boolean = { ip -> isAuthorizedPeerSubnetIp(ip) }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectivityManager: ConnectivityManager? =
@@ -95,6 +96,9 @@ class InternetShareProxyServer(
     }
 
     private fun openBoundUpstreamSocket(host: String, port: Int): Socket {
+        if (isBlockedSsrfDestination(host, port)) {
+            throw SecurityException("Blocked SSRF or internal proxy destination $host:$port")
+        }
         val upstreamNet = resolveUpstreamInternetNetwork()
         val socket = upstreamNet?.socketFactory?.createSocket() ?: Socket()
         runCatching { upstreamNet?.bindSocket(socket) }
@@ -107,6 +111,11 @@ class InternetShareProxyServer(
     private fun handleProxyClient(clientSocket: Socket) {
         var upstreamSocket: Socket? = null
         try {
+            val remoteIp = clientSocket.inetAddress?.hostAddress.orEmpty()
+            if (!authorizedClientIpValidator(remoteIp)) {
+                Log.w(TAG, "Rejected unauthorized proxy client IP: $remoteIp")
+                return
+            }
             clientSocket.soTimeout = 30_000
             val clientIn = clientSocket.getInputStream()
             val clientOut = clientSocket.getOutputStream()
@@ -136,6 +145,11 @@ class InternetShareProxyServer(
                 val hostPort = targetUri.split(":")
                 val targetHost = hostPort[0]
                 val targetPort = hostPort.getOrNull(1)?.toIntOrNull() ?: 443
+                if (isBlockedSsrfDestination(targetHost, targetPort)) {
+                    clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+                    clientOut.flush()
+                    return
+                }
                 upstreamSocket = openBoundUpstreamSocket(targetHost, targetPort)
 
                 clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
@@ -154,6 +168,11 @@ class InternetShareProxyServer(
                 val resolvedHostPort = (hostHeader ?: targetUri.substringAfter("://").substringBefore("/")).split(":")
                 val targetHost = resolvedHostPort[0]
                 val targetPort = resolvedHostPort.getOrNull(1)?.toIntOrNull() ?: 80
+                if (isBlockedSsrfDestination(targetHost, targetPort)) {
+                    clientOut.write("HTTP/1.1 403 Forbidden\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+                    clientOut.flush()
+                    return
+                }
                 val relativePath = if (targetUri.startsWith("http://", ignoreCase = true)) {
                     "/" + targetUri.substringAfter("://").substringAfter("/", "")
                 } else {
@@ -196,5 +215,40 @@ class InternetShareProxyServer(
     companion object {
         private const val TAG = "InternetShareProxy"
         const val DEFAULT_PROXY_PORT = 45458
+        private val INTERNAL_SYNCBRIDGE_PORTS = setOf(2121, 8765, 8766, 45454, 45455, 45456, 45457, 45458, 45459)
+
+        fun isAuthorizedPeerSubnetIp(rawIp: String): Boolean {
+            val ip = rawIp.trim().removePrefix("/")
+            if (ip.isEmpty()) return false
+            return ip == "127.0.0.1" ||
+                ip == "::1" ||
+                ip.startsWith("192.168.") ||
+                ip.startsWith("10.") ||
+                ip.startsWith("172.16.") ||
+                ip.startsWith("172.17.") ||
+                ip.startsWith("172.18.") ||
+                ip.startsWith("172.19.") ||
+                ip.startsWith("172.2") ||
+                ip.startsWith("172.30.") ||
+                ip.startsWith("172.31.")
+        }
+
+        fun isBlockedSsrfDestination(rawHost: String, port: Int): Boolean {
+            val host = rawHost.trim().lowercase().removeSurrounding("[", "]")
+            if (host.isEmpty()) return true
+            if (port <= 0 || port > 65535 || port in INTERNAL_SYNCBRIDGE_PORTS) return true
+            if (host == "localhost" ||
+                host == "0.0.0.0" ||
+                host == "::1" ||
+                host == "0:0:0:0:0:0:0:1" ||
+                host.startsWith("127.") ||
+                host.startsWith("169.254.") ||
+                host.endsWith(".local") ||
+                host.endsWith(".internal")
+            ) {
+                return true
+            }
+            return false
+        }
     }
 }

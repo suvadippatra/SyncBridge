@@ -2234,7 +2234,7 @@ private fun PeerAndBackpackQuickSheet(
             }
         }
 
-        // Embedded Recharts-inspired Live Throughput & Latency Chart (only when connected or WebSocket active)
+        // Embedded Interactive Live Throughput & Latency Chart (only when connected or WebSocket active)
         if (peers.isNotEmpty() || networkTelemetry.isWebSocketSessionActive) {
             RechartsConnectionDashboardCard(
                 telemetry = networkTelemetry,

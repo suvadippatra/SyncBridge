@@ -250,6 +250,13 @@ class AutoBypassAccessibilityService : AccessibilityService() {
         private var lastDragTimestampMs: Long = 0L
         private const val STALE_DRAG_STROKE_MS = 5_000L
 
+        fun isProtectedSystemInstallerOrPermissionWindow(pkg: String): Boolean {
+            if (pkg.isBlank()) return false
+            val lower = pkg.lowercase()
+            return lower.contains("permissioncontroller") ||
+                lower.contains("packageinstaller")
+        }
+
         private fun resolvePhysicalDisplaySize(service: AccessibilityService): Pair<Float, Float> {
             val wm = service.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             if (wm != null) {
@@ -310,6 +317,10 @@ class AutoBypassAccessibilityService : AccessibilityService() {
         fun executeRemoteInputCommand(jsonString: String): Boolean {
             if (BankingAppPauseGuard.isPaused.value) return false
             val service = activeInstance ?: return false
+            val activePkg = runCatching { service.rootInActiveWindow?.packageName?.toString().orEmpty() }.getOrDefault("")
+            if (isProtectedSystemInstallerOrPermissionWindow(activePkg)) {
+                return false
+            }
             val json = runCatching { JSONObject(jsonString) }.getOrNull() ?: return false
             val type = json.optString("type").lowercase().trim()
             val (screenW, screenH) = resolvePhysicalDisplaySize(service)

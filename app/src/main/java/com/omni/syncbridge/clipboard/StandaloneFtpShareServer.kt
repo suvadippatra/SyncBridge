@@ -36,6 +36,7 @@ data class StandaloneFtpServerState(
     val listenPort: Int = StandaloneFtpShareServer.DEFAULT_FTP_PORT,
     val activeClients: Int = 0,
     val sharedFilesCount: Int = 0,
+    val sessionPin: String = "",
     val statusMessage: String = "FTP Server Standby"
 )
 
@@ -49,7 +50,9 @@ class StandaloneFtpShareServer(
     private val context: Context,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val localIpv4Provider: () -> String? = { null },
-    private val hostedItemsProvider: () -> List<QuickShareHostedItem> = { emptyList() }
+    private val hostedItemsProvider: () -> List<QuickShareHostedItem> = { emptyList() },
+    private val sessionPinProvider: () -> String = { "" },
+    var allowAnonymousUploads: Boolean = true
 ) {
     private val _state = MutableStateFlow(StandaloneFtpServerState())
     val state: StateFlow<StandaloneFtpServerState> = _state.asStateFlow()
@@ -57,6 +60,14 @@ class StandaloneFtpShareServer(
     private var controlServerSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val connectedClientCount = AtomicInteger(0)
+
+    private fun buildFtpDisplayUrl(ip: String, port: Int, pin: String): String {
+        return if (pin.isNotBlank()) {
+            "ftp://syncbridge:$pin@$ip:$port/"
+        } else {
+            "ftp://$ip:$port/"
+        }
+    }
 
     fun startServer(port: Int = DEFAULT_FTP_PORT): Boolean {
         if (_state.value.isRunning && controlServerSocket?.isClosed == false) {
@@ -72,13 +83,20 @@ class StandaloneFtpShareServer(
             val ip = resolveBestLocalIp()
             val sharedDir = resolveSharedRootDirectory()
             val count = countAvailableFiles(sharedDir)
+            val pin = sessionPinProvider().trim()
+            val url = buildFtpDisplayUrl(ip, port, pin)
             _state.value = StandaloneFtpServerState(
                 isRunning = true,
-                ftpUrl = "ftp://$ip:$port/",
+                ftpUrl = url,
                 listenPort = port,
                 activeClients = 0,
                 sharedFilesCount = count,
-                statusMessage = "FTP active on ftp://$ip:$port/ (Anonymous login enabled)"
+                sessionPin = pin,
+                statusMessage = if (pin.isNotBlank()) {
+                    "FTP active on ftp://$ip:$port/ (User: syncbridge · PIN: $pin)"
+                } else {
+                    "FTP active on ftp://$ip:$port/ (Anonymous login enabled)"
+                }
             )
             acceptJob = scope.launch {
                 while (isActive && !server.isClosed) {
@@ -125,11 +143,18 @@ class StandaloneFtpShareServer(
         val ip = resolveBestLocalIp()
         val port = _state.value.listenPort
         val count = countAvailableFiles(resolveSharedRootDirectory())
+        val pin = sessionPinProvider().trim()
+        val url = buildFtpDisplayUrl(ip, port, pin)
         _state.update {
             it.copy(
-                ftpUrl = "ftp://$ip:$port/",
+                ftpUrl = url,
                 sharedFilesCount = count,
-                statusMessage = "FTP active on ftp://$ip:$port/ ($count file(s) ready)"
+                sessionPin = pin,
+                statusMessage = if (pin.isNotBlank()) {
+                    "FTP active on ftp://$ip:$port/ ($count file(s) · PIN: $pin)"
+                } else {
+                    "FTP active on ftp://$ip:$port/ ($count file(s) ready)"
+                }
             )
         }
     }
@@ -183,6 +208,10 @@ class StandaloneFtpShareServer(
         var passiveServer: ServerSocket? = null
 
         try {
+            val remoteIp = socket.inetAddress?.hostAddress.orEmpty()
+            if (!com.omni.syncbridge.network.InternetShareProxyServer.isAuthorizedPeerSubnetIp(remoteIp)) {
+                return
+            }
             socket.soTimeout = 120_000
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
             val writer = PrintWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8), true)
@@ -191,6 +220,10 @@ class StandaloneFtpShareServer(
                 writer.print("$code $text\r\n")
                 writer.flush()
             }
+
+            val expectedPin = sessionPinProvider().trim()
+            var isAuthenticated = expectedPin.isEmpty()
+            var pendingUsername = ""
 
             reply(220, "SyncBridge Standalone FTP Server Ready")
             var currentDir = rootDir
@@ -201,9 +234,41 @@ class StandaloneFtpShareServer(
                 val cmd = parts.firstOrNull()?.uppercase(Locale.US).orEmpty()
                 val arg = parts.getOrNull(1)?.trim().orEmpty()
 
+                if (!isAuthenticated && cmd !in setOf("USER", "PASS", "SYST", "FEAT", "OPTS", "QUIT", "NOOP", "AUTH")) {
+                    reply(530, "Please log in with USER syncbridge and PASS <6-digit-PIN>")
+                    continue
+                }
+
                 when (cmd) {
-                    "USER" -> reply(230, "Anonymous user logged in")
-                    "PASS" -> reply(230, "Login successful")
+                    "USER" -> {
+                        pendingUsername = arg
+                        if (expectedPin.isEmpty()) {
+                            isAuthenticated = true
+                            reply(230, "Anonymous user logged in")
+                        } else if (arg.equals(expectedPin, ignoreCase = true)) {
+                            isAuthenticated = true
+                            reply(230, "PIN login successful")
+                        } else {
+                            reply(331, "User name okay, enter 6-digit Quick Share PIN as password")
+                        }
+                    }
+                    "PASS" -> {
+                        if (expectedPin.isEmpty() ||
+                            java.security.MessageDigest.isEqual(
+                                arg.replace("-", "").trim().toByteArray(Charsets.UTF_8),
+                                expectedPin.toByteArray(Charsets.UTF_8)
+                            ) ||
+                            java.security.MessageDigest.isEqual(
+                                pendingUsername.replace("-", "").trim().toByteArray(Charsets.UTF_8),
+                                expectedPin.toByteArray(Charsets.UTF_8)
+                            )
+                        ) {
+                            isAuthenticated = true
+                            reply(230, "Login successful")
+                        } else {
+                            reply(530, "Invalid Quick Share PIN")
+                        }
+                    }
                     "SYST" -> reply(215, "UNIX Type: L8")
                     "FEAT" -> {
                         writer.print("211-Features:\r\n UTF8\r\n EPSV\r\n PASV\r\n SIZE\r\n211 End\r\n")
@@ -328,28 +393,46 @@ class StandaloneFtpShareServer(
                     }
                     "STOR" -> {
                         val pasv = passiveServer
-                        val safeName = arg.substringAfterLast('/').substringAfterLast('\\')
-                            .replace(Regex("""[^a-zA-Z0-9._\- ]"""), "_")
-                            .ifBlank { "ftp_upload_${System.currentTimeMillis()}.bin" }
-                        if (pasv == null) {
-                            reply(425, "Use PASV or EPSV first")
+                        if (!allowAnonymousUploads) {
+                            runCatching { pasv?.close() }
+                            passiveServer = null
+                            reply(550, "Uploads disabled in read-only FTP mode")
                         } else {
-                            val targetFile = File(currentDir, safeName)
-                            reply(150, "Ready to receive $safeName")
-                            pasv.soTimeout = 20_000
-                            runCatching {
-                                pasv.accept().use { dataSocket ->
-                                    FileOutputStream(targetFile).use { fileOut ->
-                                        dataSocket.getInputStream().copyTo(fileOut, 32 * 1024)
-                                        fileOut.flush()
+                            val safeName = arg.substringAfterLast('/').substringAfterLast('\\')
+                                .replace(Regex("""[^a-zA-Z0-9._\- ]"""), "_")
+                                .trimStart('.')
+                                .ifBlank { "ftp_upload_${System.currentTimeMillis()}.bin" }
+                            if (pasv == null) {
+                                reply(425, "Use PASV or EPSV first")
+                            } else {
+                                val targetFile = File(currentDir, safeName)
+                                reply(150, "Ready to receive $safeName")
+                                pasv.soTimeout = 20_000
+                                runCatching {
+                                    pasv.accept().use { dataSocket ->
+                                        FileOutputStream(targetFile).use { fileOut ->
+                                            val input = dataSocket.getInputStream()
+                                            val buf = ByteArray(32 * 1024)
+                                            var totalBytes = 0L
+                                            while (true) {
+                                                val read = input.read(buf)
+                                                if (read <= 0) break
+                                                totalBytes += read
+                                                if (totalBytes > MAX_FTP_UPLOAD_BYTES) {
+                                                    throw SecurityException("FTP upload exceeded max allowed size")
+                                                }
+                                                fileOut.write(buf, 0, read)
+                                            }
+                                            fileOut.flush()
+                                        }
                                     }
                                 }
+                                runCatching { pasv.close() }
+                                passiveServer = null
+                                refreshStateUrl()
+                                _state.update { it.copy(statusMessage = "FTP received $safeName into Downloads/SyncBridge") }
+                                reply(226, "Upload complete")
                             }
-                            runCatching { pasv.close() }
-                            passiveServer = null
-                            refreshStateUrl()
-                            _state.update { it.copy(statusMessage = "FTP received $safeName into Downloads/SyncBridge") }
-                            reply(226, "Upload complete")
                         }
                     }
                     "QUIT" -> {
@@ -370,6 +453,7 @@ class StandaloneFtpShareServer(
 
     companion object {
         const val DEFAULT_FTP_PORT = 2121
+        const val MAX_FTP_UPLOAD_BYTES = 512L * 1024L * 1024L
 
         /**
          * Launches connectionless Bluetooth OPP file transfer (`com.android.bluetooth`) for one or

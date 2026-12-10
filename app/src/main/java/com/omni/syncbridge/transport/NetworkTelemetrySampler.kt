@@ -18,7 +18,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Single 1-second time-series data point for the Recharts-inspired visual connection dashboard.
+ * Single 1-second time-series data point for the visual connection dashboard.
  */
 data class NetworkTelemetryPoint(
     val index: Int,
@@ -53,7 +53,7 @@ data class NetworkTelemetryDashboardState(
 /**
  * Real-time 1Hz sampler aggregating live WebSocket (`wss://` / `ws://`), TCP/TLS LAN,
  * Wi-Fi Direct, Hotspot, and Bluetooth RFCOMM byte counters and round-trip latency measurements
- * into a 30-sample rolling window for the Recharts visual connection dashboard.
+ * into a 30-sample rolling window for the visual connection dashboard.
  */
 class NetworkTelemetrySampler(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

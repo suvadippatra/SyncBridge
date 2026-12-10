@@ -475,12 +475,8 @@ class DeviceTlsKeystore(
                 val existing = pinnedPeers[expectedPeerId]
                 if (existing != null) {
                     if (!existing.certFingerprintSha256.equals(fp, ignoreCase = true)) {
-                        if (strictPinning) {
-                            keystore.verifyOrPinPeerFingerprint(expectedPeerId, existing.peerName, fp)
-                            throw CertificateException("MITM key mismatch for pinned peer $expectedPeerId")
-                        } else {
-                            keystore.acceptChangedPeerKey(expectedPeerId, existing.peerName, fp)
-                        }
+                        keystore.verifyOrPinPeerFingerprint(expectedPeerId, existing.peerName, fp)
+                        throw CertificateException("MITM key mismatch for pinned peer $expectedPeerId")
                     }
                     return
                 }
@@ -510,13 +506,8 @@ class DeviceTlsKeystore(
             }
 
             if (pinnedByIdentity != null) {
-                if (strictPinning) {
-                    keystore.verifyOrPinPeerFingerprint(pinnedByIdentity.peerId, pinnedByIdentity.peerName, fp)
-                    throw CertificateException("MITM certificate key change detected for ${pinnedByIdentity.peerId}")
-                } else {
-                    keystore.acceptChangedPeerKey(pinnedByIdentity.peerId, pinnedByIdentity.peerName, fp)
-                    return
-                }
+                keystore.verifyOrPinPeerFingerprint(pinnedByIdentity.peerId, pinnedByIdentity.peerName, fp)
+                throw CertificateException("MITM certificate key change detected for ${pinnedByIdentity.peerId}")
             }
 
             if (strictPinning) {

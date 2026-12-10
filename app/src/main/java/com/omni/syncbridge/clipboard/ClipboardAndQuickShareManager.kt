@@ -58,6 +58,9 @@ data class ClipboardAndQuickShareUiState(
     val hostedQuickShareItems: List<QuickShareHostedItem> = emptyList(),
     val incomingQuickShareOffers: List<ControlPacket.QuickShareOfferPacket> = emptyList(),
     val activeQuickShareToken: String? = null,
+    val quickDropPin: String = "",
+    val quickDropAccessKey: String = "",
+    val authenticatedWebDropUrl: String = "",
     val ftpServerState: StandaloneFtpServerState = StandaloneFtpServerState(),
     val statusNote: String = "Ready for Quick Share & Clipboard Sync"
 ) {
@@ -81,9 +84,10 @@ object QuickShareUrlQrGenerator {
 }
 
 /**
- * NectarLink-inspired Android-to-Android Clipboard Sync + SHA-256 Verified Quick File Share.
+ * SyncBridge Android-to-Android Clipboard Sync + SHA-256 Verified Quick File Share.
  * - Loop-guarded two-way clipboard sync (automatically pauses auto-listen when battery is low).
- * - One-step HTTP + QR Quick Share endpoint (`/quick/<token>`) requiring zero Call/SMS permissions.
+ * - One-step HTTP + QR Quick Share endpoint (`/quick/<token>`) with ephemeral 128-bit key,
+ *   6-digit PIN gate, and 30-minute TTL requiring zero Call/SMS permissions.
  */
 class ClipboardAndQuickShareManager(
     private val context: Context,
@@ -100,8 +104,20 @@ class ClipboardAndQuickShareManager(
 ) {
     private val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     private val hostedByToken = ConcurrentHashMap<String, QuickShareHostedItem>()
+    private val secureRandom = java.security.SecureRandom()
 
-    private val _state = MutableStateFlow(ClipboardAndQuickShareUiState())
+    @Volatile
+    private var sessionQuickDropPin: String = generateSixDigitPin()
+
+    @Volatile
+    private var sessionQuickDropKey: String = generateAccessKeyHex()
+
+    private val _state = MutableStateFlow(
+        ClipboardAndQuickShareUiState(
+            quickDropPin = sessionQuickDropPin,
+            quickDropAccessKey = sessionQuickDropKey
+        )
+    )
     val state: StateFlow<ClipboardAndQuickShareUiState> = _state.asStateFlow()
     val uiState: StateFlow<ClipboardAndQuickShareUiState> get() = state
 
@@ -109,10 +125,12 @@ class ClipboardAndQuickShareManager(
         context = context.applicationContext,
         scope = scope,
         localIpv4Provider = { localIpv4Provider() ?: localIpProvider() },
-        hostedItemsProvider = { _state.value.hostedQuickShareItems }
+        hostedItemsProvider = { _state.value.hostedQuickShareItems },
+        sessionPinProvider = { sessionQuickDropPin }
     )
 
     init {
+        refreshAuthenticatedWebDropUrl()
         scope.launch {
             ftpServer.state.collect { ftpSt ->
                 _state.update { current ->
@@ -127,6 +145,46 @@ class ClipboardAndQuickShareManager(
                 }
             }
         }
+    }
+
+    private fun generateSixDigitPin(): String =
+        (100000 + secureRandom.nextInt(900000)).toString()
+
+    private fun generateAccessKeyHex(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun rotateQuickDropCredentials() {
+        sessionQuickDropPin = generateSixDigitPin()
+        sessionQuickDropKey = generateAccessKeyHex()
+        refreshAuthenticatedWebDropUrl()
+        ftpServer.refreshStateUrl()
+    }
+
+    fun validateQuickDropKeyOrPin(candidate: String?): Boolean {
+        val clean = candidate?.trim()?.replace("-", "")?.replace(" ", "").orEmpty()
+        if (clean.isEmpty()) return false
+        val keyBytes = sessionQuickDropKey.toByteArray(Charsets.UTF_8)
+        val pinBytes = sessionQuickDropPin.toByteArray(Charsets.UTF_8)
+        val candBytes = clean.toByteArray(Charsets.UTF_8)
+        return MessageDigest.isEqual(candBytes, keyBytes) ||
+            MessageDigest.isEqual(candBytes, pinBytes)
+    }
+
+    fun refreshAuthenticatedWebDropUrl(): String {
+        val hostIp = (localIpv4Provider() ?: localIpProvider())?.takeIf { it.isNotBlank() } ?: "192.168.49.1"
+        val port = httpPortProvider()
+        val url = "http://$hostIp:$port/drop?key=$sessionQuickDropKey"
+        _state.update {
+            it.copy(
+                quickDropPin = sessionQuickDropPin,
+                quickDropAccessKey = sessionQuickDropKey,
+                authenticatedWebDropUrl = url
+            )
+        }
+        return url
     }
 
     @Volatile
@@ -555,14 +613,19 @@ class ClipboardAndQuickShareManager(
             val hostIp = (localIpv4Provider() ?: localIpProvider())?.takeIf { it.isNotBlank() } ?: "192.168.49.1"
             val port = httpPortProvider()
             val newlyCreated = mutableListOf<QuickShareHostedItem>()
+            val webDropBundleUrl = refreshAuthenticatedWebDropUrl()
 
             uris.forEach { uri ->
                 val meta = resolveUriMetadata(uri)
                 val sha256 = runCatching {
                     context.contentResolver.openInputStream(uri)?.use { computeStreamSha256(it) }
                 }.getOrNull().orEmpty()
-                val token = UUID.randomUUID().toString().replace("-", "").take(12)
-                val downloadUrl = "http://$hostIp:$port/quick/$token"
+                val token = generateAccessKeyHex().take(24)
+                val downloadUrl = if (uris.size > 1) {
+                    webDropBundleUrl
+                } else {
+                    "http://$hostIp:$port/quick/$token?key=$sessionQuickDropKey"
+                }
                 val item = QuickShareHostedItem(
                     shareToken = token,
                     uri = uri,
@@ -583,7 +646,7 @@ class ClipboardAndQuickShareManager(
                             mimeType = item.mimeType,
                             sizeBytes = item.sizeBytes,
                             sha256Hex = item.sha256Hex,
-                            downloadUrl = item.downloadUrl,
+                            downloadUrl = "http://$hostIp:$port/quick/$token?key=$sessionQuickDropKey",
                             sourceDeviceId = localDeviceIdProvider(),
                             sourceDeviceName = localDeviceNameProvider()
                         )
@@ -599,7 +662,10 @@ class ClipboardAndQuickShareManager(
                 current.copy(
                     hostedQuickShareItems = merged,
                     activeQuickShareToken = latestToken ?: current.activeQuickShareToken,
-                    statusNote = "Ready to share ${newlyCreated.size} file(s) · HTTP & FTP ready"
+                    quickDropPin = sessionQuickDropPin,
+                    quickDropAccessKey = sessionQuickDropKey,
+                    authenticatedWebDropUrl = webDropBundleUrl,
+                    statusNote = "Ready to share ${newlyCreated.size} file(s) · PIN $sessionQuickDropPin · 30m TTL"
                 )
             }
             ftpServer.refreshStateUrl()
@@ -631,7 +697,20 @@ class ClipboardAndQuickShareManager(
         onIncomingQuickShareOffer(packet.copy(downloadUrl = resolvedUrl))
     }
 
-    fun resolveQuickShareToken(token: String): QuickShareHostedItem? = hostedByToken[token]
+    fun resolveQuickShareToken(token: String): QuickShareHostedItem? {
+        val item = hostedByToken[token] ?: return null
+        val ageMs = System.currentTimeMillis() - item.createdAtMs
+        if (ageMs > QUICK_SHARE_TOKEN_TTL_MS) {
+            hostedByToken.remove(token)
+            return null
+        }
+        return item
+    }
+
+    fun getHostedQuickShareItems(): List<QuickShareHostedItem> {
+        val now = System.currentTimeMillis()
+        return _state.value.hostedQuickShareItems.filter { now - it.createdAtMs <= QUICK_SHARE_TOKEN_TTL_MS }
+    }
 
     fun selectActiveQuickShareToken(token: String) {
         if (hostedByToken.containsKey(token)) {
@@ -670,6 +749,7 @@ class ClipboardAndQuickShareManager(
     }
 
     companion object {
+        const val QUICK_SHARE_TOKEN_TTL_MS = 30L * 60L * 1000L
         private const val MAX_CLIPBOARD_HISTORY = 15
         private const val MAX_CONCURRENT_FILE_DROPS = 4
         private const val MAX_FILE_DROP_CHUNKS = 2048

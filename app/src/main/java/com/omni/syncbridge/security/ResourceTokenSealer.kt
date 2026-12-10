@@ -53,6 +53,13 @@ object ResourceTokenSealer {
     @Volatile
     private var defaultProcessSecret: ByteArray = XChaCha20Poly1305Engine.generateKey()
 
+    val runtimeFallbackSecretToken: String by lazy {
+        Base64.encodeToString(
+            defaultProcessSecret,
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+    }
+
     fun resolveKey(sessionSecret: String?): ByteArray {
         val material = if (!sessionSecret.isNullOrBlank()) {
             sessionSecret.trim().toByteArray(Charsets.UTF_8)

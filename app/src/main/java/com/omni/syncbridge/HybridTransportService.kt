@@ -78,6 +78,10 @@ class HybridTransportService : Service() {
     private var isInForeground = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action != null && intent.action != ACTION_STOP && !isInForeground) {
+            startForegroundWithType(buildNotification(title = "SyncBridge", statusText = "Standby"))
+            isInForeground = true
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 stopTransportEngine()

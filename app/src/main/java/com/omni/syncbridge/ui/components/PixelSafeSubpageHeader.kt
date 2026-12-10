@@ -34,7 +34,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 /**
- * Google Pixel Material 3 Safe-Area Subpage Top Header.
+ * Material 3 Safe-Area Subpage Top Header.
  *
  * Guarantees:
  * - Safe margins away from status bar, camera cutout, and system caption bars (`WindowInsets.safeDrawing`).

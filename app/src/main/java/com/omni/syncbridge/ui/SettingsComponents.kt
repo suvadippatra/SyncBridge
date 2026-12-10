@@ -274,14 +274,6 @@ fun ConnectionAndRoleCategoryCard(
                 switchTestTag = "allow_hotspot_password_sharing_switch"
             )
 
-            MinimalistSwitchRow(
-                icon = Icons.Default.Shield,
-                title = "Pause Capture in Banking Apps",
-                checked = pauseForBankingAppsEnabled,
-                onCheckedChange = onPauseForBankingAppsChange,
-                switchTestTag = "pause_for_banking_apps_switch"
-            )
-
             if (topologyMode == TopologyMode.HOST || topologyMode == TopologyMode.SIMULTANEOUS) {
                 MinimalistSwitchRow(
                     icon = Icons.Default.GraphicEq,
@@ -909,7 +901,7 @@ fun MinimalistSwitchRow(
 }
 
 /**
- * Google Pixel Settings-style clean single-line category row (Icon + Title).
+ * Material 3 Settings-style clean single-line category row (Icon + Title).
  */
 @Composable
 fun PixelSettingsCategoryRow(
@@ -1132,15 +1124,6 @@ fun ProAdvancedSettingsCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-
-            MinimalistSwitchRow(
-                icon = Icons.Default.Shield,
-                title = "Pause Capture in Banking Apps",
-                checked = pauseForBankingAppsEnabled,
-                onCheckedChange = onPauseForBankingAppsChange,
-                switchTestTag = "pause_for_banking_apps_switch"
-            )
-
             MinimalistSwitchRow(
                 icon = Icons.Default.GraphicEq,
                 title = "Allow Receivers to Start Broadcasts",

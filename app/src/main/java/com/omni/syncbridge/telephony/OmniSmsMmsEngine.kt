@@ -64,7 +64,7 @@ class OmniSmsMmsEngine(
     fun loadThreadMessages(
         threadId: Long,
         limit: Int = 200,
-        sessionSecret: String = "syncbridge-default-resource-secret"
+        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken
     ): List<SmsMessageEntry> {
         if (!hasReadSmsPermission()) return emptyList()
         val sms = querySmsMessages(
@@ -92,7 +92,7 @@ class OmniSmsMmsEngine(
     fun loadThreadsAndMessages(
         maxMessages: Int = 360,
         maxMessagesPerThread: Int = 30,
-        sessionSecret: String = "syncbridge-default-resource-secret",
+        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken,
         resolveContactName: (String) -> String?
     ): Pair<List<SmsThreadSummary>, Map<Long, List<SmsMessageEntry>>> {
         if (!hasReadSmsPermission()) return emptyList<SmsThreadSummary>() to emptyMap()

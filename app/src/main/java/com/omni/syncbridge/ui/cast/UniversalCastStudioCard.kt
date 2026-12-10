@@ -255,18 +255,25 @@ fun UniversalCastStudioCard(
                                     Spacer(Modifier.width(8.dp))
                                     Text("Start Audio Cast", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                                 }
-                            } else if (castState.selectedContentMode == CastContentMode.CAMERA_MIC_CAST && !isSenderActive) {
-                                Button(
-                                    onClick = { onStartCameraMicCast(targetIpInput) },
-                                    shape = RoundedCornerShape(16.dp),
+                            } else if (castState.selectedContentMode == CastContentMode.CAMERA_MIC_CAST) {
+                                com.omni.syncbridge.ui.desktop.SmartWebcamPreviewCard(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(48.dp)
-                                        .testTag("start_camera_mic_cast_button")
-                                ) {
-                                    Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("Start Camera & Mic Cast", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                        .testTag("cast_smart_webcam_preview_card")
+                                )
+                                if (!isSenderActive) {
+                                    Button(
+                                        onClick = { onStartCameraMicCast(targetIpInput) },
+                                        shape = RoundedCornerShape(16.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("start_camera_mic_cast_button")
+                                    ) {
+                                        Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Start Camera & Mic Cast", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                    }
                                 }
                             }
 
@@ -394,6 +401,11 @@ fun UniversalCastStudioCard(
                                         }
                                     }
                                     CastContentMode.CAMERA_MIC_CAST -> {
+                                        com.omni.syncbridge.ui.desktop.SmartWebcamPreviewCard(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("cast_direct_smart_webcam_preview_card")
+                                        )
                                         Button(
                                             onClick = { onStartCameraMicCast(targetIpInput) },
                                             modifier = Modifier

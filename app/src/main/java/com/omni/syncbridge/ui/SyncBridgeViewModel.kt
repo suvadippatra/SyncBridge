@@ -413,6 +413,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
         }
+        refreshSystemStatus()
         viewModelScope.launch {
             combine(
                 BankingAppPauseGuard.isPaused,
@@ -1073,7 +1074,12 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     // Quick Share & Two-Way Clipboard Sync + Per-Device Chat & Media Hub Actions
-    fun openQuickShareSheet() { _uiState.update { it.copy(showQuickShareSheet = true) } }
+    fun openQuickShareSheet() {
+        val router = boundRouter ?: HybridTransportService.activeRouter
+        router?.ensureFileServerStarted() ?: activeFileServer().startServer()
+        activeClipboardQuickShareManager().refreshAuthenticatedWebDropUrl()
+        _uiState.update { it.copy(showQuickShareSheet = true) }
+    }
     fun closeQuickShareSheet() { _uiState.update { it.copy(showQuickShareSheet = false) } }
     fun requestOpenStudioVideoTab() {
         val engine = activeAudioEngine()
@@ -1267,9 +1273,9 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     // Per-Peer Isolated Workspace Actions
-    fun dialNumberForPeer(peerId: String, number: String, simSlotIndex: Int = _uiState.value.preferredOutgoingSimSlot) =
+    fun dialNumberForPeer(peerId: String, number: String, simSlotIndex: Int = -1) =
         workspaceController.dialNumber(peerId, number, simSlotIndex)
-    fun sendSmsForPeer(peerId: String, addr: String, body: String, threadId: Long? = null, simSlotIndex: Int = _uiState.value.preferredOutgoingSimSlot) =
+    fun sendSmsForPeer(peerId: String, addr: String, body: String, threadId: Long? = null, simSlotIndex: Int = -1) =
         workspaceController.sendSms(peerId, addr, body, threadId, simSlotIndex)
     fun selectSmsThreadForPeer(peerId: String, threadId: Long, addr: String? = null) = workspaceController.selectSmsThread(peerId, threadId, addr)
     fun syncContactsForPeer(peerId: String) = workspaceController.requestSync(peerId, DataSyncScope.CONTACTS)
@@ -1315,7 +1321,7 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     // Comms / Dialer / SMS (Fixes Bug C1 & D1: Never dispatch duplicate DIAL or SMS packets!)
-    fun dialNumberWithSim(phoneNumber: String, simSlotIndex: Int) {
+    fun dialNumberWithSim(phoneNumber: String, simSlotIndex: Int = -1) {
         val clean = phoneNumber.trim()
         if (clean.isEmpty()) return
         val workspacePeerId = _uiState.value.selectedWorkspacePeerId
@@ -1325,14 +1331,14 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
             activeTelecomBridge().dialFromCompanion(clean, simSlotIndex = simSlotIndex)
         }
     }
-    fun dialFromCompanion(phoneNumber: String, simSlotIndex: Int = _uiState.value.preferredOutgoingSimSlot) {
+    fun dialFromCompanion(phoneNumber: String, simSlotIndex: Int = -1) {
         dialNumberWithSim(phoneNumber, simSlotIndex)
     }
     fun sendSmsReply(
         recipientAddress: String,
         messageBody: String,
         threadId: Long? = null,
-        simSlotIndex: Int = _uiState.value.preferredOutgoingSimSlot
+        simSlotIndex: Int = -1
     ) {
         val cleanAddr = recipientAddress.trim()
         val cleanBody = messageBody.trim()
@@ -1561,7 +1567,11 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
                     ?: _uiState.value.transportHealth.localIpv4
                     ?: "127.0.0.1"
                 val streamPort = if (peer != null && peer.httpStreamPort > 0) peer.httpStreamPort else activeFileServer().getListeningPort()
-                val streamUrl = activeFileServer().buildStreamUrl(streamHost, streamPort, entry.path)
+                val streamUrl = if (entry.sealedResourceToken.isNotBlank()) {
+                    activeFileServer().buildSealedResourceUrl(streamHost, streamPort, entry.sealedResourceToken)
+                } else {
+                    activeFileServer().buildStreamUrl(streamHost, streamPort, entry.path)
+                }
                 activeAudioEngine().playRemoteHttpStream(streamUrl, entry.name)
             }
         }
@@ -1807,13 +1817,18 @@ class SyncBridgeViewModel(application: Application) : AndroidViewModel(applicati
     fun setDefaultSavedPeer(deviceId: String) { settingsStore.setDefaultPeerId(deviceId); _uiState.update { it.copy(defaultPeerId = deviceId, savedPeers = settingsStore.savedPeers.value) } }
     fun disconnectPeerKeepSaved(deviceId: String) { (boundRouter ?: HybridTransportService.activeRouter)?.disconnectPeerKeepSaved(deviceId) }
     fun refreshSystemStatus() {
-        val caps = PermissionRequirementChecker.buildCapabilityStatusList(getApplication())
-        _uiState.update {
-            it.copy(
-                localNode = readLocalDeviceState(it.backpackScopeMode == BackpackScopeMode.LOCAL),
-                capabilities = caps,
-                isNotificationListenerConnected = PermissionRequirementChecker.isNotificationListenerEnabled(getApplication())
-            )
+        viewModelScope.launch(Dispatchers.Default) {
+            val app = getApplication<Application>()
+            val caps = PermissionRequirementChecker.buildCapabilityStatusList(app)
+            val notifEnabled = PermissionRequirementChecker.isNotificationListenerEnabled(app)
+            val localState = readLocalDeviceState(_uiState.value.backpackScopeMode == BackpackScopeMode.LOCAL)
+            _uiState.update {
+                it.copy(
+                    localNode = localState,
+                    capabilities = caps,
+                    isNotificationListenerConnected = notifEnabled
+                )
+            }
         }
     }
     fun sendHeartbeatPulseAndRefreshStatus() {

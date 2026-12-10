@@ -111,6 +111,8 @@ class RemoteFileAndStreamServer(
     var authorizedPeerIpsProvider: () -> Set<String> = { emptySet() },
     var requireUserApprovalProvider: () -> Boolean = { false },
     var quickShareResolver: (String) -> com.omni.syncbridge.clipboard.QuickShareHostedItem? = { null },
+    var quickDropAuthValidator: (String?) -> Boolean = { true },
+    var stagedQuickShareItemsProvider: () -> List<com.omni.syncbridge.clipboard.QuickShareHostedItem> = { emptyList() },
     var onRequestBtFileList: ((String) -> Boolean)? = null,
     var activityLogger: ((title: String, detail: String, isError: Boolean) -> Unit)? = null
 ) {
@@ -167,6 +169,8 @@ class RemoteFileAndStreamServer(
                     thumbnailEngine = thumbnailEngine,
                     requireUserApprovalProvider = requireUserApprovalProvider,
                     quickShareResolver = quickShareResolver,
+                    quickDropAuthValidator = quickDropAuthValidator,
+                    stagedQuickShareItemsProvider = stagedQuickShareItemsProvider,
                     onIncomingFileSaved = { fileName, mimeType, totalBytes, savedFile, pending ->
                         transferQueue.recordIncomingFile(
                             peerId = "",
@@ -232,9 +236,12 @@ class RemoteFileAndStreamServer(
 
     fun destroy() { stopServer(); scope.cancel() }
     fun setModuleEnabled(enabled: Boolean) {
-        moduleEnabled = true
-        _state.value = _state.value.copy(isModuleEnabled = true)
-        if (enabled) startServer()
+        moduleEnabled = enabled
+        _state.value = _state.value.copy(
+            isModuleEnabled = enabled,
+            statusNote = if (enabled) "HTTP File Server enabled" else "HTTP File Server disabled"
+        )
+        if (enabled) startServer() else stopServer()
     }
     fun getListeningPort(): Int = activePort
 
@@ -840,7 +847,20 @@ class RemoteFileAndStreamServer(
         registeredProxyUris.add(contentUri.toString())
         if (embeddedServer?.isAlive != true) startServer(preferredHostIp)
         val host = preferredHostIp?.takeIf { it.isNotBlank() } ?: _state.value.boundIpAddress?.takeIf { it.isNotBlank() } ?: resolveLocalHighSpeedIpv4() ?: return null
-        return buildProxyUriStreamUrl(host, activePort, contentUri)
+        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: ResourceTokenSealer.runtimeFallbackSecretToken
+        val mime = context.contentResolver.getType(contentUri)
+            ?: guessMimeType(contentUri.lastPathSegment ?: "stream.mp4")
+        val sealedToken = ResourceTokenSealer.sealResource(
+            sessionSecret = secret,
+            kind = ResourceKind.MEDIA_URI,
+            targetPathOrUri = contentUri.toString(),
+            mimeType = mime
+        )
+        return if (sealedToken.isNotBlank()) {
+            buildSealedResourceUrl(host, activePort, sealedToken)
+        } else {
+            buildProxyUriStreamUrl(host, activePort, contentUri)
+        }
     }
 
     fun isProxyUriRegistered(uriString: String): Boolean = registeredProxyUris.contains(uriString)
@@ -873,7 +893,7 @@ class RemoteFileAndStreamServer(
         compactForBluetooth: Boolean = false
     ): RemoteDirectoryListing {
         val root = storageRootProvider().canonicalFile
-        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: "syncbridge-default-resource-secret"
+        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: ResourceTokenSealer.runtimeFallbackSecretToken
         val statRoot = runCatching { StatFs(root.absolutePath) }.getOrNull()
         val rootFree = (statRoot?.availableBytes?.takeIf { it > 0L } ?: root.usableSpace).coerceAtLeast(1024L * 1024L)
         val rootTotal = (statRoot?.totalBytes?.takeIf { it > 0L } ?: root.totalSpace).coerceAtLeast(rootFree)

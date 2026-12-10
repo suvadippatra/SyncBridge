@@ -27,11 +27,20 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -46,6 +55,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.security.SecureRandom
+import java.util.concurrent.Executors
 
 typealias QrPairingManager = WifiDirectQrPairingManager
 
@@ -327,12 +337,30 @@ class WifiDirectQrPairingManager(
             if (wm != null) {
                 runCatching {
                     @Suppress("DEPRECATION")
+                    if (!wm.isWifiEnabled) {
+                        wm.isWifiEnabled = true
+                    }
+                    @Suppress("DEPRECATION")
+                    val quotedSsid = "\"$ssid\""
+                    @Suppress("DEPRECATION")
                     val wifiConfig = android.net.wifi.WifiConfiguration().apply {
-                        SSID = "\"$ssid\""
+                        SSID = quotedSsid
                         preSharedKey = "\"$passphrase\""
                     }
                     @Suppress("DEPRECATION")
-                    val netId = wm.addNetwork(wifiConfig)
+                    var netId = wm.addNetwork(wifiConfig)
+                    if (netId == -1) {
+                        @Suppress("DEPRECATION")
+                        val existingId = wm.configuredNetworks?.firstOrNull {
+                            it.SSID == quotedSsid || it.SSID == ssid
+                        }?.networkId ?: -1
+                        if (existingId != -1) {
+                            wifiConfig.networkId = existingId
+                            @Suppress("DEPRECATION")
+                            val updatedId = wm.updateNetwork(wifiConfig)
+                            netId = if (updatedId != -1) updatedId else existingId
+                        }
+                    }
                     if (netId != -1) {
                         @Suppress("DEPRECATION")
                         wm.disconnect()
@@ -747,6 +775,81 @@ class WifiDirectQrPairingManager(
         }.getOrNull()
     }
 
+    private var cameraXProvider: ProcessCameraProvider? = null
+    private val cameraXExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SyncBridge-CameraX-QrScanner").apply { isDaemon = true }
+    }
+
+    fun bindCameraXPreviewView(
+        lifecycleOwner: LifecycleOwner,
+        previewView: PreviewView,
+        onPayloadScanned: (ControlPacket.QrPairingPayload) -> Unit
+    ) {
+        activeScanCallback = onPayloadScanned
+        _isScanningCamera.value = true
+        _lastScanStatus.value = "Point camera at SyncBridge QR code..."
+        val future = ProcessCameraProvider.getInstance(appContext)
+        future.addListener({
+            runCatching {
+                val provider = future.get()
+                cameraXProvider = provider
+                provider.unbindAll()
+
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                val resolutionSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            android.util.Size(1280, 720),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    )
+                    .build()
+                val analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(resolutionSelector)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also { useCase ->
+                        useCase.setAnalyzer(cameraXExecutor) { imageProxy ->
+                            try {
+                                val yPlane = imageProxy.planes.firstOrNull()
+                                if (yPlane != null) {
+                                    val yBuf = yPlane.buffer
+                                    val yBytes = ByteArray(yBuf.remaining()).also { yBuf.get(it) }
+                                    val decoded = decodeQrPayloadFromLuminance(
+                                        yBytes = yBytes,
+                                        width = imageProxy.width,
+                                        height = imageProxy.height,
+                                        rowStride = yPlane.rowStride
+                                    )
+                                    if (decoded != null) {
+                                        _lastScanStatus.value = "Scanned QR: ${decoded.deviceName}"
+                                        mainHandler.post {
+                                            stopCameraQrScanner()
+                                            onPayloadScanned(decoded)
+                                        }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            } finally {
+                                imageProxy.close()
+                            }
+                        }
+                    }
+
+                val selector = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                }
+                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+            }.onFailure { err ->
+                Log.w(TAG, "CameraX QR bind fallback to Camera2: ${err.message}")
+            }
+        }, ContextCompat.getMainExecutor(appContext))
+    }
+
     fun bindPreviewTextureView(textureView: TextureView) {
         if (activePreviewTextureView === textureView && cameraDevice != null) return
         activePreviewTextureView = textureView
@@ -756,6 +859,7 @@ class WifiDirectQrPairingManager(
 
     fun stopCameraQrScanner() {
         stopCameraResourcesOnly()
+        runCatching { cameraXProvider?.unbindAll() }
         activePreviewTextureView = null
         _previewFrameBitmap.value = null
         _isScanningCamera.value = false

@@ -272,7 +272,7 @@ fun SettingsAndHelpScreen(
         }
     }
 
-    // Tablet / Desktop 2-Pane Master-Detail Layout (Google Pixel Tablet Settings style)
+    // Tablet / Desktop 2-Pane Master-Detail Layout (Adaptive Tablet Settings style)
     if (isExpanded) {
         val tabletDetailPage = if (activeSubPage == PixelSettingsSubPage.MAIN) {
             PixelSettingsSubPage.NETWORK

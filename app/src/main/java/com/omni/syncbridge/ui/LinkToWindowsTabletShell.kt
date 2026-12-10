@@ -76,7 +76,7 @@ import com.omni.syncbridge.ui.components.ResizableSplitPane
 import java.util.Locale
 
 /**
- * Microsoft "Link to Windows" / Phone Link inspired Tablet & Desktop Shell.
+ * Adaptive Split-Pane Tablet & Desktop Shell.
  *
  * - **Left Resizable Sidebar (`ResizableSplitPane`, default 28%, min 21%, max 46%)**:
  *   1. Connected / Default Phone Card (Device name, online dot, Battery %, Temperature, Active Transport badge, SIM slots)
@@ -128,7 +128,7 @@ fun LinkToWindowsTabletShell(
     val hasConnectedHeadphone = uiState.audioAccessoryHub.liveStatesByMac.values.any {
         it.connectionState == com.omni.syncbridge.audioaccessory.AudioAccessoryConnectionState.CONNECTED
     }
-    val canOpenStudio = hasConnectedPhone || hasConnectedHeadphone
+    val canOpenStudio = true
 
     var isLeftSidebarCollapsed by androidx.compose.runtime.saveable.rememberSaveable {
         androidx.compose.runtime.mutableStateOf(false)
@@ -148,7 +148,7 @@ fun LinkToWindowsTabletShell(
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // 1. Phone Link Style Device Status Card
+                // 1. Adaptive Device Status Card
                 LinkToWindowsDeviceHeaderCard(
                     activePeer = activePeer,
                     savedDefaultPeer = savedDefaultPeer,
@@ -299,7 +299,7 @@ fun LinkToWindowsTabletShell(
                     }
                 }
 
-                // 3. Phone Link Quick Toggles (Quick Drop works standalone; peer tools require active phone link)
+                // 3. Quick Toggles (Quick Drop works standalone; peer tools require active peer link)
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -497,7 +497,7 @@ fun LinkToWindowsTabletShell(
 
     val rightWorkspaceComposable: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Horizontal Workspace Bar (Link to Windows style)
+            // Top Horizontal Workspace Bar
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 2.dp,

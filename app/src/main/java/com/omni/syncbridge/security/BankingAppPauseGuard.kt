@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
- * NectarLink-inspired Banking & UPI Protection guard.
+ * SyncBridge Banking & UPI Protection guard.
  *
  * Detects when a sensitive banking, payment, or UPI app enters the foreground window and
  * immediately pauses Accessibility window content inspection plus MediaProjection audio capture

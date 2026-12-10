@@ -81,7 +81,7 @@ class OmniMediaStoreIndexEngine(
     fun listDirectoryWithChildCounts(
         directoryPath: String,
         bucketFilter: MediaBucketFilter = MediaBucketFilter.ALL,
-        sessionSecret: String = "syncbridge-default-resource-secret"
+        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken
     ): List<RemoteFileEntry> {
         if (bucketFilter != MediaBucketFilter.ALL) {
             return queryMediaBucketEntries(
@@ -150,7 +150,7 @@ class OmniMediaStoreIndexEngine(
     @Suppress("DEPRECATION")
     fun queryMediaBucketEntries(
         bucketFilter: MediaBucketFilter,
-        sessionSecret: String = "syncbridge-default-resource-secret",
+        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken,
         limit: Int = 220
     ): List<RemoteFileEntry> {
         val entries = mutableListOf<RemoteFileEntry>()
@@ -279,7 +279,7 @@ class OmniMediaStoreIndexEngine(
     fun queryDirectoryFallbackEntries(
         directoryFile: File,
         rootDir: File,
-        sessionSecret: String = "syncbridge-default-resource-secret",
+        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken,
         compactForBluetooth: Boolean = false,
         limit: Int = 350
     ): List<RemoteFileEntry> {

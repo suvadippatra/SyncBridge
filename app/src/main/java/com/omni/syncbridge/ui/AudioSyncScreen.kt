@@ -299,6 +299,12 @@ fun AudioSyncScreen(
     }
 
     fun startStreamOrPromptGroup(streamType: StudioStreamType) {
+        if (streamType == StudioStreamType.SYSTEM_AUDIO && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val msg = "Android 10+ required for System Audio — use Live Play or Live Mic"
+            localOfflineToast = msg
+            onShowOfflineToast(msg)
+            return
+        }
         // If already capturing this stream, toggle it off
         if (streamType == StudioStreamType.SYSTEM_AUDIO && audioState.isCapturing && !audioState.isLiveMicCapturing) {
             onStopCapture()
@@ -309,7 +315,7 @@ fun AudioSyncScreen(
             return
         }
         // Always ask Open vs Password & Group Name when starting a stream if no group is active yet
-        if (audioState.activeGroupId == null) {
+        if (audioState.activeGroupId == null && peers.isNotEmpty()) {
             pendingStreamAction = streamType
             groupNameDraft = defaultGroupName12Hr()
             usePasswordInDialog = false
@@ -343,11 +349,11 @@ fun AudioSyncScreen(
             peers.isNotEmpty() -> {
                 "${peers.size + 1} Speakers · ${audioState.syncedClockOffsetMs}ms"
             }
-            else -> ""
+            else -> "Standalone & Cast Studio"
         }
     }
 
-    val deckAlpha = if (isOffline) 0.45f else 1f
+    val deckAlpha = 1f
 
     androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useInnerTwoColumns = isExpanded && maxWidth >= 820.dp
@@ -371,26 +377,24 @@ fun AudioSyncScreen(
                             summaryText = statusStripSummary,
                             showSpeakersControl = true,
                             is8dActive = audioState.is8dOrbitEnabled,
-                            onOpenSpeakersSheet = { guardOnline { showSpeakersBottomSheet = true } },
-                            onOpenCastSheet = { guardOnline { showCastBottomSheet = true } },
-                            onOpenTuneSheet = { guardOnline { showTuneBottomSheet = true } }
+                            onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
+                            onOpenCastSheet = { showCastBottomSheet = true },
+                            onOpenTuneSheet = { showTuneBottomSheet = true }
                         )
                     }
                     item {
                         if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
                             StudioTop2x2ActionGrid(
                                 audioState = audioState,
-                                onLivePlayClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) } },
-                                onLiveMicClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) } },
-                                onSystemAudioClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) } },
+                                onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
+                                onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
+                                onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
                                 onCreateGroupClick = {
-                                    guardOnline {
-                                        pendingStreamAction = null
-                                        groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
-                                        usePasswordInDialog = audioState.isGroupPasswordProtected
-                                        passwordDraftInDialog = ""
-                                        showCreateGroupDialog = true
-                                    }
+                                    pendingStreamAction = null
+                                    groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                    usePasswordInDialog = audioState.isGroupPasswordProtected
+                                    passwordDraftInDialog = ""
+                                    showCreateGroupDialog = true
                                 }
                             )
                         } else {
@@ -486,15 +490,15 @@ fun AudioSyncScreen(
                         com.omni.syncbridge.ui.cast.UniversalCastStudioCard(
                             castState = castState,
                             connectedPeers = peers,
-                            onSelectProtocol = { guardOnline { onSelectCastProtocol(it) } },
-                            onSelectContentMode = { guardOnline { onSelectCastContentMode(it) } },
-                            onToggleReceiverMode = { guardOnline { onToggleCastReceiverMode(it) } },
-                            onOpenCastReceiverFullScreen = { guardOnline { onOpenCastReceiverFullScreen() } },
+                            onSelectProtocol = onSelectCastProtocol,
+                            onSelectContentMode = onSelectCastContentMode,
+                            onToggleReceiverMode = onToggleCastReceiverMode,
+                            onOpenCastReceiverFullScreen = onOpenCastReceiverFullScreen,
                             onAttachReceiverSurface = onAttachCastReceiverSurface,
-                            onStartDiscovery = { guardOnline { onStartCastDiscovery() } },
-                            onStartCastSender = { ip, desktop -> guardOnline { onStartCastSender(ip, desktop) } },
-                            onStartAudioCast = { guardOnline { onStartAudioCast() } },
-                            onStartCameraMicCast = { ip -> guardOnline { onStartCameraMicCast(ip) } },
+                            onStartDiscovery = onStartCastDiscovery,
+                            onStartCastSender = onStartCastSender,
+                            onStartAudioCast = onStartAudioCast,
+                            onStartCameraMicCast = onStartCameraMicCast,
                             onStopCastSender = onStopCastSender,
                             onOpenRemoteScreenDialog = onOpenRemoteScreenDialog
                         )
@@ -505,15 +509,15 @@ fun AudioSyncScreen(
                             topologyMode = topologyMode,
                             localSpeakerMonitorEnabled = localSpeakerMonitorEnabled,
                             allowReceiverStudioBroadcast = allowReceiverStudioBroadcast,
-                            onSetLocalSpeakerMonitor = { guardOnline { onSetLocalSpeakerMonitor(it) } },
-                            onSetAudioQualityPreset = { guardOnline { onSetAudioQualityPreset(it) } },
-                            onSetAudioEqPreset = { guardOnline { onSetAudioEqPreset(it) } },
-                            onSetCustomEqBandDb = { idx, db -> guardOnline { onSetCustomEqBandDb(idx, db) } },
-                            onResetCustomEqBands = { guardOnline { onResetCustomEqBands() } },
-                            onSetPlaybackSpeed = { guardOnline { onSetPlaybackSpeed(it) } },
-                            onSetPlaybackPitch = { guardOnline { onSetPlaybackPitch(it) } },
-                            onSetMicGainBoostDb = { guardOnline { onSetMicGainBoostDb(it) } },
-                            onSetAllowReceiverBroadcast = { guardOnline { onSetAllowReceiverBroadcast(it) } },
+                            onSetLocalSpeakerMonitor = onSetLocalSpeakerMonitor,
+                            onSetAudioQualityPreset = onSetAudioQualityPreset,
+                            onSetAudioEqPreset = onSetAudioEqPreset,
+                            onSetCustomEqBandDb = onSetCustomEqBandDb,
+                            onResetCustomEqBands = onResetCustomEqBands,
+                            onSetPlaybackSpeed = onSetPlaybackSpeed,
+                            onSetPlaybackPitch = onSetPlaybackPitch,
+                            onSetMicGainBoostDb = onSetMicGainBoostDb,
+                            onSetAllowReceiverBroadcast = onSetAllowReceiverBroadcast,
                             onRunNtpClockSync = { guardOnline { onRunNtpClockSync() } }
                         )
                     }
@@ -534,9 +538,9 @@ fun AudioSyncScreen(
                         summaryText = statusStripSummary,
                         showSpeakersControl = true,
                         is8dActive = audioState.is8dOrbitEnabled,
-                        onOpenSpeakersSheet = { guardOnline { showSpeakersBottomSheet = true } },
-                        onOpenCastSheet = { guardOnline { showCastBottomSheet = true } },
-                        onOpenTuneSheet = { guardOnline { showTuneBottomSheet = true } }
+                        onOpenSpeakersSheet = { showSpeakersBottomSheet = true },
+                        onOpenCastSheet = { showCastBottomSheet = true },
+                        onOpenTuneSheet = { showTuneBottomSheet = true }
                     )
                 }
 
@@ -549,7 +553,6 @@ fun AudioSyncScreen(
                         statusMsg.contains("incorrect", ignoreCase = true) ||
                         statusMsg.contains("rejected", ignoreCase = true) ||
                         statusMsg.contains("required", ignoreCase = true)
-                    val isBankingPause = audioState.isPausedByBankingGuard
                     item {
                         Card(
                             modifier = Modifier
@@ -557,10 +560,10 @@ fun AudioSyncScreen(
                                 .testTag("audio_status_message_banner"),
                             shape = RoundedCornerShape(18.dp),
                             colors = CardDefaults.cardColors(
-                                containerColor = when {
-                                    isError -> MaterialTheme.colorScheme.errorContainer
-                                    isBankingPause -> MaterialTheme.colorScheme.tertiaryContainer
-                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                containerColor = if (isError) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
                                 }
                             )
                         ) {
@@ -603,17 +606,15 @@ fun AudioSyncScreen(
                     if (hostPermitsReceiverBroadcast || peers.isEmpty()) {
                         StudioTop2x2ActionGrid(
                             audioState = audioState,
-                            onLivePlayClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) } },
-                            onLiveMicClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) } },
-                            onSystemAudioClick = { guardOnline { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) } },
+                            onLivePlayClick = { startStreamOrPromptGroup(StudioStreamType.LOCAL_AUDIO) },
+                            onLiveMicClick = { startStreamOrPromptGroup(StudioStreamType.LIVE_MIC) },
+                            onSystemAudioClick = { startStreamOrPromptGroup(StudioStreamType.SYSTEM_AUDIO) },
                             onCreateGroupClick = {
-                                guardOnline {
-                                    pendingStreamAction = null
-                                    groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
-                                    usePasswordInDialog = audioState.isGroupPasswordProtected
-                                    passwordDraftInDialog = ""
-                                    showCreateGroupDialog = true
-                                }
+                                pendingStreamAction = null
+                                groupNameDraft = audioState.groupName.ifBlank { defaultGroupName12Hr() }
+                                usePasswordInDialog = audioState.isGroupPasswordProtected
+                                passwordDraftInDialog = ""
+                                showCreateGroupDialog = true
                             }
                         )
                     } else {
@@ -1390,17 +1391,15 @@ private fun StudioTop2x2ActionGrid(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (supportsSystemAudio) {
-                StudioGridTile(
-                    title = "System Audio",
-                    icon = Icons.Default.GraphicEq,
-                    isActive = isSystemAudioActive,
-                    onClick = onSystemAudioClick,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("start_capture_button")
-                )
-            }
+            StudioGridTile(
+                title = if (supportsSystemAudio) "System Audio" else "System Audio (10+)",
+                icon = Icons.Default.GraphicEq,
+                isActive = isSystemAudioActive,
+                onClick = onSystemAudioClick,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("start_capture_button")
+            )
             StudioGridTile(
                 title = "Create Group",
                 icon = Icons.Default.AddCircleOutline,

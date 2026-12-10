@@ -66,7 +66,7 @@ enum class RechartsSeriesFilter(val label: String) {
 }
 
 /**
- * Recharts-inspired interactive real-time Network Throughput & Latency Visual Connection Dashboard
+ * Interactive real-time Network Throughput & Latency Visual Connection Dashboard
  * for the active WebSocket (`wss://` / `ws://`) and peer P2P transport session.
  * Features:
  * - CartesianGrid dashed reference lines
@@ -217,7 +217,7 @@ fun RechartsConnectionDashboardCard(
                 )
             }
 
-            // Recharts Interactive Dual-Series Canvas Container
+            // Interactive Dual-Series Canvas Container
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -261,7 +261,7 @@ fun RechartsConnectionDashboardCard(
                         if (w <= 0f || h <= 0f || points.isEmpty()) return@Canvas
 
                         val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
-                        // Recharts CartesianGrid (4 horizontal reference lines + vertical guides)
+                        // CartesianGrid (4 horizontal reference lines + vertical guides)
                         for (row in 0..3) {
                             val y = h * (row / 3f)
                             drawLine(
@@ -354,7 +354,7 @@ fun RechartsConnectionDashboardCard(
                             }
                         }
 
-                        // 3. Recharts Crosshair Cursor on Touch/Hover
+                        // 3. Crosshair Cursor on Touch/Hover
                         if (inspectedIndex in points.indices) {
                             val cursorX = inspectedIndex * stepX
                             drawLine(
@@ -379,7 +379,7 @@ fun RechartsConnectionDashboardCard(
                         }
                     }
 
-                    // Floating Recharts Tooltip Pill when user touches/drags the chart
+                    // Floating Tooltip Pill when user touches/drags the chart
                     if (inspectedIndex in points.indices && activePoint != null) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),

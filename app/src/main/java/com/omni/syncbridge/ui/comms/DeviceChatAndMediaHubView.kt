@@ -36,6 +36,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -79,11 +81,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -339,9 +345,30 @@ fun DeviceChatAndMediaHubView(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var draftText by remember(peerId) { mutableStateOf("") }
+    var selectedMessageId by remember(peerId) { mutableStateOf<String?>(null) }
+
     val items = remember(chatHubState.threadsByPeerId, peerId, chatHubState.activeFilter) {
         chatHubState.itemsForPeer(peerId, chatHubState.activeFilter)
+    }
+    val selectedItem = remember(items, selectedMessageId) {
+        items.firstOrNull { it.messageId == selectedMessageId }
+    }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(items.size) {
+        if (items.isNotEmpty()) {
+            runCatching { listState.animateScrollToItem(items.lastIndex) }
+        }
+    }
+
+    val showJumpToBottom by remember(items.size) {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            items.size > 4 && lastVisible < items.lastIndex - 1
+        }
     }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
@@ -362,22 +389,69 @@ fun DeviceChatAndMediaHubView(
         modifier = modifier
             .fillMaxSize()
             .imePadding()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Filter chips row: All | Text | Media | Docs | Voice
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            items(DeviceChatFilter.entries) { filter ->
-                FilterChip(
-                    selected = chatHubState.activeFilter == filter,
-                    onClick = { onSelectFilter(filter) },
-                    shape = RoundedCornerShape(999.dp),
-                    label = { Text(filter.label) },
-                    modifier = Modifier.testTag("chat_hub_filter_${filter.name.lowercase()}")
-                )
+        // Top strip: Contextual message action bar when a bubble is selected, or filter chips row
+        MessengerContextualActionBar(
+            visible = selectedItem != null,
+            selectedPreviewText = selectedItem?.let {
+                it.textBody.ifBlank { it.fileName.ifBlank { it.kind.label } }
+            }.orEmpty(),
+            onDismissSelection = { selectedMessageId = null },
+            onCopyText = selectedItem?.takeIf { it.textBody.isNotBlank() }?.let { item ->
+                {
+                    onCopyText(item.textBody)
+                    selectedMessageId = null
+                }
+            },
+            onSaveToDownloads = selectedItem?.takeIf { it.kind != DeviceChatItemKind.TEXT && it.localFilePath.isNotBlank() }?.let { item ->
+                {
+                    onSaveToDownloads(item)
+                    selectedMessageId = null
+                }
+            },
+            isSavedToDownloads = selectedItem?.savedToDownloads == true,
+            onOpenFile = selectedItem?.takeIf { it.kind != DeviceChatItemKind.TEXT && it.localFilePath.isNotBlank() }?.let { item ->
+                {
+                    openLocalChatMediaFile(context, item)
+                    selectedMessageId = null
+                }
+            },
+            onForward = selectedItem?.let { item ->
+                {
+                    onRequestForwardItem(item)
+                    selectedMessageId = null
+                }
+            },
+            onDelete = selectedItem?.let { item ->
+                {
+                    onDeleteItem(item.messageId)
+                    selectedMessageId = null
+                }
+            },
+            copyTestTag = selectedItem?.let { "chat_action_copy_${it.messageId}" },
+            saveTestTag = selectedItem?.let { "chat_action_save_${it.messageId}" },
+            openTestTag = selectedItem?.let { "chat_action_open_${it.messageId}" },
+            forwardTestTag = selectedItem?.let { "chat_action_forward_${it.messageId}" },
+            deleteTestTag = selectedItem?.let { "chat_action_delete_${it.messageId}" }
+        )
+
+        AnimatedVisibility(visible = selectedItem == null) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 4.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(DeviceChatFilter.entries) { filter ->
+                    FilterChip(
+                        selected = chatHubState.activeFilter == filter,
+                        onClick = { onSelectFilter(filter) },
+                        shape = RoundedCornerShape(999.dp),
+                        label = { Text(filter.label) },
+                        modifier = Modifier.testTag("chat_hub_filter_${filter.name.lowercase()}")
+                    )
+                }
             }
         }
 
@@ -408,140 +482,154 @@ fun DeviceChatAndMediaHubView(
             }
         }
 
-        if (items.isEmpty()) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                Card(
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                    ),
-                    modifier = Modifier.widthIn(max = 420.dp)
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(24.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.FolderSpecial,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(36.dp)
-                        )
-                        Text(
-                            text = "Direct Chat & Common Media Hub",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = {
-                                    val clip = onReadClipboard()
-                                    if (clip.isNotBlank()) onSendText(clip)
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.testTag("chat_empty_paste_send_button")
-                            ) {
-                                Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Paste & Send")
-                            }
-                            OutlinedButton(
-                                onClick = { filePickerLauncher.launch("*/*") },
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.testTag("chat_empty_attach_button")
-                            ) {
-                                Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Share Media")
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(vertical = 6.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .testTag("device_chat_timeline_list")
-            ) {
-                items(items, key = { it.messageId }) { item ->
-                    DeviceChatBubbleCard(
-                        item = item,
-                        isPlayingAudio = chatHubState.playingMessageId == item.messageId,
-                        onCopyText = { onCopyText(item.textBody) },
-                        onTogglePlayAudio = { onTogglePlayVoiceOrAudio(item) },
-                        onSaveToDownloads = { onSaveToDownloads(item) },
-                        onForward = { onRequestForwardItem(item) },
-                        onOpenFile = { openLocalChatMediaFile(context, item) },
-                        onDelete = { onDeleteItem(item.messageId) }
-                    )
-                }
-            }
-        }
-
-        // Voice recording active bar
-        AnimatedVisibility(visible = chatHubState.isRecordingVoice) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                ) {
-                    val sec = (chatHubState.recordingElapsedMs / 1000L).toInt()
-                    Text(
-                        text = String.format(Locale.US, "Recording voice note · %02d:%02d", sec / 60, sec % 60),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { onStopVoiceRecording(false) },
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text("Cancel")
-                        }
-                        Button(
-                            onClick = { onStopVoiceRecording(true) },
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.testTag("chat_send_voice_note_button")
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Send Voice")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bottom Composer Row
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth()
+        // Main Chat Wallpaper Canvas + Message Timeline
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            MessengerWallpaperCanvas(modifier = Modifier.fillMaxSize())
+
+            if (items.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp)
+                ) {
+                    Card(
+                        shape = RoundedCornerShape(24.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.94f)
+                        ),
+                        modifier = Modifier.widthIn(max = 420.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(24.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.FolderSpecial,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(36.dp)
+                            )
+                            Text(
+                                text = "Direct Chat & Common Media Hub",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        val clip = onReadClipboard()
+                                        if (clip.isNotBlank()) onSendText(clip)
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.testTag("chat_empty_paste_send_button")
+                                ) {
+                                    Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Paste & Send")
+                                }
+                                OutlinedButton(
+                                    onClick = { filePickerLauncher.launch("*/*") },
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.testTag("chat_empty_attach_button")
+                                ) {
+                                    Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share Media")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("device_chat_timeline_list")
+                ) {
+                    itemsIndexed(items, key = { _, item -> item.messageId }) { index, item ->
+                        val prevItem = items.getOrNull(index - 1)
+                        val showDateDivider = prevItem == null || !isSameCalendarDay(prevItem.timestampMs, item.timestampMs)
+                        val isFirstInSenderGroup = showDateDivider || prevItem.isOutgoing != item.isOutgoing
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem()
+                        ) {
+                            if (showDateDivider) {
+                                MessengerDateDividerPill(
+                                    label = formatMessengerDateHeader(item.timestampMs)
+                                )
+                            } else if (isFirstInSenderGroup) {
+                                Spacer(Modifier.height(4.dp))
+                            }
+
+                            DeviceChatBubbleCard(
+                                item = item,
+                                hasTail = isFirstInSenderGroup,
+                                isSelected = selectedMessageId == item.messageId,
+                                isPlayingAudio = chatHubState.playingMessageId == item.messageId,
+                                onToggleSelect = {
+                                    selectedMessageId = if (selectedMessageId == item.messageId) null else item.messageId
+                                },
+                                onTogglePlayAudio = { onTogglePlayVoiceOrAudio(item) },
+                                onOpenFile = { openLocalChatMediaFile(context, item) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            MessengerJumpToBottomFab(
+                visible = showJumpToBottom,
+                onClick = {
+                    coroutineScope.launch {
+                        if (items.isNotEmpty()) {
+                            runCatching { listState.animateScrollToItem(items.lastIndex) }
+                        }
+                    }
+                },
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-            ) {
+                    .align(Alignment.BottomEnd)
+                    .padding(14.dp)
+            )
+        }
+
+        // Animated Pulsing Voice Recording Banner
+        MessengerVoiceRecordingBanner(
+            visible = chatHubState.isRecordingVoice,
+            recordingElapsedMs = chatHubState.recordingElapsedMs,
+            onCancel = { onStopVoiceRecording(false) },
+            onStopAndSend = { onStopVoiceRecording(true) }
+        )
+
+        // Compact Rounded-Pill Messenger Composer Bar with Morphing Mic <-> Send Primary FAB
+        MessengerComposerBar(
+            value = draftText,
+            onValueChange = { draftText = it },
+            placeholderText = "Message $peerDisplayName...",
+            inputTestTag = "chat_composer_input",
+            sendButtonTestTag = "chat_composer_send_button",
+            micButtonTestTag = "chat_composer_mic_button",
+            supportsVoiceMicWhenEmpty = false,
+            onSend = {
+                val clean = draftText.trim()
+                if (clean.isNotBlank()) {
+                    onSendText(clean)
+                    draftText = ""
+                }
+            },
+            leadingInlineActions = {
                 IconButton(
                     onClick = {
                         val clip = onReadClipboard()
@@ -553,31 +641,28 @@ fun DeviceChatAndMediaHubView(
                         .minimumInteractiveComponentSize()
                         .testTag("chat_composer_paste_button")
                 ) {
-                    Icon(Icons.Default.ContentPaste, contentDescription = "Paste Clipboard")
+                    Icon(
+                        imageVector = Icons.Default.ContentPaste,
+                        contentDescription = "Paste Clipboard",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-
+            },
+            trailingInlineActions = {
                 IconButton(
                     onClick = { filePickerLauncher.launch("*/*") },
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("chat_composer_attach_button")
                 ) {
-                    Icon(Icons.Default.AttachFile, contentDescription = "Attach Media or File")
+                    Icon(
+                        imageVector = Icons.Default.AttachFile,
+                        contentDescription = "Attach Media or File",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-
-                OutlinedTextField(
-                    value = draftText,
-                    onValueChange = { draftText = it },
-                    placeholder = { Text("Paste text or message $peerDisplayName...") },
-                    maxLines = 4,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("chat_composer_input")
-                )
-
                 if (draftText.isBlank()) {
-                    FilledTonalIconButton(
+                    IconButton(
                         onClick = {
                             val hasMic = ContextCompat.checkSelfPermission(
                                 context,
@@ -593,71 +678,76 @@ fun DeviceChatAndMediaHubView(
                             .minimumInteractiveComponentSize()
                             .testTag("chat_composer_mic_button")
                     ) {
-                        Icon(Icons.Default.Mic, contentDescription = "Record Voice Message")
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = "Record Voice Message",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
-
-                FilledIconButton(
-                    onClick = {
-                        val clean = draftText.trim()
-                        if (clean.isNotBlank()) {
-                            onSendText(clean)
-                            draftText = ""
-                        }
-                    },
-                    enabled = draftText.isNotBlank(),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("chat_composer_send_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send Message")
-                }
             }
-        }
+        )
     }
 }
 
 @Composable
 private fun DeviceChatBubbleCard(
     item: DeviceChatItem,
+    hasTail: Boolean,
+    isSelected: Boolean,
     isPlayingAudio: Boolean,
-    onCopyText: () -> Unit,
+    onToggleSelect: () -> Unit,
     onTogglePlayAudio: () -> Unit,
-    onSaveToDownloads: () -> Unit,
-    onForward: () -> Unit,
-    onOpenFile: () -> Unit,
-    onDelete: () -> Unit
+    onOpenFile: () -> Unit
 ) {
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-    val alignment = if (item.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
-    val containerColor = if (item.isOutgoing) {
-        MaterialTheme.colorScheme.primaryContainer
+    val contentColor = if (item.isOutgoing) {
+        MaterialTheme.colorScheme.onPrimaryContainer
     } else {
-        MaterialTheme.colorScheme.surfaceContainerHigh
+        MaterialTheme.colorScheme.onSurface
     }
-    val shape = if (item.isOutgoing) {
-        RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp)
+    val secondaryColor = if (item.isOutgoing) {
+        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
     } else {
-        RoundedCornerShape(22.dp, 22.dp, 22.dp, 6.dp)
+        MaterialTheme.colorScheme.onSurfaceVariant
     }
 
-    Box(
-        contentAlignment = alignment,
-        modifier = Modifier.fillMaxWidth()
+    val tickState = remember(item.status, item.savedToDownloads) {
+        when (item.status) {
+            DeviceChatDeliveryStatus.QUEUED_OFFLINE,
+            DeviceChatDeliveryStatus.SENDING,
+            DeviceChatDeliveryStatus.DOWNLOADING -> MessengerTickState.QUEUED_OR_SENDING
+            DeviceChatDeliveryStatus.READY -> if (item.savedToDownloads) {
+                MessengerTickState.READ_OR_SYNCED
+            } else {
+                MessengerTickState.DELIVERED
+            }
+            DeviceChatDeliveryStatus.FAILED -> MessengerTickState.FAILED
+        }
+    }
+
+    AnimatedMessengerBubbleContainer(
+        isOutgoing = item.isOutgoing,
+        hasTail = hasTail,
+        isSelected = isSelected,
+        onClick = onToggleSelect,
+        onLongClick = onToggleSelect,
+        testTag = "chat_bubble_${item.messageId}"
     ) {
-        Surface(
-            shape = shape,
-            color = containerColor,
-            tonalElevation = 1.dp,
-            modifier = Modifier
-                .widthIn(max = 360.dp)
-                .testTag("chat_bubble_${item.messageId}")
+        Column(
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(14.dp)
-            ) {
-                if (item.forwardedFromDeviceName.isNotBlank()) {
+            if (item.forwardedFromDeviceName.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Forward,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(13.dp)
+                    )
                     Text(
                         text = "Forwarded from ${item.forwardedFromDeviceName}",
                         style = MaterialTheme.typography.labelSmall,
@@ -665,159 +755,136 @@ private fun DeviceChatBubbleCard(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
+            }
 
-                when (item.kind) {
-                    DeviceChatItemKind.TEXT -> {
-                        Text(
-                            text = item.textBody,
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                    }
-                    DeviceChatItemKind.IMAGE -> {
-                        val previewBitmap by produceState<ImageBitmap?>(
-                            initialValue = item.localFilePath.takeIf { it.isNotBlank() }?.let { ChatPreviewBitmapCache.get(it) },
-                            key1 = item.localFilePath,
-                            key2 = item.status
-                        ) {
-                            val path = item.localFilePath
-                            if (path.isBlank()) {
-                                value = null
-                                return@produceState
-                            }
-                            ChatPreviewBitmapCache.get(path)?.let {
-                                value = it
-                                return@produceState
-                            }
-                            value = withContext(Dispatchers.IO) {
-                                ChatPreviewBitmapCache.decodeSemaphore.withPermit {
-                                    ChatPreviewBitmapCache.decodeDownsampled(path)
-                                }
-                            }
-                        }
-                        val bmp = previewBitmap
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp,
-                                contentDescription = item.fileName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 120.dp, max = 210.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable { onOpenFile() }
-                            )
-                        } else {
-                            MediaFileHeaderRow(icon = Icons.Default.Image, item = item, onClick = onOpenFile)
-                        }
-                        if (item.textBody.isNotBlank()) {
-                            Text(item.textBody, style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                    DeviceChatItemKind.VOICE -> {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.padding(10.dp)
-                            ) {
-                                FilledTonalIconButton(
-                                    onClick = onTogglePlayAudio,
-                                    modifier = Modifier.size(38.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isPlayingAudio) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = if (isPlayingAudio) "Pause Voice" else "Play Voice"
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = item.fileName.ifBlank { "Voice Note" },
-                                        style = MaterialTheme.typography.labelLarge,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val durSec = (item.voiceDurationMs / 1000L).coerceAtLeast(1L)
-                                    Text(
-                                        text = "${durSec}s · ${RemoteFileAndStreamServer.formatSizeMb(item.fileSizeBytes)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    DeviceChatItemKind.VIDEO -> {
-                        MediaFileHeaderRow(icon = Icons.Default.Videocam, item = item, onClick = onOpenFile)
-                    }
-                    DeviceChatItemKind.DOCUMENT -> {
-                        MediaFileHeaderRow(icon = Icons.Default.Description, item = item, onClick = onOpenFile)
-                    }
-                }
-
-                if (item.status == DeviceChatDeliveryStatus.SENDING || item.status == DeviceChatDeliveryStatus.DOWNLOADING) {
-                    LinearProgressIndicator(
-                        progress = { item.progressFraction.coerceIn(0.05f, 1f) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                // Metadata + Action Row (Copy / Save to Downloads / Forward / Open / Delete)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+            when (item.kind) {
+                DeviceChatItemKind.TEXT -> {
                     Text(
-                        text = "${timeFmt.format(Date(item.timestampMs))} · ${item.status.label}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = item.textBody,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = contentColor
                     )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        if (item.textBody.isNotBlank()) {
-                            IconButton(
-                                onClick = onCopyText,
-                                modifier = Modifier.size(32.dp).testTag("chat_action_copy_${item.messageId}")
-                            ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(16.dp))
+                }
+                DeviceChatItemKind.IMAGE -> {
+                    val previewBitmap by produceState<ImageBitmap?>(
+                        initialValue = item.localFilePath.takeIf { it.isNotBlank() }?.let { ChatPreviewBitmapCache.get(it) },
+                        key1 = item.localFilePath,
+                        key2 = item.status
+                    ) {
+                        val path = item.localFilePath
+                        if (path.isBlank()) {
+                            value = null
+                            return@produceState
+                        }
+                        ChatPreviewBitmapCache.get(path)?.let {
+                            value = it
+                            return@produceState
+                        }
+                        value = withContext(Dispatchers.IO) {
+                            ChatPreviewBitmapCache.decodeSemaphore.withPermit {
+                                ChatPreviewBitmapCache.decodeDownsampled(path)
                             }
                         }
-                        if (item.kind != DeviceChatItemKind.TEXT && item.localFilePath.isNotBlank()) {
-                            IconButton(
-                                onClick = onSaveToDownloads,
-                                modifier = Modifier.size(32.dp).testTag("chat_action_save_${item.messageId}")
+                    }
+                    val bmp = previewBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = item.fileName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 120.dp, max = 210.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onOpenFile() }
+                        )
+                    } else {
+                        MediaFileHeaderRow(icon = Icons.Default.Image, item = item, onClick = onOpenFile)
+                    }
+                    if (item.textBody.isNotBlank()) {
+                        Text(item.textBody, style = MaterialTheme.typography.bodyMedium, color = contentColor)
+                    }
+                }
+                DeviceChatItemKind.VOICE -> {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(8.dp)
+                        ) {
+                            FilledTonalIconButton(
+                                onClick = onTogglePlayAudio,
+                                modifier = Modifier.size(38.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (item.savedToDownloads) Icons.Default.Check else Icons.Default.Download,
-                                    contentDescription = "Save to Downloads",
-                                    modifier = Modifier.size(16.dp)
+                                    imageVector = if (isPlayingAudio) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (isPlayingAudio) "Pause Voice" else "Play Voice"
                                 )
                             }
-                            IconButton(
-                                onClick = onOpenFile,
-                                modifier = Modifier.size(32.dp).testTag("chat_action_open_${item.messageId}")
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open File", modifier = Modifier.size(16.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.fileName.ifBlank { "Voice Note" },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val durSec = (item.voiceDurationMs / 1000L).coerceAtLeast(1L)
+                                Text(
+                                    text = "${durSec}s · ${RemoteFileAndStreamServer.formatSizeMb(item.fileSizeBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                        }
-                        IconButton(
-                            onClick = onForward,
-                            modifier = Modifier.size(32.dp).testTag("chat_action_forward_${item.messageId}")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Forward, contentDescription = "Forward to Another Device", modifier = Modifier.size(16.dp))
-                        }
-                        IconButton(
-                            onClick = onDelete,
-                            modifier = Modifier.size(32.dp).testTag("chat_action_delete_${item.messageId}")
-                        ) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", modifier = Modifier.size(16.dp))
                         }
                     }
                 }
+                DeviceChatItemKind.VIDEO -> {
+                    MediaFileHeaderRow(icon = Icons.Default.Videocam, item = item, onClick = onOpenFile)
+                }
+                DeviceChatItemKind.DOCUMENT -> {
+                    MediaFileHeaderRow(icon = Icons.Default.Description, item = item, onClick = onOpenFile)
+                }
+            }
+
+            AnimatedVisibility(
+                visible = item.status == DeviceChatDeliveryStatus.SENDING || item.status == DeviceChatDeliveryStatus.DOWNLOADING
+            ) {
+                LinearProgressIndicator(
+                    progress = { item.progressFraction.coerceIn(0.05f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            // Compact inline bottom-right timestamp + animated status ticks
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.align(Alignment.End)
+            ) {
+                if (item.status == DeviceChatDeliveryStatus.QUEUED_OFFLINE || item.status == DeviceChatDeliveryStatus.FAILED) {
+                    Text(
+                        text = item.status.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (item.status == DeviceChatDeliveryStatus.FAILED) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            secondaryColor
+                        }
+                    )
+                }
+                Text(
+                    text = timeFmt.format(Date(item.timestampMs)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = secondaryColor
+                )
+                MessengerDeliveryStatusTicks(
+                    state = tickState,
+                    isOutgoing = item.isOutgoing
+                )
             }
         }
     }

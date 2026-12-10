@@ -274,8 +274,9 @@ class TransportRouter(
                     }
                     connectBtDevice(beacon.macAddress, l2capPsmOverride = effectivePsm)
                 } else {
-                    // Android 8/9 Host has no L2CAP CoC — keep waiting for Classic Bluetooth
-                    // ACTION_FOUND (onClassicPeerDiscovered) so we dial its real Classic BR/EDR MAC.
+                    // Android 8/9 Host has no L2CAP CoC — proactively kick off Classic Bluetooth
+                    // inquiry (ACTION_FOUND) so we resolve and dial its real Classic BR/EDR MAC immediately.
+                    bluetoothTransport.startDiscoveryScan()
                     refreshHealthInternal("Found ${beacon.deviceName} — resolving Classic Bluetooth address...")
                 }
             }
@@ -355,6 +356,9 @@ class TransportRouter(
         localDeviceNameProvider = { localDeviceName },
         preferredNetworkProvider = { host ->
             if (host.startsWith("192.168.49.")) qrPairingManager.activeWifiDirectNetwork else null
+        },
+        isPeerPinnedProvider = { peerId ->
+            deviceTlsKeystore.state.value.pinnedPeers.containsKey(peerId)
         }
     )
 
@@ -597,6 +601,7 @@ class TransportRouter(
             onSendPacket = { pkt ->
                 val candidatePeerId = personalDataSyncManager.state.value.activePeerId.takeIf { it.isNotBlank() }
                 val liveTargetPeerId = candidatePeerId?.takeIf { peerMap.containsKey(it) }
+                    ?: candidatePeerId
                 sendPacket(pkt, targetDeviceId = liveTargetPeerId)
             }
         )
@@ -661,6 +666,8 @@ class TransportRouter(
             requireUserApprovalProvider = { settingsStore.requireFileAcceptConfirmation.value }
         ).apply {
             quickShareResolver = { token -> clipboardAndQuickShareManager.resolveQuickShareToken(token) }
+            quickDropAuthValidator = { candidate -> clipboardAndQuickShareManager.validateQuickDropKeyOrPin(candidate) }
+            stagedQuickShareItemsProvider = { clipboardAndQuickShareManager.getHostedQuickShareItems() }
             onRequestBtFileList = { path ->
                 sendPacket(ControlPacket.BtFileListPacket(requestPath = path), preferLowPowerBt = true)
             }
@@ -1499,11 +1506,10 @@ class TransportRouter(
     }
 
     fun prepareBluetoothQrHost() {
-        settingsStore.setConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
-        if (lanTransport.connectedPeerIds().isEmpty()) {
-            lanTransport.stop()
-        }
         val effectiveRole = if (_health.value.isHubRole) TopologyMode.HOST else TopologyMode.RECEIVER
+        if (!lanTransport.isRunning) {
+            lanTransport.start(_health.value.isHubRole, effectiveRole)
+        }
         bluetoothTransport.start()
         bluetoothTransport.stopDiscoveryScan()
         bleRoleBeaconManager.startAdvertisingRole(
@@ -1588,9 +1594,8 @@ class TransportRouter(
         }
 
         if (payload.qrTransportMode == QrTransportMode.BLUETOOTH) {
-            settingsStore.setConnectionPriority(ConnectionPriority.BLUETOOTH_LOW_POWER)
-            if (lanTransport.connectedPeerIds().isEmpty()) {
-                lanTransport.stop()
+            if (!lanTransport.isRunning) {
+                lanTransport.start(_health.value.isHubRole, settingsStore.topologyMode.value)
             }
             bluetoothTransport.start()
             if (effectiveBtMac.isNotBlank()) {

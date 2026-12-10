@@ -128,10 +128,20 @@ fun QuickShareAndClipboardSheet(
 
     val hasSelectedFiles = state.hostedQuickShareItems.isNotEmpty()
 
+    val resolvedWebDropUrl = remember(state.authenticatedWebDropUrl, webDropUrl, state.quickDropAccessKey) {
+        when {
+            state.authenticatedWebDropUrl.isNotBlank() -> state.authenticatedWebDropUrl
+            !webDropUrl.isNullOrBlank() && state.quickDropAccessKey.isNotBlank() && !webDropUrl.contains("key=") ->
+                "$webDropUrl?key=${state.quickDropAccessKey}"
+            !webDropUrl.isNullOrBlank() -> webDropUrl
+            else -> ""
+        }
+    }
+
     val activeQrUrl = remember(
         hasSelectedFiles,
         state.activeShareUrl,
-        webDropUrl,
+        resolvedWebDropUrl,
         state.ftpServerState.isRunning,
         state.ftpServerState.ftpUrl,
         showFtpQrInsteadOfHttp
@@ -141,10 +151,12 @@ fun QuickShareAndClipboardSheet(
                 state.ftpServerState.ftpUrl
             hasSelectedFiles && state.activeShareUrl.isNotBlank() ->
                 state.activeShareUrl
-            hasSelectedFiles && !webDropUrl.isNullOrBlank() ->
-                webDropUrl
+            hasSelectedFiles && resolvedWebDropUrl.isNotBlank() ->
+                resolvedWebDropUrl
             state.ftpServerState.isRunning && state.ftpServerState.ftpUrl.isNotBlank() ->
                 state.ftpServerState.ftpUrl
+            resolvedWebDropUrl.isNotBlank() ->
+                resolvedWebDropUrl
             else -> ""
         }
     }
@@ -477,15 +489,30 @@ fun QuickShareAndClipboardSheet(
                                                     modifier = Modifier.size(15.dp)
                                                 )
                                                 Text(
-                                                    text = if (activeQrUrl.startsWith("ftp://")) {
-                                                        "FTP Endpoint"
-                                                    } else {
-                                                        "Web Direct Download"
+                                                    text = when {
+                                                        activeQrUrl.startsWith("ftp://") -> "FTP Endpoint"
+                                                        hasSelectedFiles -> "Web Direct Download"
+                                                        else -> "Web Drop Portal"
                                                     },
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.Bold,
                                                     color = MaterialTheme.colorScheme.primary
                                                 )
+                                                if (state.quickDropPin.isNotBlank()) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = MaterialTheme.colorScheme.secondaryContainer
+                                                    ) {
+                                                        Text(
+                                                            text = "PIN ${state.quickDropPin}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
                                             Text(
                                                 text = activeQrUrl,

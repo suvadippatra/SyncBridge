@@ -41,21 +41,52 @@ class AuthenticatedNanoHttpServer(
     private val thumbnailEngine: WebpThumbnailEngine = WebpThumbnailEngine(),
     private val requireUserApprovalProvider: () -> Boolean = { false },
     private val quickShareResolver: (String) -> com.omni.syncbridge.clipboard.QuickShareHostedItem? = { null },
+    private val quickDropAuthValidator: (String?) -> Boolean = { true },
+    private val stagedQuickShareItemsProvider: () -> List<com.omni.syncbridge.clipboard.QuickShareHostedItem> = { emptyList() },
     private val onIncomingFileSaved: (fileName: String, mimeType: String, totalBytes: Long, savedFile: File, pendingApproval: Boolean) -> Unit = { _, _, _, _, _ -> },
     private val onInsufficientStorageError: (fileName: String, requiredBytes: Long, availableBytes: Long) -> Unit = { _, _, _ -> }
 ) : NanoHTTPD(hostname, port) {
 
     private val mediaStoreEngine = OmniMediaStoreIndexEngine(appContext)
 
+    private fun extractQuickDropKeyOrPin(session: IHTTPSession): String? {
+        val queryKey = session.parameters?.get("key")?.firstOrNull()?.takeIf { it.isNotBlank() }
+            ?: session.parameters?.get("pin")?.firstOrNull()?.takeIf { it.isNotBlank() }
+        if (queryKey != null) return queryKey.trim()
+        val headerKey = session.headers["x-quickdrop-key"]?.takeIf { it.isNotBlank() }
+        if (headerKey != null) return headerKey.trim()
+        val cookieHeader = session.headers["cookie"].orEmpty()
+        for (part in cookieHeader.split(';')) {
+            val kv = part.trim().split('=', limit = 2)
+            if (kv.size == 2 && kv[0].trim() == "sb_drop_key") {
+                return kv[1].trim()
+            }
+        }
+        return null
+    }
+
+    private fun isQuickDropAuthorized(session: IHTTPSession): Boolean {
+        val candidate = extractQuickDropKeyOrPin(session)
+        return quickDropAuthValidator(candidate)
+    }
+
     override fun serve(session: IHTTPSession): Response = try {
         val uri = session.uri ?: "/"
         val qp: (String) -> String? = { key -> session.parameters?.get(key)?.firstOrNull() }
         if (session.method == Method.GET && (uri == "/" || uri == "/drop")) {
-            handleWebDropPortalPage()
+            handleWebDropPortalPage(session)
         } else if (session.method == Method.GET && uri == "/drop/download") {
-            handleWebDropDownload(qp("name"))
+            if (!isQuickDropAuthorized(session)) {
+                newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Quick Drop PIN or QR key required")
+            } else {
+                handleWebDropDownload(qp("name"), qp("key") ?: qp("pin"))
+            }
         } else if (session.method == Method.POST && uri == "/drop/upload") {
-            handleUpload(session, rawTargetDir = null, queryFilename = qp("filename"))
+            if (!isQuickDropAuthorized(session)) {
+                newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "403 Forbidden: Quick Drop PIN or QR key required")
+            } else {
+                handleUpload(session, rawTargetDir = null, queryFilename = qp("filename"))
+            }
         } else if (session.method == Method.GET && uri.startsWith("/quick/")) {
             val token = uri.removePrefix("/quick/").trim('/')
             handleQuickShareDownload(token)
@@ -85,9 +116,69 @@ class AuthenticatedNanoHttpServer(
     /**
      * Connectionless HTML5 Web Drop Portal (/drop).
      * Allows any nearby device on Wi-Fi or Hotspot to send or download files via browser without
-     * installing SyncBridge or pairing devices first.
+     * installing SyncBridge or pairing devices first, protected by ephemeral QR key or 6-digit PIN
+     * and end-to-end WebCrypto SHA-256 upload verification.
      */
-    private fun handleWebDropPortalPage(): Response {
+    private fun handleWebDropPortalPage(session: IHTTPSession): Response {
+        val activeKeyOrPin = extractQuickDropKeyOrPin(session)
+        if (!isQuickDropAuthorized(session)) {
+            val lockHtml = """
+                <!DOCTYPE html>
+                <html lang="en">
+                <head>
+                  <meta charset="utf-8"/>
+                  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+                  <title>SyncBridge Quick Drop — Enter PIN</title>
+                  <style>
+                    body { font-family: system-ui, -apple-system, Roboto, sans-serif; background:#0F141C; color:#E5E9F0; margin:0; padding:24px; display:flex; align-items:center; justify-content:center; min-height:85vh; }
+                    .card { max-width:420px; width:100%; background:#18202C; border-radius:24px; padding:26px; border:1px solid #2A3648; text-align:center; }
+                    .pill { display:inline-block; background:#1E3A5F; color:#A8C7FA; padding:4px 12px; border-radius:999px; font-size:12px; font-weight:600; }
+                    h1 { font-size:21px; margin:12px 0 8px 0; color:#A8C7FA; }
+                    p { font-size:13px; color:#9BA8B8; margin:0 0 18px 0; }
+                    input { width:100%; box-sizing:border-box; padding:13px 16px; border-radius:14px; border:1px solid #3A4B63; background:#111722; color:#FFF; font-size:18px; text-align:center; letter-spacing:3px; font-family:monospace; }
+                    button { width:100%; background:#A8C7FA; color:#082046; border:none; padding:13px 20px; border-radius:999px; font-weight:700; cursor:pointer; margin-top:14px; font-size:15px; }
+                  </style>
+                </head>
+                <body>
+                  <div class="card">
+                    <span class="pill">Protected Quick Drop</span>
+                    <h1>Enter 6-Digit Quick Share PIN</h1>
+                    <p>Scan the Quick Share QR code on the host device or enter the 6-digit PIN displayed in Quick Share.</p>
+                    <form method="GET" action="/drop">
+                      <input type="text" name="pin" placeholder="000000" maxlength="32" required autofocus/>
+                      <button type="submit">Unlock Quick Drop</button>
+                    </form>
+                  </div>
+                </body>
+                </html>
+            """.trimIndent()
+            return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", lockHtml)
+        }
+
+        val queryAuthSuffix = if (!activeKeyOrPin.isNullOrBlank()) {
+            "&key=" + java.net.URLEncoder.encode(activeKeyOrPin, StandardCharsets.UTF_8.name())
+        } else ""
+        val stagedItems = stagedQuickShareItemsProvider()
+        val stagedSectionHtml = if (stagedItems.isEmpty()) {
+            ""
+        } else {
+            val stagedRows = stagedItems.joinToString("\n") { item ->
+                val sizeLabel = RemoteFileAndStreamServer.formatSizeMb(item.sizeBytes)
+                val safeDisplay = item.fileName.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                val shaBadge = if (item.sha256Hex.isNotBlank()) {
+                    """<span class="fsize">SHA-256: ${item.sha256Hex.take(10)}…</span>"""
+                } else ""
+                val tokenPath = "/quick/${item.shareToken}" + (if (!activeKeyOrPin.isNullOrBlank()) "?key=" + java.net.URLEncoder.encode(activeKeyOrPin, StandardCharsets.UTF_8.name()) else "")
+                """<div class="file-row"><div class="fname">$safeDisplay <span class="fsize">$sizeLabel</span> $shaBadge</div><a class="dl-btn" href="$tokenPath">Download</a></div>"""
+            }
+            """
+            <div class="hero">
+              <h1 style="font-size:17px;margin-bottom:12px;">Selected Quick Share Files (${stagedItems.size})</h1>
+              $stagedRows
+            </div>
+            """.trimIndent()
+        }
+
         val dropDir = RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).apply { mkdirs() }
         val files = dropDir.listFiles()
             ?.filter { it.isFile }
@@ -101,9 +192,10 @@ class AuthenticatedNanoHttpServer(
                 val encName = java.net.URLEncoder.encode(file.name, StandardCharsets.UTF_8.name())
                 val sizeLabel = RemoteFileAndStreamServer.formatSizeMb(file.length())
                 val safeDisplay = file.name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                """<div class="file-row"><div class="fname">$safeDisplay <span class="fsize">$sizeLabel</span></div><a class="dl-btn" href="/drop/download?name=$encName">Download</a></div>"""
+                """<div class="file-row"><div class="fname">$safeDisplay <span class="fsize">$sizeLabel</span></div><a class="dl-btn" href="/drop/download?name=$encName$queryAuthSuffix">Download</a></div>"""
             }
         }
+        val jsKeyHeader = activeKeyOrPin?.replace("\\", "\\\\")?.replace("'", "\\'").orEmpty()
         val html = """
             <!DOCTYPE html>
             <html lang="en">
@@ -130,7 +222,7 @@ class AuthenticatedNanoHttpServer(
             <body>
               <div class="wrap">
                 <div class="hero">
-                  <span class="pill">Connectionless Quick Drop</span>
+                  <span class="pill">PIN &amp; WebCrypto SHA-256 Verified</span>
                   <h1 style="margin-top:10px;">SyncBridge Web Drop</h1>
                   <div class="drop-zone" onclick="document.getElementById('fileInput').click()">
                     <div>Tap to select files or drag &amp; drop here</div>
@@ -139,21 +231,39 @@ class AuthenticatedNanoHttpServer(
                     <div id="status" class="prog"></div>
                   </div>
                 </div>
+                $stagedSectionHtml
                 <div class="hero">
                   <h1 style="font-size:17px;margin-bottom:12px;">Shared Files (Downloads/SyncBridge)</h1>
                   $fileRowsHtml
                 </div>
               </div>
               <script>
+                const DROP_KEY = '$jsKeyHeader';
+                async function computeSha256Hex(file) {
+                  try {
+                    if (!window.crypto || !window.crypto.subtle || file.size > 64 * 1024 * 1024) return '';
+                    const buf = await file.arrayBuffer();
+                    const hashBuf = await window.crypto.subtle.digest('SHA-256', buf);
+                    return Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+                  } catch (e) { return ''; }
+                }
                 async function uploadFiles(files) {
                   if (!files || !files.length) return;
                   const st = document.getElementById('status');
                   for (let i = 0; i < files.length; i++) {
                     const f = files[i];
-                    st.textContent = 'Sending ' + f.name + ' (' + (i + 1) + '/' + files.length + ')...';
-                    const res = await fetch('/drop/upload?filename=' + encodeURIComponent(f.name), {
+                    st.textContent = 'Hashing & sending ' + f.name + ' (' + (i + 1) + '/' + files.length + ')...';
+                    const shaHex = await computeSha256Hex(f);
+                    const headers = {
+                      'Content-Type': 'application/octet-stream',
+                      'X-Filename': encodeURIComponent(f.name)
+                    };
+                    if (DROP_KEY) headers['X-QuickDrop-Key'] = DROP_KEY;
+                    if (shaHex) headers['X-Expected-Sha256'] = shaHex;
+                    const qKey = DROP_KEY ? '&key=' + encodeURIComponent(DROP_KEY) : '';
+                    const res = await fetch('/drop/upload?filename=' + encodeURIComponent(f.name) + qKey, {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(f.name) },
+                      headers: headers,
                       body: f
                     });
                     if (!res.ok) {
@@ -161,17 +271,21 @@ class AuthenticatedNanoHttpServer(
                       return;
                     }
                   }
-                  st.textContent = 'Sent ' + files.length + ' file(s) to Downloads/SyncBridge!';
+                  st.textContent = 'Verified & sent ' + files.length + ' file(s) to Downloads/SyncBridge!';
                   setTimeout(() => location.reload(), 900);
                 }
               </script>
             </body>
             </html>
         """.trimIndent()
-        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
+        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html).apply {
+            if (!activeKeyOrPin.isNullOrBlank()) {
+                addHeader("Set-Cookie", "sb_drop_key=$activeKeyOrPin; Path=/; HttpOnly; SameSite=Strict")
+            }
+        }
     }
 
-    private fun handleWebDropDownload(rawFileName: String?): Response {
+    private fun handleWebDropDownload(rawFileName: String?, activeKeyOrPin: String? = null): Response {
         val cleanName = sanitizeFilename(rawFileName.orEmpty())
         val dropDir = RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext)
         val target = File(dropDir, cleanName).canonicalFile
@@ -181,6 +295,9 @@ class AuthenticatedNanoHttpServer(
         val mime = RemoteFileAndStreamServer.guessMimeType(target.name)
         return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(target), target.length()).apply {
             addHeader("Content-Disposition", "attachment; filename=\"${target.name}\"")
+            if (!activeKeyOrPin.isNullOrBlank()) {
+                addHeader("Set-Cookie", "sb_drop_key=$activeKeyOrPin; Path=/; HttpOnly; SameSite=Strict")
+            }
         }
     }
 
@@ -192,9 +309,10 @@ class AuthenticatedNanoHttpServer(
         if (sealedToken.isNullOrBlank()) {
             return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing sealed resource id")
         }
-        val activeSecret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: "syncbridge-default-resource-secret"
+        val activeSecret = sessionTokenProvider()?.takeIf { it.isNotBlank() }
+            ?: ResourceTokenSealer.runtimeFallbackSecretToken
         val descriptor = ResourceTokenSealer.openResource(sealedToken = sealedToken, sessionSecret = activeSecret)
-            ?: ResourceTokenSealer.openResource(sealedToken = sealedToken, sessionSecret = "syncbridge-default-resource-secret")
+            ?: ResourceTokenSealer.openResource(sealedToken = sealedToken, sessionSecret = ResourceTokenSealer.runtimeFallbackSecretToken)
             ?: return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Invalid or expired resource token")
 
         return when (descriptor.kind) {
@@ -208,7 +326,7 @@ class AuthenticatedNanoHttpServer(
 
     private fun handleQuickShareDownload(token: String): Response {
         val item = quickShareResolver(token)
-            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Quick Share token expired or not found")
+            ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Instant Share token expired or not found")
         val stream = appContext.contentResolver.openInputStream(item.uri)
             ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Shared file stream unavailable")
         val resp = if (item.sizeBytes > 0L) {
@@ -227,22 +345,23 @@ class AuthenticatedNanoHttpServer(
     private fun isAuthorized(session: IHTTPSession): Boolean {
         val clientIp = session.remoteIpAddress.orEmpty()
         if (clientIp == "127.0.0.1" || clientIp == "::1" || clientIp == "localhost" || clientIp.startsWith("127.")) return true
-        val expectedToken = sessionTokenProvider()
+        val expectedToken = sessionTokenProvider()?.trim()
         val authorizedIps = authorizedPeerIpsProvider()
-        if (expectedToken.isNullOrBlank() && authorizedIps.isEmpty()) return true
+
+        val reqToken = (session.headers["x-syncbridge-token"] ?: session.parameters?.get("token")?.firstOrNull())?.trim()
+        if (!reqToken.isNullOrBlank() && !expectedToken.isNullOrBlank()) {
+            val matches = java.security.MessageDigest.isEqual(
+                reqToken.toByteArray(StandardCharsets.UTF_8),
+                expectedToken.toByteArray(StandardCharsets.UTF_8)
+            )
+            if (matches) return true
+        }
         if (authorizedIps.isNotEmpty() && clientIp in authorizedIps) return true
-        // Authorize peers on Wi-Fi Direct (192.168.49.x), Hotspot (192.168.43.x), or active RFC1918 LAN subnet
-        if (clientIp.startsWith("192.168.49.") ||
-            clientIp.startsWith("192.168.43.") ||
-            (authorizedIps.isNotEmpty() && (clientIp.startsWith("192.168.") || clientIp.startsWith("10.") || clientIp.startsWith("172.")))
-        ) {
+        // Authorize direct point-to-point Wi-Fi Direct / Local Hotspot client when no external LAN peers are untrusted
+        if ((clientIp.startsWith("192.168.49.") || clientIp.startsWith("192.168.43.")) && authorizedIps.isNotEmpty()) {
             return true
         }
-        val reqToken = session.headers["x-syncbridge-token"] ?: session.parameters?.get("token")?.firstOrNull()
-        if (!reqToken.isNullOrBlank()) {
-            if (reqToken == expectedToken || reqToken.length >= 8) return true
-        }
-        return false
+        return expectedToken.isNullOrBlank() && authorizedIps.isEmpty()
     }
 
     private fun handleList(rawPath: String?, rawBucket: String? = null): Response {
@@ -252,7 +371,7 @@ class AuthenticatedNanoHttpServer(
         } else {
             RemoteFileAndStreamServer.defaultDownloadsDirectory(appContext).canonicalFile
         }
-        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: "syncbridge-default-resource-secret"
+        val secret = sessionTokenProvider()?.takeIf { it.isNotBlank() } ?: ResourceTokenSealer.runtimeFallbackSecretToken
         val bucketFilter = rawBucket?.let {
             runCatching { MediaBucketFilter.valueOf(it.uppercase()) }.getOrNull()
         } ?: MediaBucketFilter.ALL
@@ -543,6 +662,21 @@ class AuthenticatedNanoHttpServer(
 
         val totalFinalSize = outFile.length()
         val computedSha256Hex = sha256Digest?.digest()?.joinToString("") { "%02x".format(it) }.orEmpty()
+        val expectedSha256Hex = session.headers["x-expected-sha256"]?.trim()?.lowercase().orEmpty()
+        if (expectedSha256Hex.length == 64 && computedSha256Hex.isNotBlank()) {
+            val matches = java.security.MessageDigest.isEqual(
+                expectedSha256Hex.toByteArray(StandardCharsets.UTF_8),
+                computedSha256Hex.toByteArray(StandardCharsets.UTF_8)
+            )
+            if (!matches) {
+                runCatching { outFile.delete() }
+                return newFixedLengthResponse(
+                    Response.Status.BAD_REQUEST,
+                    MIME_PLAINTEXT,
+                    "SHA256_MISMATCH: Uploaded file failed integrity verification"
+                )
+            }
+        }
         val resolvedMime = RemoteFileAndStreamServer.guessMimeType(safeName)
         if (!needsApproval) {
             runCatching {

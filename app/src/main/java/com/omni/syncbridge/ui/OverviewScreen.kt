@@ -1122,7 +1122,7 @@ private fun MergedPeerDeviceCard(
         }
     }
 
-    // Flat 100% opaque Google Pixel tonal Surface (eliminates Day Mode inner shadow rectangles!)
+    // Flat 100% opaque Material 3 tonal Surface (eliminates Day Mode inner shadow rectangles!)
     Surface(
         modifier = Modifier
             .fillMaxWidth()

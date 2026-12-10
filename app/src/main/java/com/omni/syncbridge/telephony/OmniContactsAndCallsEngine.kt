@@ -246,7 +246,7 @@ class OmniContactsAndCallsEngine(
     fun loadRichContacts(
         maxContacts: Int = 2000,
         includeThumbnails: Boolean = true,
-        sessionSecret: String = "syncbridge-default-resource-secret"
+        sessionSecret: String = ResourceTokenSealer.runtimeFallbackSecretToken
     ): List<SyncedContactEntry> {
         if (!hasReadContactsPermission()) return emptyList()
 

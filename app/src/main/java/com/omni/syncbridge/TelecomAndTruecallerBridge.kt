@@ -379,7 +379,7 @@ class TelecomAndTruecallerBridge(
         rawNumber: String,
         audioRoute: AudioRouteTarget = _state.value.selectedAudioRoute,
         contactNameHint: String? = null,
-        simSlotIndex: Int = _state.value.selectedSimSlotIndex
+        simSlotIndex: Int = -1
     ) {
         val cleaned = rawNumber.trim()
         if (cleaned.isEmpty()) return
@@ -468,8 +468,9 @@ class TelecomAndTruecallerBridge(
                 }
                 val prevNum = existingCall?.phoneNumber?.takeIf { it.isNotBlank() && it != number }
                 val prevName = existingCall?.let { it.contactName ?: it.cnapName ?: it.truecallerName }
+                val callId = "sim-dial-${System.currentTimeMillis()}"
                 handleLocalTelecomCallUpdate(
-                    callId = "sim-dial-${System.currentTimeMillis()}",
+                    callId = callId,
                     callState = CallSyncState.DIALING,
                     phoneNumber = number,
                     simSlotIndex = command.simSlotIndex,
@@ -478,7 +479,18 @@ class TelecomAndTruecallerBridge(
                     secondaryCallNumberOverride = prevNum,
                     secondaryCallNameOverride = prevName
                 )
-                executeDialIntent(number, command.simSlotIndex)
+                val placed = executeDialIntent(number, command.simSlotIndex)
+                if (!placed) {
+                    val failureReason = _state.value.lastControlStatus
+                    handleLocalTelecomCallUpdate(
+                        callId = callId,
+                        callState = CallSyncState.DISCONNECTED,
+                        phoneNumber = number,
+                        simSlotIndex = command.simSlotIndex
+                    )
+                    _state.value = _state.value.copy(lastControlStatus = failureReason)
+                }
+                placed
             }
 
             CallActionType.ANSWER -> {

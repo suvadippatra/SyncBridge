@@ -75,7 +75,7 @@ data class DiscoveredBtDevice(
 /**
  * Layer 3 Transport: Dedicated Bluetooth Classic RFCOMM + BLE L2CAP CoC Management Module.
  *
- * - Strictly Quick Share / Mi Share style: NEVER auto-connects on discovery, SDP, or startup;
+ * - Strictly explicit 1-tap connect style: NEVER auto-connects on discovery, SDP, or startup;
  *   connections happen only on explicit single-tap user selection or incoming peer accept.
  * - Negotiates 16-byte Channel UUID multiplexed framing with directional `LinkSeal` AEAD encryption
  *   via [RfcommFrameMux], falling back cleanly to legacy newline JSON when talking to older peers.

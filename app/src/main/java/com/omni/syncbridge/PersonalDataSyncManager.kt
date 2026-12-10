@@ -206,11 +206,17 @@ class PersonalDataSyncManager(
         if (isBluetoothOnlyProvider()) BT_COMPACT_PAGE_SIZE else DEFAULT_PAGE_SIZE
 
     fun setSmsSyncEnabled(enabled: Boolean) {
-        smsSyncEnabled = true
-        registerSmsReceiver()
+        smsSyncEnabled = enabled
+        if (enabled) {
+            registerSmsReceiver()
+            smsProviderObserver.register()
+        } else {
+            unregisterSmsReceiver()
+            smsProviderObserver.unregister()
+        }
         _state.value = _state.value.copy(
-            isSmsSyncEnabled = true,
-            lastStatusNote = "SMS & OTP Sync active"
+            isSmsSyncEnabled = enabled,
+            lastStatusNote = if (enabled) "SMS & OTP Sync active" else "SMS & OTP Sync paused"
         )
     }
 
@@ -1158,7 +1164,7 @@ class PersonalDataSyncManager(
         recipient: String,
         body: String,
         threadId: Long? = null,
-        simSlotIndex: Int = _state.value.selectedSimSlotIndex
+        simSlotIndex: Int = -1
     ): Boolean {
         val cleanRecipient = recipient.trim()
         val cleanBody = body.trim()
@@ -1243,7 +1249,7 @@ class PersonalDataSyncManager(
         recipient: String,
         body: String,
         threadId: Long? = null,
-        simSlotIndex: Int = _state.value.selectedSimSlotIndex,
+        simSlotIndex: Int = -1,
         isHubRole: Boolean = false
     ): Boolean {
         val cleanRecipient = recipient.trim()
@@ -1298,10 +1304,27 @@ class PersonalDataSyncManager(
         val body = command.body.trim()
         if (recipient.isEmpty() || body.isEmpty()) return false
 
+        val reqId = command.requestId.ifBlank { "sms-${System.currentTimeMillis()}" }
+        val sendStartMs = System.currentTimeMillis()
+        val simSlotLabel = if (command.simSlotIndex >= 0) "SIM ${command.simSlotIndex + 1}" else ""
+
         if (!hasPermission(Manifest.permission.SEND_SMS)) {
             _state.value = _state.value.copy(
                 lastStatusNote = "Cannot send SMS to $recipient: SEND_SMS permission missing"
             )
+            val failedPacket = ControlPacket.SmsDeliveryUpdatePacket(
+                requestId = reqId,
+                threadId = command.threadId,
+                recipient = recipient,
+                deliveryState = "FAILED",
+                sentTimestampMs = sendStartMs,
+                deliveredTimestampMs = 0L,
+                simSlotIndex = command.simSlotIndex,
+                simSlotLabel = simSlotLabel,
+                sourceDeviceId = localDeviceIdProvider()
+            )
+            onSendPacket(failedPacket)
+            onRemoteSmsDeliveryUpdateReceived(failedPacket, localDeviceIdProvider())
             return false
         }
 
@@ -1310,9 +1333,6 @@ class PersonalDataSyncManager(
             val smsManager: SmsManager = omniSmsMmsEngine.resolveSmsManager(resolvedSubId)
             val parts = smsManager.divideMessage(body) ?: arrayListOf(body)
             val partCount = parts.size.coerceAtLeast(1)
-            val reqId = command.requestId.ifBlank { "sms-${System.currentTimeMillis()}" }
-            val sendStartMs = System.currentTimeMillis()
-            val simSlotLabel = if (command.simSlotIndex >= 0) "SIM ${command.simSlotIndex + 1}" else ""
 
             recordSentSmsInCache(
                 recipient = recipient,
@@ -1392,6 +1412,19 @@ class PersonalDataSyncManager(
             _state.value = _state.value.copy(
                 lastStatusNote = "SMS send failed: ${e.message}"
             )
+            val failedPacket = ControlPacket.SmsDeliveryUpdatePacket(
+                requestId = reqId,
+                threadId = command.threadId,
+                recipient = recipient,
+                deliveryState = "FAILED",
+                sentTimestampMs = sendStartMs,
+                deliveredTimestampMs = 0L,
+                simSlotIndex = command.simSlotIndex,
+                simSlotLabel = simSlotLabel,
+                sourceDeviceId = localDeviceIdProvider()
+            )
+            onSendPacket(failedPacket)
+            onRemoteSmsDeliveryUpdateReceived(failedPacket, localDeviceIdProvider())
             false
         }
     }
