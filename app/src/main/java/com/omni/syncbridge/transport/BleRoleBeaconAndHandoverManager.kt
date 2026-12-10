@@ -86,23 +86,30 @@ class BleRoleBeaconAndHandoverManager(
     @Volatile
     private var lastAdvertisedPsm: Int = -1
 
-    private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-            isAdvertising = true
-            val currentPsm = (l2capPsmProvider?.invoke() ?: 0).coerceIn(0, 65535)
-            if (currentPsm > 0 && currentPsm != lastAdvertisedPsm) {
-                refreshAdvertisingIfActive()
-            }
-        }
+    @Volatile
+    private var activeAdvertiseCallback: AdvertiseCallback? = null
 
-        override fun onStartFailure(errorCode: Int) {
-            isAdvertising = false
-            Log.d(TAG, "BLE Role Beacon advertise failed with code=$errorCode")
-            if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && !hasRetriedWithoutScanResponseName) {
-                val req = lastAdvertiseRequest ?: return
-                hasRetriedWithoutScanResponseName = true
-                Log.d(TAG, "Retrying BLE Role Beacon advertise without scan response device name")
-                startAdvertisingInternal(req, includeScanResponseDeviceName = false)
+    private fun createAdvertiseCallback(): AdvertiseCallback {
+        return object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+                if (activeAdvertiseCallback !== this) return
+                isAdvertising = true
+                val currentPsm = (l2capPsmProvider?.invoke() ?: 0).coerceIn(0, 65535)
+                if (currentPsm > 0 && currentPsm != lastAdvertisedPsm) {
+                    refreshAdvertisingIfActive()
+                }
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                if (activeAdvertiseCallback !== this) return
+                isAdvertising = false
+                Log.d(TAG, "BLE Role Beacon advertise failed with code=$errorCode")
+                if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && !hasRetriedWithoutScanResponseName) {
+                    val req = lastAdvertiseRequest ?: return
+                    hasRetriedWithoutScanResponseName = true
+                    Log.d(TAG, "Retrying BLE Role Beacon advertise without scan response device name")
+                    startAdvertisingInternal(req, includeScanResponseDeviceName = false)
+                }
             }
         }
     }
@@ -193,6 +200,8 @@ class BleRoleBeaconAndHandoverManager(
             .addServiceData(serviceUuid, payloadBytes)
             .build()
 
+        val callback = createAdvertiseCallback()
+        activeAdvertiseCallback = callback
         runCatching {
             if (includeScanResponseDeviceName && request.localDeviceName.isNotBlank()) {
                 val fullNameBytes = truncateUtf8Bytes(request.localDeviceName, MAX_SCAN_RESPONSE_NAME_BYTES)
@@ -201,22 +210,27 @@ class BleRoleBeaconAndHandoverManager(
                     .setIncludeTxPowerLevel(false)
                     .addServiceData(ParcelUuid(BEACON_NAME_UUID), fullNameBytes)
                     .build()
-                advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback)
+                advertiser.startAdvertising(settings, data, scanResponse, callback)
             } else {
-                advertiser.startAdvertising(settings, data, advertiseCallback)
+                advertiser.startAdvertising(settings, data, callback)
             }
             activeAdvertiser = advertiser
         }.onFailure { e ->
+            if (activeAdvertiseCallback === callback) {
+                activeAdvertiseCallback = null
+            }
             Log.d(TAG, "Unable to start BLE Role Beacon advertising: ${e.message}")
         }
     }
 
     fun stopAdvertising() {
         val advertiser = activeAdvertiser
-        if (advertiser != null) {
+        val callback = activeAdvertiseCallback
+        activeAdvertiseCallback = null
+        if (advertiser != null && callback != null) {
             runCatching {
                 if (hasAdvertisePermission()) {
-                    advertiser.stopAdvertising(advertiseCallback)
+                    advertiser.stopAdvertising(callback)
                 }
             }
         }

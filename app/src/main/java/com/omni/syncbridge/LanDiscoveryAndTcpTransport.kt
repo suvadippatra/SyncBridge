@@ -292,11 +292,7 @@ class LanDiscoveryAndTcpTransport(
     }
 
     private fun isRoleCompatible(remoteMode: TopologyMode): Boolean {
-        return when (localTopologyMode) {
-            TopologyMode.RECEIVER -> remoteMode != TopologyMode.RECEIVER
-            TopologyMode.HOST -> remoteMode != TopologyMode.HOST
-            TopologyMode.SIMULTANEOUS -> true
-        }
+        return true
     }
 
     private fun publishDiscoveredLanPeers() {
@@ -307,7 +303,11 @@ class LanDiscoveryAndTcpTransport(
                 isRoleCompatible(peer.topologyMode) &&
                     !activeConnections.containsKey(peer.deviceId)
             }
-            .sortedBy { it.deviceName.lowercase() }
+            .sortedWith(
+                compareByDescending<DiscoveredLanPeer> {
+                    it.topologyMode != localTopologyMode
+                }.thenBy { it.deviceName.lowercase() }
+            )
     }
 
     suspend fun tryFastConnectToHost(
@@ -909,6 +909,30 @@ class LanDiscoveryAndTcpTransport(
         fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
         if (isRunning) {
             startUdpBeaconSender()
+        } else {
+            scope.launch {
+                sendUdpDiscoveryBeaconInternal()
+            }
+        }
+    }
+
+    fun refreshDiscoveryNow() {
+        fastBeaconWindowUntilMs = System.currentTimeMillis() + FAST_BEACON_WINDOW_MS
+        if (isRunning) {
+            if (registrationListener == null) {
+                registerNsdService()
+            }
+            if (discoveryListener == null) {
+                startNsdDiscovery()
+            }
+            startUdpBeaconSender()
+            scope.launch {
+                repeat(3) { idx ->
+                    if (idx > 0) delay(250L)
+                    sendUdpDiscoveryBeaconInternal()
+                }
+            }
+            publishDiscoveredLanPeers()
         } else {
             scope.launch {
                 sendUdpDiscoveryBeaconInternal()

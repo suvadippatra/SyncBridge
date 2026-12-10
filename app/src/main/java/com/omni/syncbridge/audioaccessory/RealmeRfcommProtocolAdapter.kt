@@ -129,15 +129,17 @@ class RealmeRfcommProtocolAdapter(
                     )
                 }
 
-                // 1. Fast Handshake & Model Probe
-                val handshakeFrame = sendCommand(RealmeProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01), timeoutMs = 650L)
-                val productFrame = sendCommand(RealmeProtocolFraming.CMD_PRODUCT_ID, byteArrayOf(0x01), timeoutMs = 650L)
+                // 1. Handshake & Model Probe
+                val handshakeFrame = sendCommand(RealmeProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01), timeoutMs = 1_200L)
+                val productFrame = sendCommand(RealmeProtocolFraming.CMD_PRODUCT_ID, byteArrayOf(0x01), timeoutMs = 1_200L)
                 val batteryFrame = if (handshakeFrame == null && productFrame == null) {
-                    sendCommand(RealmeProtocolFraming.CMD_BATTERY, byteArrayOf(0x01), timeoutMs = 650L)
+                    sendCommand(RealmeProtocolFraming.CMD_BATTERY, byteArrayOf(0x01), timeoutMs = 1_200L)
                 } else {
                     null
                 }
-                isVendorRfcommVerified = handshakeFrame != null || productFrame != null || batteryFrame != null
+                // Keep the RFCOMM socket open as long as the BluetoothSocket is connected so ANC/EQ commands
+                // always transmit over the hardware RFCOMM channel even if initial query frames time out.
+                isVendorRfcommVerified = opened.isConnected || handshakeFrame != null || productFrame != null || batteryFrame != null
                 if (isVendorRfcommVerified) {
                     val detectedModelId = productFrame?.let {
                         RealmeProtocolFraming.parseProductModelId(it.payload)
@@ -154,11 +156,29 @@ class RealmeRfcommProtocolAdapter(
                         inferInitialCapabilities(saved.effectiveName)
                     }
 
+                    val batteryFromFrame = batteryFrame?.let {
+                        RealmeProtocolFraming.parseBatteryPayload(
+                            payload = it.payload,
+                            isTws = resolvedCaps.isTriUnitBattery || resolvedFormFactor == AudioFormFactor.TWS_EARBUDS
+                        )
+                    } ?: BatteryTelemetry.Unknown
+                    val fallbackBattery = if (batteryFromFrame == BatteryTelemetry.Unknown) {
+                        val pct = readHiddenBatteryLevel(device)
+                        if (pct in 0..100) {
+                            if (resolvedFormFactor == AudioFormFactor.TWS_EARBUDS) {
+                                BatteryTelemetry.TriUnit(leftPercent = pct, rightPercent = pct, casePercent = null)
+                            } else {
+                                BatteryTelemetry.SingleUnit(levelPercent = pct)
+                            }
+                        } else BatteryTelemetry.Unknown
+                    } else batteryFromFrame
+
                     _state.update {
                         it.copy(
                             modelCode = hardwareModel.modelId,
                             modelDisplayName = hardwareModel.displayName,
                             formFactor = resolvedFormFactor,
+                            battery = if (fallbackBattery != BatteryTelemetry.Unknown) fallbackBattery else it.battery,
                             capabilities = resolvedCaps,
                             isVendorControlSupported = true,
                             vendorUnsupportedNotice = null,
@@ -328,11 +348,15 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun setAncMode(mode: AncMode): Result<Unit> = withContext(Dispatchers.IO) {
-        if (isVendorRfcommVerified) {
-            val resp = sendCommand(RealmeProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte()))
+        if (ensureRfcommConnected()) {
+            val resp = sendCommand(RealmeProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte()), timeoutMs = 1_200L)
             if (resp != null && resp.payload.isNotEmpty() && resp.payload[0] == RealmeProtocolFraming.ERR_NOT_IN_EAR) {
                 _state.update { it.copy(lastError = "Wear both earbuds to switch ANC", isWornInEar = false) }
                 return@withContext Result.failure(IllegalStateException("Earbuds not in ear"))
+            }
+            if (resp == null || (resp.payload.isNotEmpty() && resp.payload[0] != RealmeProtocolFraming.ERR_OK)) {
+                // Also send the 2-byte sub-level ANC payload used by realme neckband/TWS firmwares that expect [mode, level]
+                sendCommand(RealmeProtocolFraming.CMD_ANC_SET, byteArrayOf(mode.wireCode.toByte(), 0x02), timeoutMs = 900L)
             }
         }
         applySystemAncShaping(mode, _state.value.windNoiseReduction, _state.value.vocalBoost)
@@ -354,7 +378,7 @@ class RealmeRfcommProtocolAdapter(
 
     override suspend fun setEqPreset(preset: AccessoryEqPreset): Result<Unit> = withContext(Dispatchers.IO) {
         initSystemAudioEffectsOnce()
-        if (isVendorRfcommVerified) {
+        if (ensureRfcommConnected()) {
             sendCommand(RealmeProtocolFraming.CMD_EQ_PRESET_SET, byteArrayOf(preset.wireCode.toByte()))
         }
         applySystemEqPreset(preset)
@@ -365,7 +389,7 @@ class RealmeRfcommProtocolAdapter(
     override suspend fun setCustomEq10Band(gainsDb: List<Int>): Result<Unit> = withContext(Dispatchers.IO) {
         initSystemAudioEffectsOnce()
         val clamped = (0 until 10).map { idx -> (gainsDb.getOrNull(idx) ?: 0).coerceIn(-6, 6) }
-        if (isVendorRfcommVerified) {
+        if (ensureRfcommConnected()) {
             val payload = ByteArray(11)
             payload[0] = 0x01
             for (i in 0 until 10) {
@@ -386,7 +410,7 @@ class RealmeRfcommProtocolAdapter(
     }
 
     override suspend fun setDualConnectionEnabled(enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
-        if (isVendorRfcommVerified) {
+        if (ensureRfcommConnected()) {
             sendCommand(
                 RealmeProtocolFraming.CMD_FEATURE_SWITCH_SET,
                 byteArrayOf(RealmeProtocolFraming.FEATURE_DUAL_CONNECTION, if (enabled) 0x01 else 0x00)
@@ -650,7 +674,7 @@ class RealmeRfcommProtocolAdapter(
         enabled: Boolean,
         updater: (AudioAccessoryLiveState) -> AudioAccessoryLiveState
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (isVendorRfcommVerified) {
+        if (ensureRfcommConnected()) {
             sendCommand(
                 RealmeProtocolFraming.CMD_FEATURE_SWITCH_SET,
                 byteArrayOf(featureId, if (enabled) 0x01 else 0x00)
@@ -658,6 +682,28 @@ class RealmeRfcommProtocolAdapter(
         }
         _state.update { updater(it).copy(lastError = null) }
         Result.success(Unit)
+    }
+
+    private suspend fun ensureRfcommConnected(): Boolean {
+        val currentSock = socket
+        if (currentSock != null && currentSock.isConnected && outputStream != null) {
+            isVendorRfcommVerified = true
+            return true
+        }
+        val dev = activeDevice ?: return false
+        if (!isAudioConnectedProvider(macAddress)) return false
+        val opened = openRfcommSocket(dev, isLiveAudioConnected = true) ?: return false
+        socket = opened
+        inputStream = opened.inputStream
+        outputStream = opened.outputStream
+        isVendorRfcommVerified = true
+        startReaderLoop()
+        runCatching {
+            sendCommand(RealmeProtocolFraming.CMD_HANDSHAKE, byteArrayOf(0x01), timeoutMs = 800L)
+            subscribePushEvents()
+        }
+        startHeartbeatLoop()
+        return true
     }
 
     private suspend fun subscribePushEvents() {
@@ -896,19 +942,46 @@ class RealmeRfcommProtocolAdapter(
                 adapter.cancelDiscovery()
             }
         }
-        val probeTimeoutMs = 750L
+        val probeTimeoutMs = 2_500L
 
-        // 1. Insecure RFCOMM probe to realme VENDOR_TL UUID (0000079A-...)
-        runCatching {
-            val s = device.createInsecureRfcommSocketToServiceRecord(RealmeProtocolFraming.RFCOMM_UUID)
-            if (connectSocketWithTimeout(s, probeTimeoutMs)) return s
+        // Collect realme VENDOR_TL UUID plus any custom vendor UUID advertised in device.uuids
+        val advertisedVendorUuids = runCatching {
+            device.uuids?.mapNotNull { it.uuid }?.filter { uuid ->
+                val str = uuid.toString().lowercase()
+                !str.endsWith("-0000-1000-8000-00805f9b34fb") &&
+                    uuid != RealmeProtocolFraming.RFCOMM_UUID
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+        val candidateUuids = listOf(RealmeProtocolFraming.RFCOMM_UUID) + advertisedVendorUuids
+
+        // 1. Try insecure and secure RFCOMM SDP lookup across candidate vendor UUIDs
+        for (uuid in candidateUuids) {
+            runCatching {
+                val s = device.createInsecureRfcommSocketToServiceRecord(uuid)
+                if (connectSocketWithTimeout(s, probeTimeoutMs)) return s
+            }
+            runCatching {
+                val s = device.createRfcommSocketToServiceRecord(uuid)
+                if (connectSocketWithTimeout(s, probeTimeoutMs)) return s
+            }
         }
-        // 2. Always attempt direct RFCOMM Channel 15 (cached SDP UUID lists often omit vendor channel 15)
-        runCatching {
-            val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
-            val s = method.invoke(device, RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT) as? BluetoothSocket
-            if (s != null && connectSocketWithTimeout(s, probeTimeoutMs)) {
-                return s
+
+        // 2. Direct RFCOMM channel probes (Channel 15 default, then common vendor control channels 1..5)
+        val candidateChannels = listOf(RealmeProtocolFraming.RFCOMM_CHANNEL_DEFAULT, 1, 2, 3, 4, 5)
+        for (channel in candidateChannels) {
+            runCatching {
+                val method = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                val s = method.invoke(device, channel) as? BluetoothSocket
+                if (s != null && connectSocketWithTimeout(s, 1_500L)) {
+                    return s
+                }
+            }
+            runCatching {
+                val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                val s = method.invoke(device, channel) as? BluetoothSocket
+                if (s != null && connectSocketWithTimeout(s, 1_500L)) {
+                    return s
+                }
             }
         }
         return null

@@ -47,24 +47,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import android.media.AudioManager
-import android.os.SystemClock
-import android.view.KeyEvent
-import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material3.Slider
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -324,15 +313,6 @@ fun AudioAccessoryWorkspaceScreen(
                             }
                         }
                     }
-                }
-            }
-
-            // Always show fast, reliable Basic Audio Controls whenever ANY Bluetooth headset is connected
-            if (isConnected) {
-                item {
-                    BasicBluetoothAudioControlsCard(
-                        onOpenSystemMediaOutput = onOpenSystemMediaOutput
-                    )
                 }
             }
 
@@ -920,173 +900,6 @@ private fun FitBadge(label: String, good: Boolean) {
             color = if (good) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
         )
-    }
-}
-
-@Composable
-private fun BasicBluetoothAudioControlsCard(
-    onOpenSystemMediaOutput: () -> Unit
-) {
-    val context = LocalContext.current
-    val audioManager = remember(context) {
-        context.getSystemService(AudioManager::class.java)
-    }
-    var volumePercent by remember {
-        mutableFloatStateOf(
-            runCatching {
-                val max = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
-                val cur = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)?.coerceIn(0, max) ?: 0
-                (cur.toFloat() / max.toFloat()) * 100f
-            }.getOrDefault(50f)
-        )
-    }
-    var lastNonZeroVolume by remember { mutableFloatStateOf(if (volumePercent > 0f) volumePercent else 50f) }
-
-    LaunchedEffect(audioManager) {
-        val max = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: return@LaunchedEffect
-        val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, max)
-        volumePercent = (cur.toFloat() / max.toFloat()) * 100f
-        if (volumePercent > 0f) lastNonZeroVolume = volumePercent
-    }
-
-    fun applyVolume(targetPct: Float) {
-        val clamped = targetPct.coerceIn(0f, 100f)
-        volumePercent = clamped
-        if (clamped > 0f) lastNonZeroVolume = clamped
-        val am = audioManager ?: return
-        runCatching {
-            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            val idx = ((clamped / 100f) * max).toInt().coerceIn(0, max)
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
-        }
-    }
-
-    fun dispatchMediaKey(keyCode: Int) {
-        val am = audioManager ?: return
-        runCatching {
-            val now = SystemClock.uptimeMillis()
-            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
-            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
-        }
-    }
-
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("accessory_basic_controls_card")
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Basic Controls",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "${volumePercent.toInt()}%",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                IconButton(
-                    onClick = {
-                        if (volumePercent > 0f) applyVolume(0f) else applyVolume(lastNonZeroVolume.coerceAtLeast(25f))
-                    },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("accessory_basic_mute_btn")
-                ) {
-                    Icon(
-                        imageVector = if (volumePercent <= 0f) {
-                            Icons.AutoMirrored.Filled.VolumeOff
-                        } else {
-                            Icons.AutoMirrored.Filled.VolumeUp
-                        },
-                        contentDescription = if (volumePercent <= 0f) "Unmute" else "Mute",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Slider(
-                    value = volumePercent,
-                    onValueChange = { applyVolume(it) },
-                    valueRange = 0f..100f,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("accessory_basic_volume_slider")
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalButton(
-                    onClick = { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) },
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("accessory_media_prev_btn")
-                ) {
-                    Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(20.dp))
-                }
-                Button(
-                    onClick = { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) },
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .weight(1.4f)
-                        .height(48.dp)
-                        .testTag("accessory_media_play_pause_btn")
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = "Play or Pause", modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Play / Pause", maxLines = 1, softWrap = false)
-                }
-                FilledTonalButton(
-                    onClick = { dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT) },
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("accessory_media_next_btn")
-                ) {
-                    Icon(Icons.Default.SkipNext, contentDescription = "Next", modifier = Modifier.size(20.dp))
-                }
-            }
-
-            OutlinedButton(
-                onClick = onOpenSystemMediaOutput,
-                shape = RoundedCornerShape(999.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("accessory_system_audio_output_btn")
-            ) {
-                Icon(Icons.Default.BluetoothConnected, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Audio Output Switcher", maxLines = 1, softWrap = false)
-            }
-        }
     }
 }
 

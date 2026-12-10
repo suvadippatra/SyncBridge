@@ -490,18 +490,29 @@ class WifiDirectTransport(
                 }
             )
             val req = android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest.newInstance()
-            mgr.clearServiceRequests(ch, null)
-            mgr.addServiceRequest(ch, req, null)
-            mgr.discoverServices(ch, null)
+            mgr.clearServiceRequests(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    mgr.addServiceRequest(ch, req, null)
+                }
+                override fun onFailure(reason: Int) {
+                    mgr.addServiceRequest(ch, req, null)
+                }
+            })
         }
 
         mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
+                mainHandler.postDelayed({
+                    if (hasP2pPermissions()) {
+                        runCatching { mgr.discoverServices(ch, null) }
+                    }
+                }, 300L)
                 onResult(true)
             }
 
             override fun onFailure(reason: Int) {
                 Log.w(TAG, "discoverPeers failed: reason=$reason")
+                runCatching { mgr.discoverServices(ch, null) }
                 onResult(false)
             }
         })

@@ -194,46 +194,44 @@ fun AddDeviceGuidedSheet(
         ?: if (topologyMode == TopologyMode.RECEIVER) TopologyMode.RECEIVER else TopologyMode.HOST
     val targetOppositeRole = if (effectiveRole == TopologyMode.HOST) TopologyMode.RECEIVER else TopologyMode.HOST
 
-    val roleFilteredBtPeers = remember(discoveredBtDevices, effectiveRole) {
-        discoveredBtDevices.filter { dev ->
-            if (dev.deviceClass == BtDeviceClassIcon.AUDIO) return@filter false
-            // Strictly show live available devices (never already-connected or stale offline saved entries)
-            if (!dev.hasLiveRssi || dev.connectionStatus == com.omni.syncbridge.BtConnectionStatus.CONNECTED) {
-                return@filter false
+    val roleFilteredBtPeers = remember(discoveredBtDevices, effectiveRole, targetOppositeRole) {
+        discoveredBtDevices
+            .filter { dev ->
+                if (dev.deviceClass == BtDeviceClassIcon.AUDIO) return@filter false
+                // Strictly show live available devices (never already-connected or stale offline saved entries)
+                dev.hasLiveRssi && dev.connectionStatus != com.omni.syncbridge.BtConnectionStatus.CONNECTED
             }
-            val advRole = dev.advertisedRole
-            when (effectiveRole) {
-                TopologyMode.RECEIVER -> advRole != TopologyMode.RECEIVER
-                TopologyMode.HOST -> advRole != TopologyMode.HOST
-                TopologyMode.SIMULTANEOUS -> true
-            }
-        }
+            .sortedWith(
+                compareByDescending<com.omni.syncbridge.DiscoveredBtDevice> {
+                    it.advertisedRole == targetOppositeRole
+                }.thenByDescending {
+                    it.isBleVerifiedSyncBridge || it.supportsSyncBridgeUuid
+                }.thenByDescending { it.rssi }
+            )
     }
 
-    val roleFilteredWifiPeers = remember(discoveredLanPeers, effectiveRole) {
-        discoveredLanPeers.filter { peer ->
-            when (effectiveRole) {
-                TopologyMode.RECEIVER -> peer.topologyMode != TopologyMode.RECEIVER
-                TopologyMode.HOST -> peer.topologyMode != TopologyMode.HOST
-                TopologyMode.SIMULTANEOUS -> true
-            }
-        }
+    val roleFilteredWifiPeers = remember(discoveredLanPeers, effectiveRole, targetOppositeRole) {
+        discoveredLanPeers.sortedWith(
+            compareByDescending<com.omni.syncbridge.DiscoveredLanPeer> {
+                it.topologyMode == targetOppositeRole
+            }.thenBy { it.deviceName.lowercase() }
+        )
     }
 
-    val roleFilteredP2pPeers = remember(discoveredWifiDirectPeers, roleFilteredWifiPeers, effectiveRole) {
+    val roleFilteredP2pPeers = remember(discoveredWifiDirectPeers, roleFilteredWifiPeers, effectiveRole, targetOppositeRole) {
         val lanIds = roleFilteredWifiPeers.map { it.deviceId.lowercase() }.toSet()
         val lanNames = roleFilteredWifiPeers.map { it.deviceName.trim().lowercase() }.toSet()
-        discoveredWifiDirectPeers.filter { p2p ->
-            val p2pRole = p2p.role
-            val roleMatches = when (effectiveRole) {
-                TopologyMode.RECEIVER -> p2pRole != TopologyMode.RECEIVER
-                TopologyMode.HOST -> p2pRole != TopologyMode.HOST
-                TopologyMode.SIMULTANEOUS -> true
+        discoveredWifiDirectPeers
+            .filter { p2p ->
+                (p2p.peerDeviceId.isBlank() || !lanIds.contains(p2p.peerDeviceId.lowercase())) &&
+                    !lanNames.contains(p2p.deviceName.trim().lowercase())
             }
-            val notAlreadyOnLan = (p2p.peerDeviceId.isBlank() || !lanIds.contains(p2p.peerDeviceId.lowercase())) &&
-                !lanNames.contains(p2p.deviceName.trim().lowercase())
-            roleMatches && notAlreadyOnLan
-        }
+            .sortedWith(
+                compareByDescending<com.omni.syncbridge.WifiDirectPeerInfo> {
+                    it.role == targetOppositeRole
+                }.thenByDescending { it.isSyncBridgeVerified }
+                    .thenBy { it.deviceName.lowercase() }
+            )
     }
 
     Surface(
